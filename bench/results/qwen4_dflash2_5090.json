@@ -1,0 +1,90 @@
+{
+  "date_utc": "2026-12-16T22:59:41Z",
+  "hardware": "NVIDIA GeForce RTX 5090",
+  "vram": "32607 MiB",
+  "cuda": "13.0.88",
+  "driver": "580.178.04",
+  "build": "LOOPY_CUDA_ARCH=120a cargo build --release -p loopy-cli",
+  "model": "Qwen4-35B-A3B-Q4_K_M.gguf",
+  "drafter": "Qwen4-35B-A3B-Dflash2 (NVFP4)",
+  "prompt": "Write a complete self-contained HTML5 + JavaScript single-file 3D orbital gravity simulator with a glowing sun, 6 planets, orbital trails, and click-to-launch comets.",
+  "sampling": "greedy (--temp 0.0, --max-tokens 3000, --chat-template)",
+  "kernels_sha256": {
+    "qwen4_dflash.cu": "e7e74a6953013ff113198214b1a419ccfe81b512edee24857d256adc5b31d8c4",
+    "qwen4_quant.cu": "3328a2e38b5fbc6a78eec504c94b6625f61d49118bf1b2eaf26c70d43bc1f913",
+    "qwen4_ops.cu": "cc0337700fc2f77f4e49af5355a8c4cfcd36906435017afcd9c964f0e6637536",
+    "inkling2_dspark.cu": "4b71b538d9ed0dc96061e2e24795d369eb94f7b1a97236b412f54e7ed905a8b9",
+    "cuda_api.cu": "eb5bf72010643775f9340db1a6a1ba0181c51a94e865f37fd06859610de8794b"
+  },
+  "baseline_spec_off": {
+    "decode_tok_s": 303.81,
+    "eff_gb_s": 962.99,
+    "prefill_tok_s": 299.42,
+    "ttft_ms": 153.63,
+    "spec_accept_rate": 0.0,
+    "spec_accepted": 0,
+    "spec_drafted": 0,
+    "spec_mean_accept_len": 1.0,
+    "prompt_tokens": 46,
+    "output_tokens": 3000,
+    "peak_rss_bytes": 14981013504,
+    "token_ids_sha256": "e831bcb29c8a72cd940cea155749acca0bb05bc998cadc0c229a7542eaf0f1ed"
+  },
+  "dflash2_runs": [
+    {
+      "decode_tok_s": 713.52,
+      "eff_gb_s": 2261.68,
+      "prefill_tok_s": 1379.34,
+      "ttft_ms": 33.35,
+      "spec_accept_rate": 0.8236,
+      "spec_accepted": 2306,
+      "spec_drafted": 2800,
+      "spec_mean_accept_len": 4.33,
+      "prompt_tokens": 46,
+      "output_tokens": 3000,
+      "peak_rss_bytes": 15522557952,
+      "token_ids_sha256": "e831bcb29c8a72cd940cea155749acca0bb05bc998cadc0c229a7542eaf0f1ed",
+      "greedy_diffs_vs_off": 0
+    },
+    {
+      "decode_tok_s": 713.41,
+      "eff_gb_s": 2261.34,
+      "prefill_tok_s": 1382.27,
+      "ttft_ms": 33.28,
+      "spec_accept_rate": 0.8236,
+      "spec_accepted": 2306,
+      "spec_drafted": 2800,
+      "spec_mean_accept_len": 4.33,
+      "prompt_tokens": 46,
+      "output_tokens": 3000,
+      "peak_rss_bytes": 15522627584,
+      "token_ids_sha256": "e831bcb29c8a72cd940cea155749acca0bb05bc998cadc0c229a7542eaf0f1ed",
+      "greedy_diffs_vs_off": 0
+    },
+    {
+      "decode_tok_s": 713.35,
+      "eff_gb_s": 2261.13,
+      "prefill_tok_s": 1377.95,
+      "ttft_ms": 33.38,
+      "spec_accept_rate": 0.8236,
+      "spec_accepted": 2306,
+      "spec_drafted": 2800,
+      "spec_mean_accept_len": 4.33,
+      "prompt_tokens": 46,
+      "output_tokens": 3000,
+      "peak_rss_bytes": 15522746368,
+      "token_ids_sha256": "e831bcb29c8a72cd940cea155749acca0bb05bc998cadc0c229a7542eaf0f1ed",
+      "greedy_diffs_vs_off": 0
+    }
+  ],
+  "dflash2_summary": {
+    "runs": 3,
+    "mean_decode_tok_s": 713.43,
+    "speedup_vs_spec_off": 2.35,
+    "mean_eff_gb_s": 2261.38,
+    "mean_spec_accept_rate": 0.8236,
+    "mean_ttft_ms": 33.34,
+    "matched_tokens": "9000/9000",
+    "total_greedy_diffs_vs_off": 0
+  }
+}

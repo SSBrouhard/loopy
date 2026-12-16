@@ -798,8 +798,14 @@ fn execute_qwen4_bench(
     let mut resolved_draft_len = 0usize;
 
     if run_single {
+        let assistant_for_load = if args.spec == SpecArg::Off {
+            None
+        } else {
+            args.assistant.as_deref()
+        };
         let mut rt = LoadedQwen4Runtime::load(
             &args.model,
+            assistant_for_load,
             args.fp16_acc,
             args.profile,
             args.ctx_size,
@@ -807,7 +813,7 @@ fn execute_qwen4_bench(
         )?;
         model_load_ms = rt.model_load_ms;
         let (spec_mode, draft_len) =
-            resolve_spec_mode_for_arch(ModelArch::Qwen4, args.spec, args.draft_len, rt.engine.has_mtp())?;
+            resolve_spec_mode_for_arch(ModelArch::Qwen4, args.spec, args.draft_len, rt.has_spec_head())?;
         resolved_spec_mode = spec_mode;
         resolved_draft_len = draft_len;
 
@@ -824,7 +830,8 @@ fn execute_qwen4_bench(
         } else {
             None
         };
-        let warm_mtp = rt.engine.has_mtp()
+        let warm_mtp = !rt.has_dflash()
+            && rt.engine.has_mtp()
             && matches!(spec_mode, SpecMode::Mtp { .. } | SpecMode::Auto);
         // CUDA graphs for the MTP verify windows; Metal has no graph cache to warm.
         #[cfg(not(target_os = "macos"))]
@@ -1077,11 +1084,11 @@ fn execute_qwen4_bench(
                     // `LOOPY_BENCH_WARM=1` runs each prompt once untimed first, so the PLE rows of
                     // its tokens and the expert pages it routes to are in the page cache.
                     if bench_warm_pass() {
-                        rt.engine.generate_with_callback(&p.tokens, &cfg, |_| true)?;
+                        rt.generate(&p.tokens, &cfg, |_| true)?;
                     }
                     let mut runs = Vec::with_capacity(reps);
                     for _ in 0..reps {
-                        runs.push(rt.engine.generate_with_callback(&p.tokens, &cfg, |_| true)?);
+                        runs.push(rt.generate(&p.tokens, &cfg, |_| true)?);
                     }
                     if reps > 1 {
                         let all: Vec<String> = runs.iter().map(|o| format!("{:.1}", o.decode_tok_s)).collect();

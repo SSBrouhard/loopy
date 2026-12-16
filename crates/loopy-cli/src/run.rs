@@ -12,6 +12,8 @@ use serde::Serialize;
 #[cfg(target_os = "macos")]
 use crate::common::LoadedInkling2Runtime;
 #[cfg(not(target_os = "macos"))]
+use crate::common::qwen4_generate;
+#[cfg(not(target_os = "macos"))]
 use crate::common::{inkling2_generate, LoadedInkling2Runtime};
 use crate::common::{
     format_chat_for_arch, resolve_spec_mode_for_arch, LoadedQwen4Runtime,
@@ -290,8 +292,14 @@ fn run_interactive_chat(
 }
 
 fn execute_qwen4(args: RunArgs, raw_prompt: Option<String>) -> anyhow::Result<()> {
+    let assistant_for_load = if args.spec == SpecArg::Off {
+        None
+    } else {
+        args.assistant.as_deref()
+    };
     let mut rt = LoadedQwen4Runtime::load(
         &args.model,
+        assistant_for_load,
         args.fp16_acc,
         args.profile,
         args.ctx_size,
@@ -301,7 +309,7 @@ fn execute_qwen4(args: RunArgs, raw_prompt: Option<String>) -> anyhow::Result<()
         ModelArch::Qwen4,
         args.spec,
         args.draft_len,
-        rt.engine.has_mtp(),
+        rt.has_spec_head(),
     )?;
 
     let run_turn = |rt: &mut LoadedQwen4Runtime,
@@ -311,6 +319,26 @@ fn execute_qwen4(args: RunArgs, raw_prompt: Option<String>) -> anyhow::Result<()
         let mut stdout = io::stdout();
         let mut decoder = rt.tokenizer.stream_decoder(true);
         let mut full_text = String::new();
+        #[cfg(not(target_os = "macos"))]
+        let out = qwen4_generate(
+            &mut rt.engine,
+            &mut rt.dflash,
+            &mut rt.last_dflash,
+            prompt_tokens,
+            cfg,
+            |toks| {
+                for &t in toks {
+                    let piece = decoder.push(t);
+                    if !piece.is_empty() {
+                        full_text.push_str(&piece);
+                        let _ = stdout.write_all(piece.as_bytes());
+                        let _ = stdout.flush();
+                    }
+                }
+                true
+            },
+        )?;
+        #[cfg(target_os = "macos")]
         let out = rt.engine.generate_with_callback(prompt_tokens, cfg, |toks| {
             for &t in toks {
                 let piece = decoder.push(t);

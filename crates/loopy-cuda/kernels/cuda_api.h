@@ -483,6 +483,12 @@ int32_t loopy_cuda_qwen4_ple_dilated_conv1d_add_pp2(
     uint64_t batch_slots, uint64_t batch_state_stride, uint64_t res_hc,
     uint64_t ple_conv_state_mid, uint64_t ple_conv_state_mid1
 );
+int32_t loopy_cuda_qwen4_ple_dilated_conv1d_add_dst(
+    uint64_t stream, uint64_t normed, uint64_t gated, uint64_t conv_w_f16, uint64_t ple_conv_state,
+    uint32_t n_tok, uint32_t channels, uint32_t conv_kernel, uint32_t dilation,
+    uint64_t batch_slots, uint64_t batch_state_stride, uint64_t res_hc,
+    uint64_t ple_conv_state_dst
+);
 int32_t loopy_cuda_qwen4_gdn_beta_decay(
     uint64_t stream, uint64_t ba_or_beta, uint64_t alpha_in, uint64_t dt_bias, uint64_t ssm_a,
     uint32_t n_tok, uint32_t n_v_heads, uint64_t beta_out, uint64_t g_out
@@ -512,6 +518,14 @@ int32_t loopy_cuda_qwen4_gdn_conv1d_ba_ntok_pp2(
     uint64_t ba_w, uint32_t n_ba_rows, uint32_t n_cols, uint64_t x,
     uint64_t dt_bias, uint64_t ssm_a, uint64_t beta_out, uint64_t g_out,
     uint64_t conv_state_mid, uint64_t conv_state_mid1
+);
+int32_t loopy_cuda_qwen4_gdn_conv1d_ba_ntok_dst(
+    uint64_t stream, uint64_t qkv_in, uint32_t qkv_stride, uint64_t conv_w, uint64_t conv_state,
+    uint32_t n_tok, uint32_t h_k, uint32_t h_v, uint32_t head_k_dim, uint32_t head_v_dim,
+    uint32_t conv_kernel, float eps, uint64_t q_out, uint64_t k_out, uint64_t v_out,
+    uint64_t ba_w, uint32_t n_ba_rows, uint32_t n_cols, uint64_t x,
+    uint64_t dt_bias, uint64_t ssm_a, uint64_t beta_out, uint64_t g_out,
+    uint64_t conv_state_dst
 );
 int32_t loopy_cuda_qwen4_gdn_conv1d_ba_batched(
     uint64_t stream, uint64_t qkv_in, uint32_t qkv_stride, uint64_t conv_w, uint64_t conv_state,
@@ -549,6 +563,13 @@ int32_t loopy_cuda_qwen4_gdn_recurrence_gated_pp2(
     uint64_t batch_slots, uint64_t batch_state_stride, uint64_t out,
     uint64_t z, uint32_t z_stride, uint32_t z_offset, uint64_t ssm_norm, float eps, uint64_t gdn_done,
     uint64_t ssm_state_mid, uint64_t ssm_state_mid1
+);
+int32_t loopy_cuda_qwen4_gdn_recurrence_gated_dst(
+    uint64_t stream, uint64_t q, uint64_t k, uint64_t v, uint64_t g, uint64_t beta, uint64_t ssm_state,
+    uint32_t n_tok, uint32_t h_k, uint32_t h_v, uint32_t head_k_dim, uint32_t head_v_dim,
+    uint64_t batch_slots, uint64_t batch_state_stride, uint64_t out,
+    uint64_t z, uint32_t z_stride, uint32_t z_offset, uint64_t ssm_norm, float eps, uint64_t gdn_done,
+    uint64_t ssm_state_dst
 );
 int32_t loopy_cuda_qwen4_gdn_sigmoid_gated_rmsnorm(
     uint64_t stream, uint64_t out, uint64_t z, uint32_t z_stride, uint32_t z_offset, uint64_t ssm_norm,
@@ -743,6 +764,13 @@ int32_t loopy_cuda_qwen4_draft_head_prune4(
     uint64_t x_norm_tmp, uint64_t lb_u32_tmp,
     uint64_t partial_vals, uint64_t partial_idxs, uint64_t partial_sums, uint64_t done_counter,
     uint64_t out_tokens, uint64_t state, uint64_t probs, uint64_t tok_window
+);
+int32_t loopy_cuda_qwen4_hc_down_up_q8_0_ntok(
+    uint64_t stream,
+    uint64_t down_qs, uint64_t down_scales, uint32_t down_rows,
+    uint64_t up_qs, uint64_t up_scales,
+    uint32_t hc, uint32_t d, uint32_t hc_lr,
+    uint32_t n_tok, uint64_t xn, uint64_t lo_tmp, uint64_t inject_out, uint64_t cur_out
 );
 
 #ifdef __cplusplus

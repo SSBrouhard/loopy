@@ -22,6 +22,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <mutex>
 #include <stdint.h>
 #include <stdlib.h>
 #include <utility>
@@ -124,6 +125,22 @@ __device__ __forceinline__ float ds_ue4m3(uint32_t x) {
     const float sub = __fmul_rn(static_cast<float>(m), 1.953125e-3f);
     const float nrm = __uint_as_float(((e + 120u) << 23) | (m << 20));
     return e == 0u ? sub : nrm;
+}
+
+__device__ __forceinline__ float ds_ue4m3_rcp(uint32_t x) {
+    const uint32_t c = x & 0x7Fu;
+    if (c == 0u || c == 0x7Fu) return 0.0f;
+    const uint32_t e = (c >> 3) & 0xFu;
+    const uint32_t m = c & 7u;
+    if (e == 0u) {
+        return (m < 4u)
+            ? ((m < 2u) ? (m == 0u ? 0.0f : 512.0f) : (m == 2u ? 256.0f : 512.0f / 3.0f))
+            : ((m < 6u) ? (m == 4u ? 128.0f : 512.0f / 5.0f) : (m == 6u ? 512.0f / 6.0f : 512.0f / 7.0f));
+    }
+    const float mr = (m < 4u)
+        ? ((m < 2u) ? (m == 0u ? 1.0f : 8.0f / 9.0f) : (m == 2u ? 8.0f / 10.0f : 8.0f / 11.0f))
+        : ((m < 6u) ? (m == 4u ? 8.0f / 12.0f : 8.0f / 13.0f) : (m == 6u ? 8.0f / 14.0f : 8.0f / 15.0f));
+    return __fmul_rn(__uint_as_float((134u - e) << 23), mr);
 }
 
 __device__ __forceinline__ uint32_t ds_ue4m3_up(float s) {
@@ -862,6 +879,96 @@ __global__ void __launch_bounds__(128) ds_gemv_mma_kernel(DsGemvArgs a, uint32_t
         if (bias != nullptr) y = __fadd_rn(y, ds_ldw(bias + row));
         out[static_cast<size_t>(t) * s.out_stride + row] = y;
     }
+}
+
+template <uint32_t NT_TILES>
+__global__ void __launch_bounds__(128) ds_gemv_mma_splitk_kernel(
+    DsGemvArgs a, uint32_t kchunk, uint64_t scratch, uint32_t split_k
+) {
+    LOOPY_PDL_ENTRY();
+    constexpr uint32_t N_COLS = NT_TILES * 8u;
+    constexpr uint32_t WARPS = 4u;
+    extern __shared__ __align__(16) __half ds_gemv_mma_smem[];
+
+    const DsSeg& s = a.seg[0];
+    const uint32_t row_base = blockIdx.x * 16u;
+    const uint32_t sk = blockIdx.y;
+    if (row_base >= s.w.n_rows || sk >= split_k) return;
+
+    const uint32_t n_cols = s.w.n_cols;
+    const uint32_t n_k64 = n_cols >> 6;
+    const uint32_t k_lo = ((sk * n_k64) / split_k) << 6;
+    const uint32_t k_hi = (((sk + 1u) * n_k64) / split_k) << 6;
+    if (k_lo >= k_hi) return;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    const uint32_t g = lane >> 2;
+    const uint32_t tig = lane & 3u;
+    const uint32_t r = lane >> 1;
+    const uint32_t wr = row_base + r;
+    const bool valid_w = wr < s.w.n_rows;
+
+    const float* x = ds_p<const float>(s.x);
+    const uint8_t* w_qs = ds_p<const uint8_t>(s.w.qs);
+    const uint8_t* w_sc = ds_p<const uint8_t>(s.w.scales);
+
+    float acc[NT_TILES][4] = {};
+    for (uint32_t k0 = k_lo; k0 < k_hi; k0 += kchunk) {
+        const uint32_t kc = min(kchunk, k_hi - k0);
+        const uint32_t k64_n = kc >> 6;
+        ds_f16mma_load_x<N_COLS>(x, a.x_stride, a.n_tok, k0, kc, ds_gemv_mma_smem);
+        __syncthreads();
+
+        for (uint32_t k64 = warp; k64 < k64_n; k64 += WARPS) {
+            const uint32_t col0 = k0 + (k64 << 6);
+            ds_f16mma_accum_warp<NT_TILES>(w_qs, w_sc, n_cols, wr, valid_w, col0, ds_gemv_mma_smem, k64 << 2, acc);
+        }
+        if (k0 + kchunk < k_hi) __syncthreads();
+    }
+
+    __syncthreads();
+    float* s_red = reinterpret_cast<float*>(ds_gemv_mma_smem);
+#pragma unroll
+    for (uint32_t jt = 0u; jt < NT_TILES; ++jt) {
+        const size_t woff = (static_cast<size_t>(warp) * 16u) * N_COLS + jt * 8u + 2u * tig;
+        s_red[woff + g * N_COLS] = acc[jt][0];
+        s_red[woff + g * N_COLS + 1u] = acc[jt][1];
+        s_red[woff + (g + 8u) * N_COLS] = acc[jt][2];
+        s_red[woff + (g + 8u) * N_COLS + 1u] = acc[jt][3];
+    }
+    __syncthreads();
+
+    float* dst = ds_p<float>(scratch) + static_cast<size_t>(sk) * a.n_tok * s.out_stride;
+    for (uint32_t idx = tid; idx < 16u * a.n_tok; idx += blockDim.x) {
+        const uint32_t lr = idx / a.n_tok;
+        const uint32_t t = idx - lr * a.n_tok;
+        const uint32_t row = row_base + lr;
+        if (row >= s.w.n_rows) continue;
+        float y = 0.0f;
+#pragma unroll
+        for (uint32_t w = 0u; w < WARPS; ++w) y = __fadd_rn(y, s_red[(w * 16u + lr) * N_COLS + t]);
+        dst[static_cast<size_t>(t) * s.out_stride + row] = y;
+    }
+}
+
+__global__ void __launch_bounds__(256) ds_splitk_reduce_kernel(
+    uint32_t n_rows, uint32_t n_tok, uint32_t out_stride, uint32_t split_k,
+    uint64_t scratch, uint64_t bias_ptr, uint64_t out_ptr
+) {
+    LOOPY_PDL_ENTRY();
+    const uint32_t row = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t t = blockIdx.y;
+    if (row >= n_rows || t >= n_tok) return;
+    const float* scr = ds_p<const float>(scratch);
+    const float* bias = bias_ptr ? ds_p<const float>(bias_ptr) : nullptr;
+    float y = 0.0f;
+    for (uint32_t sk = 0u; sk < split_k; ++sk) {
+        y = __fadd_rn(y, loopy_ld_act(&scr[(static_cast<size_t>(sk) * n_tok + t) * out_stride + row]));
+    }
+    if (bias != nullptr) y = __fadd_rn(y, ds_ldw(bias + row));
+    ds_p<float>(out_ptr)[static_cast<size_t>(t) * out_stride + row] = y;
 }
 
 template <uint32_t NT, uint32_t LPR>
@@ -2047,7 +2154,611 @@ static inline uint32_t ds_fp4_swap() {
     return static_cast<uint32_t>(swap);
 }
 
-extern "C" int32_t loopy_cuda_ds_gemv(uint64_t stream, const DsGemvArgs* args) {
+#define DS_F4_PREQ_MAX_K 12288u
+#define DS_F4_PREQ_MAX_K64 (DS_F4_PREQ_MAX_K >> 6)
+#define DS_F4_PREQ_SCRATCH_BYTES (static_cast<size_t>(2u * DS_F4_PREQ_MAX_K64) * (32u * sizeof(uint2) + 8u * sizeof(uint32_t)) + 256u)
+
+struct DsF4Scratch {
+    void* ptr = nullptr;
+    size_t bytes = 0;
+};
+static std::mutex g_ds_f4_mu;
+static DsF4Scratch g_ds_f4_scratch[8];
+
+static void* ds_get_f4_scratch(cudaStream_t st, size_t need_bytes) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 8) return nullptr;
+    DsF4Scratch& s = g_ds_f4_scratch[dev];
+    if (s.ptr != nullptr && s.bytes >= need_bytes) return s.ptr;
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(st, &status) == cudaSuccess && status != cudaStreamCaptureStatusNone) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(g_ds_f4_mu);
+    if (s.ptr != nullptr && s.bytes >= need_bytes) return s.ptr;
+    if (s.ptr != nullptr) {
+        cudaFree(s.ptr);
+        s.ptr = nullptr;
+        s.bytes = 0;
+    }
+    const size_t alloc_bytes = ((need_bytes > DS_F4_PREQ_SCRATCH_BYTES ? need_bytes : DS_F4_PREQ_SCRATCH_BYTES) + 255u) & ~static_cast<size_t>(255u);
+    if (cudaMalloc(&s.ptr, alloc_bytes) != cudaSuccess) {
+        s.ptr = nullptr;
+        s.bytes = 0;
+        return nullptr;
+    }
+    s.bytes = alloc_bytes;
+    return s.ptr;
+}
+
+static inline bool ds_f4mma_preq_enabled() {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char* v = getenv("LOOPY_DS_GEMV_F4MMA_PREQ");
+        enabled = (v != nullptr && v[0] == '0') ? 0 : 1;
+    }
+    return ds_mma_enabled() && enabled != 0;
+}
+
+static inline bool ds_quant_fast_enabled() {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char* v = getenv("LOOPY_DS_QUANT_FAST");
+        enabled = (v != nullptr && v[0] == '0') ? 0 : 1;
+    }
+    return enabled != 0;
+}
+
+static inline bool ds_norm_quant_enabled() {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char* v = getenv("LOOPY_DS_NORM_QUANT");
+        enabled = (v != nullptr && v[0] == '0') ? 0 : 1;
+    }
+    return ds_f4mma_preq_enabled() && enabled != 0;
+}
+
+static inline bool ds_base_preq_enabled() {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char* v = getenv("LOOPY_DS_BASE_PREQ");
+        enabled = (v != nullptr && v[0] == '0') ? 0 : 1;
+    }
+    return ds_norm_quant_enabled() && enabled != 0;
+}
+
+static bool ds_preq_ptrs(
+    cudaStream_t st, uint32_t n_cols, uint2*& out_b, uint32_t*& out_bs, float*& out_g
+) {
+    if ((n_cols & 63u) != 0u || n_cols > DS_F4_PREQ_MAX_K) return false;
+    const uint32_t n_k64 = n_cols >> 6;
+    const size_t b_bytes = static_cast<size_t>(2u * n_k64) * 32u * sizeof(uint2);
+    const size_t bs_bytes = static_cast<size_t>(2u * n_k64) * 8u * sizeof(uint32_t);
+    const size_t need = b_bytes + bs_bytes + 8u * sizeof(float);
+    uint8_t* base = reinterpret_cast<uint8_t*>(ds_get_f4_scratch(st, need));
+    if (base == nullptr) return false;
+    out_b = reinterpret_cast<uint2*>(base);
+    out_bs = reinterpret_cast<uint32_t*>(base + b_bytes);
+    out_g = reinterpret_cast<float*>(base + b_bytes + bs_bytes);
+    return true;
+}
+
+template <uint32_t BLOCK_WARPS>
+static __device__ __forceinline__ void ds_quant_f4_zero_slot(
+    uint32_t qt, uint32_t n_k64,
+    float* __restrict__ preq_g, uint2* __restrict__ preq_b, uint32_t* __restrict__ preq_bs
+) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    if (tid == 0u) preq_g[qt] = 0.0f;
+    for (uint32_t k64 = warp; k64 < n_k64; k64 += BLOCK_WARPS) {
+        if (lane == 0u) {
+            preq_bs[k64 * 8u + qt] = 0u;
+            preq_bs[(static_cast<size_t>(n_k64) + k64) * 8u + qt] = 0u;
+        }
+        if (lane < 8u) {
+            const uint32_t term = lane >> 2;
+            const uint32_t tig = lane & 3u;
+            preq_b[(static_cast<size_t>(term) * n_k64 + k64) * 32u + qt * 4u + tig] = make_uint2(0u, 0u);
+        }
+    }
+}
+
+template <uint32_t BLOCK_WARPS, bool ACT_LD, bool FAST_DIV>
+static __device__ __forceinline__ void ds_quant_f4_write_slot(
+    uint32_t qt, uint32_t n_k64, const float* __restrict__ src,
+    float G, float inv_G, float inv_g6,
+    uint32_t (&s_pk)[BLOCK_WARPS][2][8],
+    float* __restrict__ preq_g, uint2* __restrict__ preq_b, uint32_t* __restrict__ preq_bs
+) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t half_b = lane >> 4;
+    const uint32_t l = lane & 15u;
+    if (tid == 0u) preq_g[qt] = G;
+    const float g6 = __fmul_rn(G, 6.0f);
+    for (uint32_t k64 = warp; k64 < n_k64; k64 += BLOCK_WARPS) {
+        uint32_t bs_word[2] = {0u, 0u};
+        for (uint32_t pass = 0u; pass < 2u; ++pass) {
+            const uint32_t sub = 2u * pass + half_b;
+            const uint32_t idx = (k64 << 6) + sub * 16u + l;
+            float v = ACT_LD ? loopy_ld_act(src + idx) : src[idx];
+#pragma unroll
+            for (uint32_t term = 0u; term < 2u; ++term) {
+                float amax = fabsf(v);
+#pragma unroll
+                for (int o = 8; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+                const uint32_t sc = FAST_DIV
+                    ? ds_ue4m3_up(__fmul_rn(amax, inv_g6))
+                    : ds_ue4m3_up(__fdiv_rn(amax, g6));
+                const float S = __fmul_rn(ds_ue4m3(sc), G);
+                const float inv_S = (S > 0.0f)
+                    ? (FAST_DIV ? __fmul_rn(ds_ue4m3_rcp(sc), inv_G) : __fdiv_rn(1.0f, S))
+                    : 0.0f;
+                const float vs = __fmul_rn(v, inv_S);
+                const float vs_hi = __shfl_xor_sync(0xffffffffu, vs, 1);
+                uint32_t b8 = 0u;
+                if ((l & 1u) == 0u) b8 = S > 0.0f ? ds_e2m1x2_code(vs, vs_hi) : 0u;
+                b8 = __shfl_sync(0xffffffffu, b8, lane & ~1u);
+                const uint32_t c = (b8 >> (4u * (l & 1u))) & 0xFu;
+                if ((l & 1u) == 0u) {
+                    uint8_t* dst = reinterpret_cast<uint8_t*>(&s_pk[warp][term][sub * 2u]);
+                    dst[l >> 1] = static_cast<uint8_t>(b8);
+                }
+                if (l == 0u) {
+                    bs_word[term] |= (sc & 0xFFu) << (8u * sub);
+                }
+                if (term == 0u) v = __fsub_rn(v, __fmul_rn(ds_e2m1_val(c), S));
+            }
+        }
+        __syncwarp();
+#pragma unroll
+        for (uint32_t term = 0u; term < 2u; ++term) {
+            const uint32_t sc_all = bs_word[term] | __shfl_xor_sync(0xffffffffu, bs_word[term], 16);
+            if (lane == 0u) preq_bs[(static_cast<size_t>(term) * n_k64 + k64) * 8u + qt] = sc_all;
+        }
+        if (lane < 8u) {
+            const uint32_t term = lane >> 2;
+            const uint32_t tig = lane & 3u;
+            preq_b[(static_cast<size_t>(term) * n_k64 + k64) * 32u + qt * 4u + tig] =
+                make_uint2(s_pk[warp][term][tig], s_pk[warp][term][4u + tig]);
+        }
+        __syncwarp();
+    }
+}
+
+template <uint32_t BLOCK_T, bool CACHE_X, bool FAST_DIV>
+__global__ void __launch_bounds__(BLOCK_T) ds_quant_x_f4_1pass_kernel(
+    const float* __restrict__ x, uint32_t x_stride, uint32_t n_cols, uint32_t n_tok,
+    float* __restrict__ preq_g, uint2* __restrict__ preq_b, uint32_t* __restrict__ preq_bs
+) {
+    constexpr uint32_t BLOCK_WARPS = BLOCK_T >> 5;
+    LOOPY_PDL_ENTRY();
+    __shared__ float s_w[BLOCK_WARPS];
+    __shared__ float s_G;
+    __shared__ float s_invG;
+    __shared__ float s_invG6;
+    __shared__ uint32_t s_pk[BLOCK_WARPS][2][8];
+    __shared__ __align__(16) float s_x[CACHE_X ? 2048u : 4u];
+    const uint32_t t = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t n_k64 = n_cols >> 6;
+
+    if (t >= n_tok) {
+        ds_quant_f4_zero_slot<BLOCK_WARPS>(t, n_k64, preq_g, preq_b, preq_bs);
+        return;
+    }
+
+    const float* xt = x + static_cast<size_t>(t) * x_stride;
+    const float4* xt4 = reinterpret_cast<const float4*>(xt);
+    float4* sx4 = reinterpret_cast<float4*>(s_x);
+    float rmax = 0.0f;
+    for (uint32_t i = tid; i < (n_cols >> 2); i += BLOCK_T) {
+        const float4 v = loopy_ld_act(xt4 + i);
+        if constexpr (CACHE_X) sx4[i] = v;
+        rmax = fmaxf(rmax, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+    }
+    rmax = ds_warp_max(rmax);
+    if (lane == 0u) s_w[warp] = rmax;
+    __syncthreads();
+    if (tid == 0u) {
+        float gmax = 0.0f;
+#pragma unroll
+        for (uint32_t w = 0u; w < BLOCK_WARPS; ++w) gmax = fmaxf(gmax, s_w[w]);
+        const float G = gmax > 0.0f ? __fdiv_rn(gmax, 2688.0f) : 1.0f;
+        s_G = G;
+        if constexpr (FAST_DIV) {
+            s_invG = __fdiv_rn(1.0f, G);
+            s_invG6 = __fdiv_rn(1.0f, __fmul_rn(G, 6.0f));
+        }
+    }
+    __syncthreads();
+
+    ds_quant_f4_write_slot<BLOCK_WARPS, !CACHE_X, FAST_DIV>(
+        t, n_k64, CACHE_X ? s_x : xt,
+        s_G, FAST_DIV ? s_invG : 0.0f, FAST_DIV ? s_invG6 : 0.0f,
+        s_pk, preq_g, preq_b, preq_bs
+    );
+}
+
+__global__ void __launch_bounds__(512) ds_norm_quant_f4_kernel(
+    DsNormArgs a, float* __restrict__ preq_g, uint2* __restrict__ preq_b, uint32_t* __restrict__ preq_bs
+) {
+    LOOPY_PDL_ENTRY();
+    __shared__ float s_w[16];
+    __shared__ float s_G;
+    __shared__ float s_invG;
+    __shared__ float s_invG6;
+    __shared__ uint32_t s_pk[16][2][8];
+    __shared__ float s_x[2048];
+    const uint32_t t = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t n_k64 = 2048u >> 6;
+    const uint32_t row_off = a.pad;
+
+    if (t >= a.n_tok) {
+        ds_quant_f4_zero_slot<16u>(t, n_k64, preq_g, preq_b, preq_bs);
+        return;
+    }
+
+    const size_t off = static_cast<size_t>(t) * 2048u;
+    const float* pa = ds_p<const float>(a.a) + off;
+    const float* pb = a.b ? ds_p<const float>(a.b) + off : nullptr;
+    float* sum_out = a.sum_out ? ds_p<float>(a.sum_out) + off : nullptr;
+    float reg_v[4];
+    float part = 0.0f;
+#pragma unroll
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        const uint32_t i = tid + k * 512u;
+        float v = loopy_ld_act(pa + i);
+        if (pb) v = __fadd_rn(v, loopy_ld_act(pb + i));
+        if (sum_out) sum_out[i] = v;
+        reg_v[k] = v;
+        part = fmaf(v, v, part);
+    }
+    const float inv = ds_rms_inv(ds_cta_sum(part, s_w), 2048u, a.eps);
+    const float* gamma = ds_p<const float>(a.gamma);
+    float* out = ds_p<float>(a.out) + off;
+    float rmax = 0.0f;
+#pragma unroll
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        const uint32_t i = tid + k * 512u;
+        const float y = __fmul_rn(__fmul_rn(reg_v[k], inv), ds_ldw(gamma + i));
+        out[i] = y;
+        s_x[i] = y;
+        rmax = fmaxf(rmax, fabsf(y));
+    }
+
+    if (t < row_off) {
+        ds_quant_f4_zero_slot<16u>(a.n_tok - 1u, n_k64, preq_g, preq_b, preq_bs);
+        return;
+    }
+
+    const uint32_t qt = t - row_off;
+    rmax = ds_warp_max(rmax);
+    if (lane == 0u) s_w[warp] = rmax;
+    __syncthreads();
+    if (tid == 0u) {
+        float gmax = 0.0f;
+#pragma unroll
+        for (uint32_t w = 0u; w < 16u; ++w) gmax = fmaxf(gmax, s_w[w]);
+        const float G = gmax > 0.0f ? __fdiv_rn(gmax, 2688.0f) : 1.0f;
+        s_G = G;
+        s_invG = __fdiv_rn(1.0f, G);
+        s_invG6 = __fdiv_rn(1.0f, __fmul_rn(G, 6.0f));
+    }
+    __syncthreads();
+
+    ds_quant_f4_write_slot<16u, false, true>(
+        qt, n_k64, s_x, s_G, s_invG, s_invG6, s_pk, preq_g, preq_b, preq_bs
+    );
+}
+
+__global__ void __launch_bounds__(256) ds_base_mma_preq_kernel(
+    DsBaseArgs a, const uint2* __restrict__ preq_b, const uint32_t* __restrict__ preq_bs,
+    const float* __restrict__ preq_g, uint32_t fp4_swap
+) {
+    LOOPY_PDL_ENTRY();
+    constexpr uint32_t WARPS = 8u;
+    constexpr uint32_t RPC = WARPS * 16u;
+    __shared__ uint32_t s_ids[WARPS * 16u];
+
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t g = lane >> 2;
+    const uint32_t tig = lane & 3u;
+    const uint32_t live = ds_live_rows(ds_p<const DsStep>(a.st), a.n_short);
+    const uint32_t total_tiles = (live + RPC - 1u) / RPC;
+    const uint32_t n_tok = a.n_tok;
+    const uint32_t k64_n = a.d >> 6;
+    const size_t w_stride = a.d >> 1;
+    const size_t sc_stride = a.d >> 4;
+    float* base = ds_p<float>(a.base);
+    const uint32_t* ids = ds_p<const uint32_t>(a.ids);
+    const uint8_t* w_qs = ds_p<const uint8_t>(a.out_w.qs);
+    const uint8_t* w_sc = ds_p<const uint8_t>(a.out_w.scales);
+
+    const float g0 = loopy_ld_act(&preq_g[2u * tig]);
+    const float g1 = loopy_ld_act(&preq_g[2u * tig + 1u]);
+
+    for (uint32_t tile = blockIdx.x; tile < total_tiles; tile += gridDim.x) {
+        if (lane < 16u) {
+            const uint32_t rr = tile * RPC + warp * 16u + lane;
+            s_ids[warp * 16u + lane] = (rr < live) ? ds_short_id(ids, a.n_base, rr) : 0xFFFFFFFFu;
+        }
+        __syncwarp();
+        const uint32_t id0 = s_ids[warp * 16u + g];
+        const uint32_t id1 = s_ids[warp * 16u + g + 8u];
+        const uint32_t sf_id = ((lane ^ fp4_swap) & 1u) != 0u ? id1 : id0;
+        const bool ok0 = id0 != 0xFFFFFFFFu;
+        const bool ok1 = id1 != 0xFFFFFFFFu;
+        const bool sf_ok = sf_id != 0xFFFFFFFFu;
+        float acc[4] = {};
+        for (uint32_t k64 = 0u; k64 < k64_n; ++k64) {
+            const uint32_t col0 = k64 << 6;
+            const uint32_t* qp0 = ok0 ? reinterpret_cast<const uint32_t*>(w_qs + static_cast<size_t>(id0) * w_stride + (col0 >> 1)) : nullptr;
+            const uint32_t* qp1 = ok1 ? reinterpret_cast<const uint32_t*>(w_qs + static_cast<size_t>(id1) * w_stride + (col0 >> 1)) : nullptr;
+            uint32_t af[4];
+            af[0] = ok0 ? ds_ldw(qp0 + tig) : 0u;
+            af[1] = ok1 ? ds_ldw(qp1 + tig) : 0u;
+            af[2] = ok0 ? ds_ldw(qp0 + 4u + tig) : 0u;
+            af[3] = ok1 ? ds_ldw(qp1 + 4u + tig) : 0u;
+            const uint32_t sfa = sf_ok
+                ? ds_ldw(reinterpret_cast<const uint32_t*>(w_sc + static_cast<size_t>(sf_id) * sc_stride + (col0 >> 4)))
+                : 0u;
+            const uint2 bp0 = loopy_ld_act(&preq_b[k64 * 32u + lane]);
+            const uint32_t bs0 = loopy_ld_act(&preq_bs[k64 * 8u + g]);
+            const uint2 bp1 = loopy_ld_act(&preq_b[(k64_n + k64) * 32u + lane]);
+            const uint32_t bs1 = loopy_ld_act(&preq_bs[(k64_n + k64) * 8u + g]);
+            ds_omma(acc, af, bp0.x, bp0.y, sfa, bs0);
+            ds_omma(acc, af, bp1.x, bp1.y, sfa, bs1);
+        }
+        const uint32_t r0_w = tile * RPC + warp * 16u + g;
+        const uint32_t r1_w = r0_w + 8u;
+        const uint32_t t0 = 2u * tig;
+        const uint32_t t1 = t0 + 1u;
+        if (r0_w < live) {
+            if (t0 < n_tok) base[static_cast<size_t>(t0) * a.n_short + r0_w] = __fmul_rn(acc[0], g0);
+            if (t1 < n_tok) base[static_cast<size_t>(t1) * a.n_short + r0_w] = __fmul_rn(acc[1], g1);
+        }
+        if (r1_w < live) {
+            if (t0 < n_tok) base[static_cast<size_t>(t0) * a.n_short + r1_w] = __fmul_rn(acc[2], g0);
+            if (t1 < n_tok) base[static_cast<size_t>(t1) * a.n_short + r1_w] = __fmul_rn(acc[3], g1);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(128) ds_gemv_f4mma_preq_kernel(
+    DsGemvArgs a, const uint2* __restrict__ preq_b, const uint32_t* __restrict__ preq_bs,
+    const float* __restrict__ preq_g, uint32_t fp4_swap
+) {
+    LOOPY_PDL_ENTRY();
+    __shared__ float s_red[4u * 16u * 8u * 2u];
+    uint32_t si = 0u;
+    while (si + 1u < a.n_seg && blockIdx.x >= a.seg[si + 1u].cta0) ++si;
+    const DsSeg& s = a.seg[si];
+    const uint32_t row_base = (blockIdx.x - s.cta0) * 16u;
+    if (row_base >= s.w.n_rows) return;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    const uint32_t g = lane >> 2;
+    const uint32_t tig = lane & 3u;
+    const uint32_t r0_w = row_base + g;
+    const uint32_t r1_w = r0_w + 8u;
+    const bool ok0 = r0_w < s.w.n_rows;
+    const bool ok1 = r1_w < s.w.n_rows;
+    const uint32_t sf_row = (((lane ^ fp4_swap) & 1u) != 0u) ? r1_w : r0_w;
+    const bool sf_ok = sf_row < s.w.n_rows;
+
+    const uint32_t n_cols = s.w.n_cols;
+    const uint32_t k64_n = n_cols >> 6;
+    const size_t w_stride = n_cols >> 1;
+    const size_t sc_stride = n_cols >> 4;
+    const uint8_t* w_qs = ds_p<const uint8_t>(s.w.qs);
+    const uint8_t* w_sc = ds_p<const uint8_t>(s.w.scales);
+    const uint8_t* w2_qs = s.glu ? ds_p<const uint8_t>(s.w2.qs) : nullptr;
+    const uint8_t* w2_sc = s.glu ? ds_p<const uint8_t>(s.w2.scales) : nullptr;
+
+    float acc[4] = {};
+    float acc2[4] = {};
+    for (uint32_t k64 = warp; k64 < k64_n; k64 += 4u) {
+        const uint32_t col0 = k64 << 6;
+        const uint32_t* qp0 = ok0 ? reinterpret_cast<const uint32_t*>(w_qs + static_cast<size_t>(r0_w) * w_stride + (col0 >> 1)) : nullptr;
+        const uint32_t* qp1 = ok1 ? reinterpret_cast<const uint32_t*>(w_qs + static_cast<size_t>(r1_w) * w_stride + (col0 >> 1)) : nullptr;
+        uint32_t af[4];
+        af[0] = ok0 ? ds_ldw(qp0 + tig) : 0u;
+        af[1] = ok1 ? ds_ldw(qp1 + tig) : 0u;
+        af[2] = ok0 ? ds_ldw(qp0 + 4u + tig) : 0u;
+        af[3] = ok1 ? ds_ldw(qp1 + 4u + tig) : 0u;
+        const uint32_t sfa = sf_ok ? ds_ldw(reinterpret_cast<const uint32_t*>(w_sc + static_cast<size_t>(sf_row) * sc_stride + (col0 >> 4))) : 0u;
+        const uint2 bp0 = loopy_ld_act(&preq_b[k64 * 32u + lane]);
+        const uint32_t bs0 = loopy_ld_act(&preq_bs[k64 * 8u + g]);
+        const uint2 bp1 = loopy_ld_act(&preq_b[(k64_n + k64) * 32u + lane]);
+        const uint32_t bs1 = loopy_ld_act(&preq_bs[(k64_n + k64) * 8u + g]);
+        ds_omma(acc, af, bp0.x, bp0.y, sfa, bs0);
+        ds_omma(acc, af, bp1.x, bp1.y, sfa, bs1);
+        if (s.glu) {
+            const uint32_t* qp20 = ok0 ? reinterpret_cast<const uint32_t*>(w2_qs + static_cast<size_t>(r0_w) * w_stride + (col0 >> 1)) : nullptr;
+            const uint32_t* qp21 = ok1 ? reinterpret_cast<const uint32_t*>(w2_qs + static_cast<size_t>(r1_w) * w_stride + (col0 >> 1)) : nullptr;
+            uint32_t af2[4];
+            af2[0] = ok0 ? ds_ldw(qp20 + tig) : 0u;
+            af2[1] = ok1 ? ds_ldw(qp21 + tig) : 0u;
+            af2[2] = ok0 ? ds_ldw(qp20 + 4u + tig) : 0u;
+            af2[3] = ok1 ? ds_ldw(qp21 + 4u + tig) : 0u;
+            const uint32_t sfa2 = sf_ok ? ds_ldw(reinterpret_cast<const uint32_t*>(w2_sc + static_cast<size_t>(sf_row) * sc_stride + (col0 >> 4))) : 0u;
+            ds_omma(acc2, af2, bp0.x, bp0.y, sfa2, bs0);
+            ds_omma(acc2, af2, bp1.x, bp1.y, sfa2, bs1);
+        }
+    }
+
+    const float g0 = loopy_ld_act(&preq_g[2u * tig]);
+    const float g1 = loopy_ld_act(&preq_g[2u * tig + 1u]);
+    const size_t woff = (static_cast<size_t>(warp) * 16u) * 8u + 2u * tig;
+    s_red[woff + g * 8u] = __fmul_rn(acc[0], g0);
+    s_red[woff + g * 8u + 1u] = __fmul_rn(acc[1], g1);
+    s_red[woff + (g + 8u) * 8u] = __fmul_rn(acc[2], g0);
+    s_red[woff + (g + 8u) * 8u + 1u] = __fmul_rn(acc[3], g1);
+    if (s.glu) {
+        float* s_red2 = s_red + 4u * 16u * 8u;
+        s_red2[woff + g * 8u] = __fmul_rn(acc2[0], g0);
+        s_red2[woff + g * 8u + 1u] = __fmul_rn(acc2[1], g1);
+        s_red2[woff + (g + 8u) * 8u] = __fmul_rn(acc2[2], g0);
+        s_red2[woff + (g + 8u) * 8u + 1u] = __fmul_rn(acc2[3], g1);
+    }
+    __syncthreads();
+
+    const float* s_red2 = s_red + 4u * 16u * 8u;
+    const float* bias = s.bias ? ds_p<const float>(s.bias) : nullptr;
+    float* out = ds_p<float>(s.out);
+    for (uint32_t idx = tid; idx < 16u * a.n_tok; idx += 128u) {
+        const uint32_t lr = idx / a.n_tok;
+        const uint32_t t = idx - lr * a.n_tok;
+        const uint32_t row = row_base + lr;
+        if (row >= s.w.n_rows) continue;
+        float y = 0.0f;
+#pragma unroll
+        for (uint32_t w = 0u; w < 4u; ++w) y = __fadd_rn(y, s_red[(w * 16u + lr) * 8u + t]);
+        if (s.glu) {
+            float u = 0.0f;
+#pragma unroll
+            for (uint32_t w = 0u; w < 4u; ++w) u = __fadd_rn(u, s_red2[(w * 16u + lr) * 8u + t]);
+            y = __fmul_rn(ds_silu(y), u);
+        }
+        if (bias != nullptr) y = __fadd_rn(y, ds_ldw(bias + row));
+        out[static_cast<size_t>(t) * s.out_stride + row] = y;
+    }
+}
+
+__global__ void __launch_bounds__(128) ds_gemv_f4mma_splitk_preq_kernel(
+    DsGemvArgs a, const uint2* __restrict__ preq_b, const uint32_t* __restrict__ preq_bs,
+    const float* __restrict__ preq_g, uint64_t scratch, uint32_t split_k, uint32_t fp4_swap
+) {
+    LOOPY_PDL_ENTRY();
+    __shared__ float s_red[4u * 16u * 8u];
+    const DsSeg& s = a.seg[0];
+    const uint32_t row_base = blockIdx.x * 16u;
+    const uint32_t sk = blockIdx.y;
+    if (row_base >= s.w.n_rows || sk >= split_k) return;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    const uint32_t g = lane >> 2;
+    const uint32_t tig = lane & 3u;
+    const uint32_t r0_w = row_base + g;
+    const uint32_t r1_w = r0_w + 8u;
+    const bool ok0 = r0_w < s.w.n_rows;
+    const bool ok1 = r1_w < s.w.n_rows;
+    const uint32_t sf_row = (((lane ^ fp4_swap) & 1u) != 0u) ? r1_w : r0_w;
+    const bool sf_ok = sf_row < s.w.n_rows;
+
+    const uint32_t n_cols = s.w.n_cols;
+    const uint32_t k64_n = n_cols >> 6;
+    const uint32_t per_s = (k64_n + split_k - 1u) / split_k;
+    const uint32_t k64_0 = min(k64_n, sk * per_s);
+    const uint32_t k64_1 = min(k64_n, k64_0 + per_s);
+    const size_t w_stride = n_cols >> 1;
+    const size_t sc_stride = n_cols >> 4;
+    const uint8_t* w_qs = ds_p<const uint8_t>(s.w.qs);
+    const uint8_t* w_sc = ds_p<const uint8_t>(s.w.scales);
+
+    float acc[4] = {};
+    for (uint32_t k64 = k64_0 + warp; k64 < k64_1; k64 += 4u) {
+        const uint32_t col0 = k64 << 6;
+        const uint32_t* qp0 = ok0 ? reinterpret_cast<const uint32_t*>(w_qs + static_cast<size_t>(r0_w) * w_stride + (col0 >> 1)) : nullptr;
+        const uint32_t* qp1 = ok1 ? reinterpret_cast<const uint32_t*>(w_qs + static_cast<size_t>(r1_w) * w_stride + (col0 >> 1)) : nullptr;
+        uint32_t af[4];
+        af[0] = ok0 ? ds_ldw(qp0 + tig) : 0u;
+        af[1] = ok1 ? ds_ldw(qp1 + tig) : 0u;
+        af[2] = ok0 ? ds_ldw(qp0 + 4u + tig) : 0u;
+        af[3] = ok1 ? ds_ldw(qp1 + 4u + tig) : 0u;
+        const uint32_t sfa = sf_ok ? ds_ldw(reinterpret_cast<const uint32_t*>(w_sc + static_cast<size_t>(sf_row) * sc_stride + (col0 >> 4))) : 0u;
+        const uint2 bp0 = loopy_ld_act(&preq_b[k64 * 32u + lane]);
+        const uint32_t bs0 = loopy_ld_act(&preq_bs[k64 * 8u + g]);
+        const uint2 bp1 = loopy_ld_act(&preq_b[(k64_n + k64) * 32u + lane]);
+        const uint32_t bs1 = loopy_ld_act(&preq_bs[(k64_n + k64) * 8u + g]);
+        ds_omma(acc, af, bp0.x, bp0.y, sfa, bs0);
+        ds_omma(acc, af, bp1.x, bp1.y, sfa, bs1);
+    }
+
+    const float g0 = loopy_ld_act(&preq_g[2u * tig]);
+    const float g1 = loopy_ld_act(&preq_g[2u * tig + 1u]);
+    const size_t woff = (static_cast<size_t>(warp) * 16u) * 8u + 2u * tig;
+    s_red[woff + g * 8u] = __fmul_rn(acc[0], g0);
+    s_red[woff + g * 8u + 1u] = __fmul_rn(acc[1], g1);
+    s_red[woff + (g + 8u) * 8u] = __fmul_rn(acc[2], g0);
+    s_red[woff + (g + 8u) * 8u + 1u] = __fmul_rn(acc[3], g1);
+    __syncthreads();
+
+    float* dst = ds_p<float>(scratch) + static_cast<size_t>(sk) * a.n_tok * s.out_stride;
+    for (uint32_t idx = tid; idx < 16u * a.n_tok; idx += 128u) {
+        const uint32_t lr = idx / a.n_tok;
+        const uint32_t t = idx - lr * a.n_tok;
+        const uint32_t row = row_base + lr;
+        if (row >= s.w.n_rows) continue;
+        float y = 0.0f;
+#pragma unroll
+        for (uint32_t w = 0u; w < 4u; ++w) y = __fadd_rn(y, s_red[(w * 16u + lr) * 8u + t]);
+        dst[static_cast<size_t>(t) * s.out_stride + row] = y;
+    }
+}
+
+static bool ds_launch_quant_f4(
+    uint64_t stream, uint64_t x_ptr, uint32_t x_stride, uint32_t n_cols, uint32_t n_tok,
+    uint2*& out_b, uint32_t*& out_bs, float*& out_g
+) {
+    if (!ds_f4mma_preq_enabled() || n_tok == 0u || n_tok > 8u) {
+        return false;
+    }
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(stream));
+    if (!ds_preq_ptrs(st, n_cols, out_b, out_bs, out_g)) return false;
+    const float* x = ds_p<const float>(x_ptr);
+    if (ds_quant_fast_enabled()) {
+        if (n_cols <= 2048u) {
+            return ds_launch(
+                ds_quant_x_f4_1pass_kernel<512u, true, true>, dim3(8u), dim3(512), 0, stream,
+                x, x_stride, n_cols, n_tok, out_g, out_b, out_bs
+            ) == 0;
+        }
+        return ds_launch(
+            ds_quant_x_f4_1pass_kernel<512u, false, true>, dim3(8u), dim3(512), 0, stream,
+            x, x_stride, n_cols, n_tok, out_g, out_b, out_bs
+        ) == 0;
+    }
+    return ds_launch(
+        ds_quant_x_f4_1pass_kernel<256u, false, false>, dim3(8u), dim3(256), 0, stream,
+        x, x_stride, n_cols, n_tok, out_g, out_b, out_bs
+    ) == 0;
+}
+
+extern "C" int32_t loopy_cuda_ds_norm_quant_f4(uint64_t stream, const DsNormArgs* args) {
+    const DsNormArgs a = *args;
+    if (a.n_tok == 0u || a.n_tok > DS_MAX_TOK || a.d == 0u) return DS_BAD;
+    if (!ds_norm_quant_enabled() || a.d != 2048u || a.n_tok > 8u || a.pad > 1u) {
+        return ds_launch(ds_norm_kernel, dim3(a.n_tok), dim3(256), 0, stream, a);
+    }
+    uint2* preq_b = nullptr;
+    uint32_t* preq_bs = nullptr;
+    float* preq_g = nullptr;
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(stream));
+    if (!ds_preq_ptrs(st, a.d, preq_b, preq_bs, preq_g)) {
+        return ds_launch(ds_norm_kernel, dim3(a.n_tok), dim3(256), 0, stream, a);
+    }
+    return ds_launch(
+        ds_norm_quant_f4_kernel, dim3(8u), dim3(512), 0, stream,
+        a, preq_g, preq_b, preq_bs
+    );
+}
+
+static int32_t ds_gemv_impl(uint64_t stream, const DsGemvArgs* args, bool reuse_preq) {
     DsGemvArgs a = *args;
     if (a.n_seg == 0u || a.n_seg > DS_MAX_SEGS || a.n_tok == 0u || a.n_tok > DS_MAX_TOK) return DS_BAD;
     if (a.x_stride % 4u != 0u) return DS_BAD;
@@ -2071,6 +2782,32 @@ extern "C" int32_t loopy_cuda_ds_gemv(uint64_t stream, const DsGemvArgs* args) {
         if (s.w.n_cols > max_k) max_k = s.w.n_cols;
     }
     if (all_nvfp4_mma && a.n_tok > 0u) {
+        bool same_x = (a.n_tok <= 8u);
+        for (uint32_t i = 1u; i < a.n_seg; ++i) {
+            if (a.seg[i].x != a.seg[0].x || a.seg[i].w.n_cols != a.seg[0].w.n_cols) same_x = false;
+        }
+        uint2* preq_b = nullptr;
+        uint32_t* preq_bs = nullptr;
+        float* preq_g = nullptr;
+        if (same_x) {
+            uint32_t grid = 0u;
+            for (uint32_t i = 0u; i < a.n_seg; ++i) {
+                DsSeg& s = a.seg[i];
+                s.cta0 = grid;
+                s.n_cta = (s.w.n_rows + 15u) / 16u;
+                grid += s.n_cta;
+            }
+            cudaStream_t st = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(stream));
+            const bool have_preq = (reuse_preq && ds_norm_quant_enabled() && max_k == 2048u)
+                ? ds_preq_ptrs(st, max_k, preq_b, preq_bs, preq_g)
+                : ds_launch_quant_f4(stream, a.seg[0].x, a.x_stride, max_k, a.n_tok, preq_b, preq_bs, preq_g);
+            if (have_preq) {
+                return ds_launch(
+                    ds_gemv_f4mma_preq_kernel, dim3(grid), dim3(128), 0, stream,
+                    a, preq_b, preq_bs, preq_g, ds_fp4_swap()
+                );
+            }
+        }
         uint32_t grid = 0u;
         for (uint32_t i = 0u; i < a.n_seg; ++i) {
             DsSeg& s = a.seg[i];
@@ -2110,6 +2847,77 @@ extern "C" int32_t loopy_cuda_ds_gemv(uint64_t stream, const DsGemvArgs* args) {
         case 8u: return ds_gemv_nt<8u>(stream, a, lpr, grid, kchunk);
         default: return ds_gemv_nt<16u>(stream, a, lpr, grid, kchunk);
     }
+}
+
+extern "C" int32_t loopy_cuda_ds_gemv(uint64_t stream, const DsGemvArgs* args) {
+    return ds_gemv_impl(stream, args, false);
+}
+
+extern "C" int32_t loopy_cuda_ds_gemv_preq(uint64_t stream, const DsGemvArgs* args) {
+    return ds_gemv_impl(stream, args, true);
+}
+
+static int32_t ds_gemv_splitk_impl(
+    uint64_t stream, const DsGemvArgs* args, uint64_t scratch, uint32_t split_k, bool reuse_preq
+) {
+    const DsGemvArgs a = *args;
+    const DsSeg& s = a.seg[0];
+    if (split_k <= 1u || scratch == 0u || a.n_seg != 1u || s.glu || a.n_tok == 0u || a.n_tok > 8u
+        || !ds_mma_enabled() || s.w.fmt != DS_FMT_NVFP4 || (s.w.n_cols % 64u) != 0u
+        || (s.w.qs & 15u) != 0u || (s.w.scales & 3u) != 0u || (s.x & 15u) != 0u
+        || s.out_stride < s.w.n_rows || split_k > (s.w.n_cols >> 6)) {
+        return ds_gemv_impl(stream, args, reuse_preq);
+    }
+    if (!ds_mat_ok(s.w) || s.w.n_cols > a.x_stride || s.out == 0u || s.x == 0u || (a.x_stride & 3u) != 0u) {
+        return DS_BAD;
+    }
+    const uint32_t grid_rows = (s.w.n_rows + 15u) / 16u;
+    uint2* preq_b = nullptr;
+    uint32_t* preq_bs = nullptr;
+    float* preq_g = nullptr;
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(stream));
+    const bool have_preq = (reuse_preq && ds_norm_quant_enabled() && s.w.n_cols == 2048u)
+        ? ds_preq_ptrs(st, s.w.n_cols, preq_b, preq_bs, preq_g)
+        : ds_launch_quant_f4(stream, s.x, a.x_stride, s.w.n_cols, a.n_tok, preq_b, preq_bs, preq_g);
+    if (have_preq) {
+        const int32_t err = ds_launch(
+            ds_gemv_f4mma_splitk_preq_kernel, dim3(grid_rows, split_k), dim3(128), 0, stream,
+            a, preq_b, preq_bs, preq_g, scratch, split_k, ds_fp4_swap()
+        );
+        if (err != 0) return err;
+        return ds_launch(
+            ds_splitk_reduce_kernel, dim3((s.w.n_rows + 255u) / 256u, a.n_tok), dim3(256), 0, stream,
+            s.w.n_rows, a.n_tok, s.out_stride, split_k, scratch, s.bias, s.out
+        );
+    }
+    const uint32_t n_k64 = s.w.n_cols >> 6;
+    const uint32_t max_slice = ((n_k64 + split_k - 1u) / split_k) << 6;
+    const uint32_t kchunk = max_slice <= 1152u ? max_slice : 1152u;
+    const size_t smem = ds_f16mma_smem_bytes(4u, 8u, kchunk, false);
+    if (smem > 48u * 1024u) {
+        return ds_gemv_impl(stream, args, reuse_preq);
+    }
+    const int32_t err = ds_launch(
+        ds_gemv_mma_splitk_kernel<1u>, dim3(grid_rows, split_k), dim3(128), smem, stream,
+        a, kchunk, scratch, split_k
+    );
+    if (err != 0) return err;
+    return ds_launch(
+        ds_splitk_reduce_kernel, dim3((s.w.n_rows + 255u) / 256u, a.n_tok), dim3(256), 0, stream,
+        s.w.n_rows, a.n_tok, s.out_stride, split_k, scratch, s.bias, s.out
+    );
+}
+
+extern "C" int32_t loopy_cuda_ds_gemv_splitk(
+    uint64_t stream, const DsGemvArgs* args, uint64_t scratch, uint32_t split_k
+) {
+    return ds_gemv_splitk_impl(stream, args, scratch, split_k, false);
+}
+
+extern "C" int32_t loopy_cuda_ds_gemv_splitk_preq(
+    uint64_t stream, const DsGemvArgs* args, uint64_t scratch, uint32_t split_k
+) {
+    return ds_gemv_splitk_impl(stream, args, scratch, split_k, true);
 }
 
 extern "C" int32_t loopy_cuda_ds_attn(uint64_t stream, const DsAttnArgs* args) {
@@ -2219,6 +3027,32 @@ extern "C" int32_t loopy_cuda_ds_base(uint64_t stream, const DsBaseArgs* args) {
         case 8u: return ds_base_nt<8u>(stream, a, lpr, grid, kchunk, smem);
         default: return ds_base_nt<16u>(stream, a, lpr, grid, kchunk, smem);
     }
+}
+
+extern "C" int32_t loopy_cuda_ds_base_preq(uint64_t stream, const DsBaseArgs* args) {
+    const DsBaseArgs a = *args;
+    if (a.n_tok == 0u || a.n_tok >= DS_MAX_TOK || a.n_short == 0u || a.n_base > a.n_short) return DS_BAD;
+    if (!ds_mat_ok(a.out_w) || a.out_w.n_cols != a.d || a.d % 4u != 0u) return DS_BAD;
+    if (a.n_base > a.out_w.n_rows || (a.n_short > a.n_base && a.ids == 0u)) return DS_BAD;
+    if (ds_base_preq_enabled() && ds_base_mma_enabled(a.n_tok) && a.n_tok <= 8u
+        && a.d == 2048u && a.out_w.fmt == DS_FMT_NVFP4 && (a.d % 64u) == 0u
+        && (a.out_w.qs & 3u) == 0u && (a.out_w.scales & 3u) == 0u) {
+        uint2* preq_b = nullptr;
+        uint32_t* preq_bs = nullptr;
+        float* preq_g = nullptr;
+        cudaStream_t st = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(stream));
+        if (ds_preq_ptrs(st, a.d, preq_b, preq_bs, preq_g)) {
+            const uint32_t rpc = 8u * 16u;
+            const uint32_t total_tiles = (a.n_short + rpc - 1u) / rpc;
+            const uint32_t max_ctas = ds_sm_count() * 6u;
+            const uint32_t grid = total_tiles < max_ctas ? total_tiles : max_ctas;
+            return ds_launch(
+                ds_base_mma_preq_kernel, dim3(grid), dim3(256), 0, stream,
+                a, preq_b, preq_bs, preq_g, ds_fp4_swap()
+            );
+        }
+    }
+    return loopy_cuda_ds_base(stream, args);
 }
 
 extern "C" int32_t loopy_cuda_ds_joint(uint64_t stream, const DsJointArgs* args) {

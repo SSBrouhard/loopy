@@ -4,6 +4,7 @@ pub mod gguf;
 pub mod iq_grids;
 pub mod pack;
 pub mod quant;
+pub mod safetensors;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod synthetic;
 pub mod tokenizer;
@@ -23,6 +24,9 @@ pub use pack::{
     qwen4_moe_down_packed_layout_params, qwen4_moe_gu_packed_layout_params,
     qwen4_packed_moe_supported, LoopyPack, PackedEntry, PackedLayout, LOOPY_PACK_MAGIC,
     LOOPY_PACK_PAGE_ALIGN, LOOPY_PACK_TENSOR_ALIGN, LOOPY_PACK_VERSION,
+};
+pub use safetensors::{
+    DFlash2Config, DFlash2InnerConfig, SafetensorsFile, SafetensorsTensorInfo,
 };
 pub use quant::{
     dequantize_row, dequantize_row_bf16, dequantize_row_f16, dequantize_row_f32,

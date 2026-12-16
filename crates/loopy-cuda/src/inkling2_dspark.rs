@@ -7,7 +7,7 @@ use crate::ffi::check_cuda;
 
 pub const DS_MAX_TOK: usize = 16;
 pub const DS_MAX_FEATS: usize = 8;
-pub const DS_MAX_SEGS: usize = 8;
+pub const DS_MAX_SEGS: usize = 16;
 pub const DS_MAX_LAYERS: usize = 4;
 pub const DS_MAX_HEAD_DIM: usize = 256;
 pub const DS_MAX_RANK: usize = 512;
@@ -231,11 +231,26 @@ pub struct DsArgmaxArgs {
 extern "C" {
     fn loopy_cuda_ds_embed(stream: u64, args: *const DsEmbedArgs) -> i32;
     fn loopy_cuda_ds_norm(stream: u64, args: *const DsNormArgs) -> i32;
+    fn loopy_cuda_ds_norm_quant_f4(stream: u64, args: *const DsNormArgs) -> i32;
     fn loopy_cuda_ds_gemv(stream: u64, args: *const DsGemvArgs) -> i32;
+    fn loopy_cuda_ds_gemv_preq(stream: u64, args: *const DsGemvArgs) -> i32;
+    fn loopy_cuda_ds_gemv_splitk(
+        stream: u64,
+        args: *const DsGemvArgs,
+        scratch: u64,
+        split_k: u32,
+    ) -> i32;
+    fn loopy_cuda_ds_gemv_splitk_preq(
+        stream: u64,
+        args: *const DsGemvArgs,
+        scratch: u64,
+        split_k: u32,
+    ) -> i32;
     fn loopy_cuda_ds_attn(stream: u64, args: *const DsAttnArgs) -> i32;
     fn loopy_cuda_ds_ctx_mix(stream: u64, args: *const DsMixArgs) -> i32;
     fn loopy_cuda_ds_ctx_store(stream: u64, args: *const DsStoreArgs) -> i32;
     fn loopy_cuda_ds_base(stream: u64, args: *const DsBaseArgs) -> i32;
+    fn loopy_cuda_ds_base_preq(stream: u64, args: *const DsBaseArgs) -> i32;
     fn loopy_cuda_ds_joint(stream: u64, args: *const DsJointArgs) -> i32;
     fn loopy_cuda_ds_markov(stream: u64, args: *const DsMarkovArgs, out_n_cta: *mut u32) -> i32;
     fn loopy_cuda_ds_argmax(stream: u64, args: *const DsArgmaxArgs) -> i32;
@@ -261,8 +276,34 @@ pub fn norm(stream: &CudaStream, args: &DsNormArgs) -> Result<()> {
     check_cuda(unsafe { loopy_cuda_ds_norm(stream.raw(), args) })
 }
 
+pub fn norm_quant_f4(stream: &CudaStream, args: &DsNormArgs) -> Result<()> {
+    check_cuda(unsafe { loopy_cuda_ds_norm_quant_f4(stream.raw(), args) })
+}
+
 pub fn gemv(stream: &CudaStream, args: &DsGemvArgs) -> Result<()> {
     check_cuda(unsafe { loopy_cuda_ds_gemv(stream.raw(), args) })
+}
+
+pub fn gemv_preq(stream: &CudaStream, args: &DsGemvArgs) -> Result<()> {
+    check_cuda(unsafe { loopy_cuda_ds_gemv_preq(stream.raw(), args) })
+}
+
+pub fn gemv_splitk(
+    stream: &CudaStream,
+    args: &DsGemvArgs,
+    scratch: u64,
+    split_k: u32,
+) -> Result<()> {
+    check_cuda(unsafe { loopy_cuda_ds_gemv_splitk(stream.raw(), args, scratch, split_k) })
+}
+
+pub fn gemv_splitk_preq(
+    stream: &CudaStream,
+    args: &DsGemvArgs,
+    scratch: u64,
+    split_k: u32,
+) -> Result<()> {
+    check_cuda(unsafe { loopy_cuda_ds_gemv_splitk_preq(stream.raw(), args, scratch, split_k) })
 }
 
 pub fn attn(stream: &CudaStream, args: &DsAttnArgs) -> Result<()> {
@@ -279,6 +320,10 @@ pub fn ctx_store(stream: &CudaStream, args: &DsStoreArgs) -> Result<()> {
 
 pub fn base(stream: &CudaStream, args: &DsBaseArgs) -> Result<()> {
     check_cuda(unsafe { loopy_cuda_ds_base(stream.raw(), args) })
+}
+
+pub fn base_preq(stream: &CudaStream, args: &DsBaseArgs) -> Result<()> {
+    check_cuda(unsafe { loopy_cuda_ds_base_preq(stream.raw(), args) })
 }
 
 pub fn joint(stream: &CudaStream, args: &DsJointArgs) -> Result<()> {

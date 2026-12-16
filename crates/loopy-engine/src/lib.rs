@@ -77,14 +77,15 @@ pub use weights::{
 #[cfg(not(target_os = "macos"))]
 pub use cuda::{
     dspark_policy_from_env, dspark_policy_from_env_with, generate_dspark, generate_dspark_with,
-    warmup_dspark, AssistantWeights, BatchEngineConfig, BatchGemma4Engine, BatchInkling2Engine,
-    BatchQwen4Engine, BatchRunStats, BatchStepOutput, BatchStreamOutput, BatchedKvCache,
-    CudaDSparkDrafter, CudaInkling2Engine, CudaQwen4Engine, DSparkCudaOptions, DSparkRunStats,
-    EngineConfig, ForwardWindowOutput, Gemma4Assistant, Gemma4Engine, Inkling2RepackMode,
-    Inkling2Weights, KvCache, LoadOptions, ModelWeights, PrefillOutput, Qwen4Weights,
-    SamplingMode, UnifiedMtpStepResult, DEFAULT_MTP_DRAFT_CONF, DEFAULT_MTP_K_MAX,
-    DEFAULT_SWA_SLACK, INKLING2_MAX_BATCH_SEQS, INKLING2_MAX_WINDOW, MAX_ASSISTANT_DRAFT_LEN,
-    MAX_BATCH_SEQS,
+    generate_qwen4_dflash2, warmup_dspark, warmup_qwen4_dflash2, AssistantWeights,
+    BatchEngineConfig, BatchGemma4Engine, BatchInkling2Engine, BatchQwen4Engine, BatchRunStats,
+    BatchStepOutput, BatchStreamOutput, BatchedKvCache, CudaDSparkDrafter, CudaInkling2Engine,
+    CudaQwen4DFlash2Drafter, CudaQwen4Engine, DSparkCudaOptions, DSparkRunStats, EngineConfig,
+    ForwardWindowOutput, Gemma4Assistant, Gemma4Engine, Inkling2RepackMode, Inkling2Weights,
+    KvCache, LoadOptions, ModelWeights, PrefillOutput, Q4DFlashDebugOut, Q4DFlashOptions,
+    Q4DFlashRunStats, Qwen4Weights, SamplingMode, UnifiedMtpStepResult, DEFAULT_MTP_DRAFT_CONF,
+    DEFAULT_MTP_K_MAX, DEFAULT_SWA_SLACK, INKLING2_MAX_BATCH_SEQS, INKLING2_MAX_WINDOW,
+    MAX_ASSISTANT_DRAFT_LEN, MAX_BATCH_SEQS,
 };
 
 pub use error::{EngineError, Result};

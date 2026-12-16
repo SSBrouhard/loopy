@@ -5,8 +5,10 @@ use std::sync::Arc;
 
 use loopy_core::{greedy_argmax, CpuQwen4Model, CpuQwen4State, SamplingParams};
 use loopy_engine::{
-    BatchEngineConfig, BatchQwen4Engine, CudaQwen4Engine, Device, EngineConfig, GenerateConfig,
-    Qwen4Weights, SamplingMode, SpecMode, UnifiedMtpStepResult,
+    generate_qwen4_dflash2, warmup_qwen4_dflash2, BatchEngineConfig, BatchQwen4Engine,
+    CudaQwen4DFlash2Drafter, CudaQwen4Engine, Device, EngineConfig, GenerateConfig,
+    Q4DFlashOptions, Q4DFlashRunStats, Qwen4Weights, SamplingMode, SpecMode,
+    UnifiedMtpStepResult,
 };
 use loopy_gguf::{
     build_mini_qwen4_gguf, format_qwen4_chat, ChatMessage, GgufFile, MiniQwen4Spec, Tokenizer,
@@ -5128,6 +5130,408 @@ fn test_cuda_flash_attention_prefill_br64_parity() {
         assert!(
             diff < 1e-3,
             "FA br64 n_tok={n_tok} max_abs_diff={diff}"
+        );
+    }
+}
+
+/// Phase 1/2 microbenchmark on real Qwen4-35B-A3B Q4_K_M measuring:
+/// 1) `forward_window` (T=1) & `forward_verify_with_replay` (T=1..16) wall/gpu ms
+/// 2) `commit_verify_replay` rollback cost at T=8 (n_keep=1 vs 4 vs 8)
+/// 3) Per-stage GPU execution breakdown at T=1 and T=8
+/// 4) Greedy token parity on `short_qa` against `SpecMode::Off`.
+#[test]
+#[ignore]
+fn bench_cuda_qwen4_verify_widths() {
+    let model_path = std::env::var("LOOPY_QWEN4_MODEL")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            let home = std::env::var("HOME").expect("HOME env");
+            PathBuf::from(home).join(".cache/loopy/models/Qwen4-35B-A3B-Q4_K_M.gguf")
+        });
+    assert!(
+        model_path.exists(),
+        "Real Qwen4 GGUF not found at {}",
+        model_path.display()
+    );
+
+    let device = Device::system_default().expect("cuda device");
+    let weights =
+        Arc::new(Qwen4Weights::load_from_gguf(device, &model_path).expect("load real Qwen4"));
+    let tokenizer = Tokenizer::from_gguf(weights.gguf()).expect("tokenizer");
+    let mut engine = CudaQwen4Engine::new(Arc::clone(&weights), EngineConfig::default())
+        .expect("cuda qwen4 engine");
+    engine.warmup().expect("warmup");
+
+    let prompt_str = format_qwen4_chat(
+        &[ChatMessage::user(
+            "Build a single-file HTML5 neon arcade shooter game with canvas rendering.",
+        )],
+        false,
+    );
+    let prompt_toks = tokenizer
+        .encode(&prompt_str, tokenizer.add_bos_token())
+        .expect("encode");
+
+    let median_f64 = |mut v: Vec<f64>| -> f64 {
+        v.sort_by(|a, b| a.total_cmp(b));
+        v[v.len() / 2]
+    };
+
+    // 1. Non-replay T=1 decode graph baseline.
+    engine.reset().expect("reset");
+    engine.prefill(&prompt_toks, SamplingMode::Greedy).expect("prefill");
+    let mut cur = 123u32;
+    for _ in 0..5 {
+        cur = engine.forward_window(&[cur], SamplingMode::Greedy).expect("warmup t1").token_ids[0];
+    }
+    let mut g_t1 = Vec::new();
+    let mut w_t1 = Vec::new();
+    for _ in 0..25 {
+        let out = engine.forward_window(&[cur], SamplingMode::Greedy).expect("step t1");
+        cur = out.token_ids[0];
+        g_t1.push(out.gpu_ms as f64);
+        w_t1.push(out.wall_ms);
+    }
+    let med_g = median_f64(g_t1);
+    let med_w = median_f64(w_t1);
+    eprintln!(
+        "[verify-bench] decode_graph T=1: gpu={med_g:.3} ms  wall={med_w:.3} ms  ({:.1} tok/s)",
+        1000.0 / med_w
+    );
+
+    // 2. Verify-with-replay widths T = 1, 2, 3, 4, 6, 8, 12, 16.
+    for &t in &[1usize, 2, 3, 4, 6, 8, 12, 16] {
+        engine.reset().expect("reset");
+        engine.prefill(&prompt_toks, SamplingMode::Greedy).expect("prefill");
+        let win: Vec<u32> = (0..t).map(|i| 100 + (i as u32) * 7).collect();
+        for _ in 0..3 {
+            let start = engine.seq_len();
+            let _ = engine
+                .forward_verify_with_replay(&win, SamplingMode::Greedy)
+                .expect("warmup verify");
+            if t > 1 {
+                engine
+                    .commit_verify_replay(start, t, t, &[], false)
+                    .expect("warmup commit");
+            }
+        }
+        let mut gpus = Vec::new();
+        let mut walls = Vec::new();
+        for _ in 0..20 {
+            let start = engine.seq_len();
+            let t0 = std::time::Instant::now();
+            let out = engine
+                .forward_verify_with_replay(&win, SamplingMode::Greedy)
+                .expect("verify step");
+            if t > 1 {
+                engine
+                    .commit_verify_replay(start, t, t, &[], false)
+                    .expect("commit step");
+            }
+            let total_w = t0.elapsed().as_secs_f64() * 1000.0;
+            gpus.push(out.gpu_ms as f64);
+            walls.push(total_w);
+        }
+        let mg = median_f64(gpus);
+        let mw = median_f64(walls);
+        eprintln!(
+            "[verify-bench] verify T={t:2}: gpu={mg:6.3} ms  wall={mw:6.3} ms  max_tok/s={:7.1}",
+            (t as f64) * 1000.0 / mw
+        );
+    }
+
+    // 3. Rollback cost on T=8 (n_keep = 1, 4, 8).
+    for &keep in &[1usize, 4, 8] {
+        engine.reset().expect("reset");
+        engine.prefill(&prompt_toks, SamplingMode::Greedy).expect("prefill");
+        let win: Vec<u32> = (0..8).map(|i| 200 + (i as u32) * 5).collect();
+        let mut commits = Vec::new();
+        let mut totals = Vec::new();
+        for it in 0..12 {
+            let start = engine.seq_len();
+            let t0 = std::time::Instant::now();
+            let _ = engine
+                .forward_verify_with_replay(&win, SamplingMode::Greedy)
+                .expect("verify t8");
+            let tc = std::time::Instant::now();
+            engine
+                .commit_verify_replay(start, 8, keep, &win[..keep - 1], false)
+                .expect("commit rollback");
+            let c_ms = tc.elapsed().as_secs_f64() * 1000.0;
+            let tot_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if it >= 2 {
+                commits.push(c_ms);
+                totals.push(tot_ms);
+            }
+        }
+        eprintln!(
+            "[verify-bench] T=8 n_keep={keep}: commit_replay={:.3} ms  verify+commit={:.3} ms",
+            median_f64(commits),
+            median_f64(totals)
+        );
+    }
+
+    // 4. Per-stage GPU profiler breakdown at T=1 and T=8.
+    for &t in &[1usize, 8usize] {
+        engine.reset().expect("reset");
+        engine.prefill(&prompt_toks, SamplingMode::Greedy).expect("prefill");
+        let win: Vec<u32> = (0..t).map(|i| 300 + (i as u32) * 3).collect();
+        let _ = engine
+            .profile_verify_stages(&win, t > 1)
+            .expect("warmup profile");
+        let stages = engine
+            .profile_verify_stages(&win, t > 1)
+            .expect("profile");
+        let total: f32 = stages.iter().map(|&(_, ms)| ms).sum();
+        eprintln!("[verify-bench] stage profile T={t} (sum={total:.3} ms):");
+        for (name, ms) in stages {
+            eprintln!("  {name:14}: {ms:7.3} ms ({:5.1}%)", 100.0 * ms / total.max(1e-6));
+        }
+    }
+
+    // 5. Parity & tok/s check on 4 benchmark prompts (SpecMode::Off vs Mtp(2) and Mtp(4)).
+    let eog = tokenizer.eog_token_ids().to_vec();
+    let eos = Some(tokenizer.eos_token_id());
+    let sample_prompts = [
+        ("short_qa", "Explain why virtual memory uses multi-level page tables instead of a flat array."),
+        ("code_prompt", "Write a Rust async ring buffer with wait-free push and pop for two threads."),
+    ];
+    for (label, text) in sample_prompts {
+        let s = format_qwen4_chat(&[ChatMessage::user(text)], false);
+        let toks = tokenizer.encode(&s, tokenizer.add_bos_token()).expect("encode");
+        let run = |eng: &mut CudaQwen4Engine, spec: SpecMode| {
+            eng.generate_with_callback(
+                &toks,
+                &GenerateConfig {
+                    max_tokens: 128,
+                    sampling: SamplingParams::greedy(),
+                    spec_mode: spec,
+                    stop_token_ids: eog.clone(),
+                    eos_token_id: eos,
+                    ..GenerateConfig::default()
+                },
+                |_| true,
+            )
+            .expect("gen")
+        };
+        let off = run(&mut engine, SpecMode::Off);
+        let mtp2 = run(&mut engine, SpecMode::Mtp { draft_len: 2 });
+        let mtp5 = run(&mut engine, SpecMode::Mtp { draft_len: 5 });
+        eprintln!(
+            "[verify-bench] parity {label}: Off={:.1} Mtp2={:.1} (acc={:.2}) Mtp5={:.1} (acc={:.2})",
+            off.decode_tok_s,
+            mtp2.decode_tok_s,
+            mtp2.spec_stats.mean_accept_len(),
+            mtp5.decode_tok_s,
+            mtp5.spec_stats.mean_accept_len(),
+        );
+        assert_eq!(off.token_ids, mtp2.token_ids, "{label} Mtp(2) != Off");
+        assert_eq!(off.token_ids, mtp5.token_ids, "{label} Mtp(5) != Off");
+    }
+}
+
+#[test]
+#[ignore]
+fn test_cuda_qwen4_dflash2_numerical_and_parity() {
+    let model_path = std::env::var("LOOPY_TEST_QWEN4_GGUF")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/data/home/.cache/loopy/models/Qwen4-35B-A3B-Q4_K_M.gguf"));
+    let df_path = std::env::var("LOOPY_TEST_QWEN4_DFLASH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/data/home/.cache/loopy/models/Qwen4-35B-A3B-Dflash2"));
+
+    let device = Device::system_default().expect("cuda device");
+    let weights = Arc::new(Qwen4Weights::load_from_gguf(device, &model_path).expect("load qwen4"));
+    let tokenizer = Tokenizer::from_gguf(weights.gguf()).expect("tokenizer");
+    let mut engine = CudaQwen4Engine::new(Arc::clone(&weights), EngineConfig::default())
+        .expect("qwen4 engine");
+    engine.warmup().expect("warmup");
+
+    let eog = tokenizer.eog_token_ids().to_vec();
+    let eos = Some(tokenizer.eos_token_id());
+
+    // 1. Optional numerical dump in bf16 exact mode when LOOPY_DFLASH_DUMP_DIR is set.
+    if let Ok(dump_dir) = std::env::var("LOOPY_DFLASH_DUMP_DIR") {
+        let mut opts = Q4DFlashOptions::from_env();
+        opts.fmt = "bf16".to_string();
+        opts.use_graph = false;
+        opts.debug_select = true;
+        opts.shortlist = 49_152;
+        let mut drafter = CudaQwen4DFlash2Drafter::load(&mut engine, &df_path, &opts)
+            .expect("load bf16 debug drafter");
+
+        let s = format_qwen4_chat(
+            &[ChatMessage::user(
+                "Write a minimal Rust function that adds two integers.",
+            )],
+            false,
+        );
+        let toks = tokenizer.encode(&s, tokenizer.add_bos_token()).expect("encode");
+        let n_tok = toks.len();
+        let d = weights.config().hidden_size;
+        let mut captured_taps = vec![vec![0.0f32; n_tok * d]; 5];
+
+        drafter.reset();
+        drafter.note_tokens(&toks);
+        let pf = engine
+            .prefill_with_dflash_taps(&toks, SamplingMode::Greedy, |stream, offset, len, ptrs| {
+                stream.synchronize()?;
+                for (si, &p) in ptrs.iter().enumerate() {
+                    let mut tmp = vec![0.0f32; len * d];
+                    loopy_cuda::ffi::check_cuda(unsafe {
+                        loopy_cuda::ffi::loopy_cuda_memcpy_d2h(
+                            tmp.as_mut_ptr() as *mut std::ffi::c_void,
+                            p,
+                            (len * d * 4) as u64,
+                            stream.raw(),
+                        )
+                    })?;
+                    stream.synchronize()?;
+                    captured_taps[si][offset * d..(offset + len) * d].copy_from_slice(&tmp);
+                }
+                drafter.inject(stream, ptrs, 0, offset, len)
+            })
+            .expect("prefill with taps");
+        drafter.set_ctx_len(n_tok);
+        let anchor = pf.next_token_id;
+        drafter.note_tokens(&[anchor]);
+        let dbg = drafter
+            .draft_debug(engine.dflash_stream(), anchor)
+            .expect("draft_debug");
+
+        // Dequantize anchor & mask embeddings from GGUF for Python reference input.
+        let emb_info = weights.gguf().require_tensor("token_embd.weight").expect("embd");
+        let emb_data = weights.gguf().tensor_data(emb_info);
+        let row_bytes = emb_info
+            .ggml_type
+            .row_byte_size(d as u64)
+            .expect("row_byte_size");
+        let mask_id = drafter.config().dflash_config.mask_token_id as usize;
+        let mut emb_anchor = vec![0.0f32; d];
+        let mut emb_mask = vec![0.0f32; d];
+        loopy_gguf::dequantize_row(
+            emb_info.ggml_type,
+            &emb_data[(anchor as usize) * row_bytes..(anchor as usize + 1) * row_bytes],
+            &mut emb_anchor,
+        )
+        .expect("dequant anchor");
+        loopy_gguf::dequantize_row(
+            emb_info.ggml_type,
+            &emb_data[mask_id * row_bytes..(mask_id + 1) * row_bytes],
+            &mut emb_mask,
+        )
+        .expect("dequant mask");
+
+        let dump_dir = PathBuf::from(dump_dir);
+        std::fs::create_dir_all(&dump_dir).expect("mkdir");
+        let meta = serde_json::json!({
+            "tokens": toks,
+            "anchor": anchor,
+            "mask_token_id": mask_id,
+            "n_tok": n_tok,
+            "d": d,
+            "draft_tokens": dbg.tokens,
+            "draft_confs": dbg.confs,
+            "cand_ids": dbg.cand_ids,
+            "unary": dbg.unary,
+            "scores": dbg.scores,
+        });
+        std::fs::write(dump_dir.join("meta.json"), serde_json::to_string(&meta).unwrap())
+            .expect("write meta");
+        let write_f32 = |name: &str, v: &[f32]| {
+            let b = unsafe {
+                std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v))
+            };
+            std::fs::write(dump_dir.join(name), b).expect("write bin");
+        };
+        for (i, t) in captured_taps.iter().enumerate() {
+            write_f32(&format!("tap_{i}.bin"), t);
+        }
+        write_f32("emb_anchor.bin", &emb_anchor);
+        write_f32("emb_mask.bin", &emb_mask);
+        write_f32("hidden_out.bin", &dbg.hidden);
+        eprintln!(
+            "[dflash2-debug] dumped n_tok={n_tok} anchor={anchor} draft_toks={:?}",
+            dbg.tokens
+        );
+    }
+
+    // 2. Full end-to-end greedy parity & acceptance rate test with default NVFP4 drafter.
+    let dopts = Q4DFlashOptions::from_env();
+    let mut drafter =
+        CudaQwen4DFlash2Drafter::load(&mut engine, &df_path, &dopts).expect("load nvfp4 drafter");
+    warmup_qwen4_dflash2(&mut engine, &mut drafter).expect("warmup dflash2");
+    eprintln!(
+        "[dflash2] loaded {:.1} MiB on device (fmt={}, shortlist={}, graph={})",
+        drafter.vram_bytes() as f64 / (1024.0 * 1024.0),
+        dopts.fmt,
+        dopts.shortlist,
+        dopts.use_graph
+    );
+
+    let prompts = [
+        (
+            "short_qa",
+            "Explain why virtual memory uses multi-level page tables instead of a flat array.",
+        ),
+        (
+            "code_prompt",
+            "Write a complete self-contained HTML5 + JavaScript single-file 3D orbital gravity simulator with a glowing sun, 6 planets, orbital trails, and click-to-launch comets.",
+        ),
+    ];
+    for (label, text) in prompts {
+        let s = format_qwen4_chat(&[ChatMessage::user(text)], false);
+        let toks = tokenizer.encode(&s, tokenizer.add_bos_token()).expect("encode");
+        let off = engine
+            .generate_with_callback(
+                &toks,
+                &GenerateConfig {
+                    max_tokens: 256,
+                    sampling: SamplingParams::greedy(),
+                    spec_mode: SpecMode::Off,
+                    stop_token_ids: eog.clone(),
+                    eos_token_id: eos,
+                    ..GenerateConfig::default()
+                },
+                |_| true,
+            )
+            .expect("off gen");
+
+        let mut stats = Q4DFlashRunStats::default();
+        let df = generate_qwen4_dflash2(
+            &mut engine,
+            &mut drafter,
+            &toks,
+            &GenerateConfig {
+                max_tokens: 256,
+                sampling: SamplingParams::greedy(),
+                spec_mode: SpecMode::Auto,
+                stop_token_ids: eog.clone(),
+                eos_token_id: eos,
+                ..GenerateConfig::default()
+            },
+            &mut stats,
+            |_| true,
+        )
+        .expect("dflash2 gen");
+
+        eprintln!(
+            "[dflash2-parity] {label}: Off={:.1} tok/s  DFlash2={:.1} tok/s (mean_acc={:.2}, drafted={}, acc={}, draft={:.1}ms, verify={:.1}ms, inject={:.1}ms, suffix={}, misses={}, hist={:?})",
+            off.decode_tok_s,
+            df.decode_tok_s,
+            df.spec_stats.mean_accept_len(),
+            df.spec_stats.drafted,
+            df.spec_stats.accepted,
+            stats.draft_ms,
+            stats.verify_ms,
+            stats.inject_ms,
+            stats.suffix_steps,
+            stats.shortlist_misses,
+            &stats.hist[..9]
+        );
+        assert_eq!(
+            off.token_ids, df.token_ids,
+            "{label} DFlash2 output diverged from SpecMode::Off!"
         );
     }
 }

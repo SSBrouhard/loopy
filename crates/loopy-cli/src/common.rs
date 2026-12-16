@@ -12,16 +12,21 @@ use loopy_engine::MetalQwen4Engine as Qwen4EngineImpl;
 use loopy_engine::{DSparkWeights, Inkling2Weights, MetalDSparkDrafter, MetalInkling2Engine};
 #[cfg(not(target_os = "macos"))]
 use loopy_engine::{
-    dspark_policy_from_env_with, generate_dspark, warmup_dspark, CudaDSparkDrafter,
-    CudaInkling2Engine, DSparkCudaOptions, DSparkRunStats, GenerationOutput, Inkling2RepackMode,
-    Inkling2Weights,
+    dspark_policy_from_env_with, generate_dspark, generate_qwen4_dflash2, warmup_dspark,
+    warmup_qwen4_dflash2, CudaDSparkDrafter, CudaInkling2Engine, CudaQwen4DFlash2Drafter,
+    CudaQwen4Engine, DSparkCudaOptions, DSparkRunStats, GenerationOutput, Inkling2RepackMode,
+    Inkling2Weights, Q4DFlashOptions, Q4DFlashRunStats,
 };
+#[cfg(target_os = "macos")]
+use loopy_engine::GenerationOutput;
 use loopy_engine::Qwen4Weights;
 use loopy_engine::{
     AssistantWeights, Device, EngineConfig, Gemma4Assistant, Gemma4Engine, GenerateConfig,
     LoadOptions, ModelWeights, SpecMode, DEFAULT_MTP_DRAFT_CONF, DEFAULT_MTP_K_MAX,
     MAX_ASSISTANT_DRAFT_LEN,
 };
+#[cfg(not(target_os = "macos"))]
+use loopy_gguf::DFlash2Config;
 use loopy_gguf::{
     format_gemma4_chat, format_inkling2_chat, format_qwen4_chat_with_options, ChatFormatOptions,
     ChatMessage, GgufFile, Tokenizer,
@@ -261,6 +266,10 @@ pub fn format_chat_for_arch(
 /// present) or, on macOS, the Metal engine.
 pub struct LoadedQwen4Runtime {
     pub engine: Qwen4EngineImpl,
+    #[cfg(not(target_os = "macos"))]
+    pub dflash: Option<CudaQwen4DFlash2Drafter>,
+    #[cfg(not(target_os = "macos"))]
+    pub last_dflash: Option<Q4DFlashRunStats>,
     pub tokenizer: Tokenizer,
     pub model_load_ms: f64,
     pub runtime_opts: RuntimeOpts,
@@ -271,6 +280,7 @@ impl LoadedQwen4Runtime {
     /// and falls back to 8192.
     pub fn load(
         model_path: &Path,
+        assistant_path: Option<&Path>,
         fp16_acc: bool,
         profile: bool,
         ctx_size: Option<usize>,
@@ -295,14 +305,88 @@ impl LoadedQwen4Runtime {
             kv_offload: opts.kv_offload.as_deref().and_then(loopy_engine::KvOffloadTarget::parse),
             ..EngineConfig::default()
         };
-        let engine = Qwen4EngineImpl::new(weights, engine_cfg)?;
+        #[allow(unused_mut)]
+        let mut engine = Qwen4EngineImpl::new(weights, engine_cfg)?;
+        #[cfg(not(target_os = "macos"))]
+        let dflash = match assistant_path {
+            Some(ap) if DFlash2Config::is_dflash2_path(ap) => {
+                let mut dopts = Q4DFlashOptions::from_env();
+                if let Some(sl) = opts.draft_shortlist {
+                    dopts.shortlist = sl;
+                }
+                let mut drafter = CudaQwen4DFlash2Drafter::load(&mut engine, ap, &dopts)?;
+                warmup_qwen4_dflash2(&mut engine, &mut drafter)?;
+                if std::env::var_os("LOOPY_VERBOSE").is_some() {
+                    eprintln!(
+                        "[spec] DFlash2 drafter {} ({:.0} MiB on device, fmt={}, shortlist {} base)",
+                        ap.display(),
+                        drafter.vram_bytes() as f64 / (1024.0 * 1024.0),
+                        dopts.fmt,
+                        dopts.shortlist
+                    );
+                }
+                Some(drafter)
+            }
+            Some(ap) => {
+                anyhow::bail!(
+                    "Unsupported Qwen4 assistant path {} (expected a DFlash2 model directory or .safetensors checkpoint)",
+                    ap.display()
+                );
+            }
+            None => None,
+        };
+        #[cfg(target_os = "macos")]
+        let _ = assistant_path;
         let model_load_ms = t0.elapsed().as_secs_f64() * 1000.0;
         Ok(Self {
             engine,
+            #[cfg(not(target_os = "macos"))]
+            dflash,
+            #[cfg(not(target_os = "macos"))]
+            last_dflash: None,
             tokenizer,
             model_load_ms,
             runtime_opts: opts.clone(),
         })
+    }
+
+    pub fn has_spec_head(&self) -> bool {
+        #[cfg(not(target_os = "macos"))]
+        if self.dflash.is_some() {
+            return true;
+        }
+        self.engine.has_mtp()
+    }
+
+    pub fn has_dflash(&self) -> bool {
+        #[cfg(not(target_os = "macos"))]
+        return self.dflash.is_some();
+        #[cfg(target_os = "macos")]
+        false
+    }
+
+    pub fn generate<F>(
+        &mut self,
+        prompt_tokens: &[u32],
+        cfg: &GenerateConfig,
+        on_tokens: F,
+    ) -> anyhow::Result<GenerationOutput>
+    where
+        F: FnMut(&[u32]) -> bool,
+    {
+        #[cfg(not(target_os = "macos"))]
+        {
+            qwen4_generate(
+                &mut self.engine,
+                &mut self.dflash,
+                &mut self.last_dflash,
+                prompt_tokens,
+                cfg,
+                on_tokens,
+            )
+        }
+        #[cfg(target_os = "macos")]
+        Ok(self.engine.generate_with_callback(prompt_tokens, cfg, on_tokens)?)
     }
 
     pub fn generate_config(
@@ -326,6 +410,32 @@ impl LoadedQwen4Runtime {
             prefix_cache,
         }
     }
+}
+
+/// Generates with the CUDA Qwen4 engine, dispatching to DFlash2 when loaded and enabled.
+#[cfg(not(target_os = "macos"))]
+pub fn qwen4_generate<F>(
+    engine: &mut CudaQwen4Engine,
+    dflash: &mut Option<CudaQwen4DFlash2Drafter>,
+    last_dflash: &mut Option<Q4DFlashRunStats>,
+    prompt_tokens: &[u32],
+    cfg: &GenerateConfig,
+    on_tokens: F,
+) -> anyhow::Result<GenerationOutput>
+where
+    F: FnMut(&[u32]) -> bool,
+{
+    *last_dflash = None;
+    if matches!(cfg.spec_mode, SpecMode::Auto | SpecMode::Mtp { .. }) {
+        if let Some(drafter) = dflash.as_mut() {
+            let mut stats = Q4DFlashRunStats::default();
+            let out =
+                generate_qwen4_dflash2(engine, drafter, prompt_tokens, cfg, &mut stats, on_tokens)?;
+            *last_dflash = Some(stats);
+            return Ok(out);
+        }
+    }
+    Ok(engine.generate_with_callback(prompt_tokens, cfg, on_tokens)?)
 }
 
 /// Loaded Metal runtime for Inkling 2 (`inkling2`, `inkling2_loop`).

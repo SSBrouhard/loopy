@@ -68,4 +68,7 @@ pub enum GgufError {
 
     #[error("no pack cache directory: set LOOPY_PACK_DIR, or HOME for ~/.cache/loopy/packs")]
     NoPackCacheDir,
+
+    #[error("safetensors error: {0}")]
+    SafetensorsError(String),
 }

@@ -9,13 +9,13 @@ Self-hosted LLM inference engine in Rust, CUDA, and Apple Silicon Metal. Runs GG
 
 ## Supported models and benchmark gains
 
-The [latest Inkling 2 CUDA benchmarks](#inkling-2-cuda-update-on-rtx-5090) compare two `loopy` builds. Mini reached **304.91 tok/s** with DSpark and **1,217.16 tok/s** across 16 users. The table below keeps the original head-to-head runs with `llama.cpp`.
+The [Qwen4-35B-A3B DFlash2 update](#qwen4-35b-a3b-dflash2-update-on-rtx-5090) reaches **713.43 tok/s** mean over three 3,000-token greedy runs on one RTX 5090 with zero diffs against plain decode (`2,261.38 GB/s` effective bandwidth). The [latest Inkling 2 CUDA benchmarks](#inkling-2-cuda-update-on-rtx-5090) reach **304.91 tok/s** on Mini with DSpark and **1,217.16 tok/s** across 16 users. The table below keeps the original head-to-head runs with `llama.cpp`.
 
 All throughput values are in `tok/s`. Every GGUF row compares `loopy` with `llama.cpp` on the same file, using speculative decoding where noted. On the RTX 5090 and the M1 Max the two engines ran in interleaved rounds. On the Mac mini M4 Pro, `loopy` ran 5 rounds against one stored `llama.cpp` run made earlier. Full tables, dates, parity checks, and Ollama comparisons live in [Benchmarks](#benchmarks).
 
 | Model | Hardware | Decode, tok/s | vs llama.cpp | Prefill, tok/s | vs llama.cpp | Batch, tok/s | vs llama.cpp |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Qwen4-35B-A3B `Q4_K_M` | RTX 5090, CUDA | 504.6 MTP | **2.51x** | 14,720 pp2048 | **2.12x** | 1,373 B=16 | **2.72x** |
+| Qwen4-35B-A3B `Q4_K_M` | RTX 5090, CUDA | 504.6 MTP⁶ | **2.51x** | 14,720 pp2048 | **2.12x** | 1,373 B=16 | **2.72x** |
 | Qwen4-35B-A3B `IQ2_XS` | M4 Pro, Metal | 73.8 MTP | **1.63x** | 566.6 pp512 | **1.80x** | 118.6 B=8 | **1.50x**¹ |
 | Inkling 2 Mini `NVFP4` | RTX 5090, CUDA | 290.5 DSpark | **2.30x**² | 20,026 pp2048 | **3.08x** | 1,182 B=16 | **3.64x**² |
 | Inkling 2 Mini Base `NVFP4` | RTX 5090, CUDA | 177.1 plain | **1.54x** | 17,573 pp2048 | **3.39x** | 1,004 B=16 | **3.29x** |
@@ -31,6 +31,7 @@ All throughput values are in `tok/s`. Every GGUF row compares `loopy` with `llam
 3. Inkling 2 Mini `UD-IQ3_XXS` reaches `87.3 tok/s` at B=16; `llama.cpp` swaps at B=8, `2.4 tok/s`, and was not run at B=16.
 4. The MLX row compares the custom Metal MLX runner at 6-bit attention against stock `mlx_lm` at 8-bit attention, not `llama.cpp`. DSpark reaches `60.2` to `102.8 tok/s`, `2.96x` to `5.00x` against stock plain decode, and B=16 reaches `149.1 tok/s` with no stock batch run. Fast-runner numbers exist only as text in [scripts/inkling2_base_mlx/README.md](scripts/inkling2_base_mlx/README.md).
 5. Gemma 4 26B-A4B `Q4_0` on Apple M1 Max uses `0.55 GB` peak host RSS vs `10.78 GB` for `llama.cpp`. Its B=8 figure is decode-only; end-to-end B=8 is `52.7` against `73.8 tok/s`, `0.71x`. The `Q2_K` file on M1 Max runs `59.8 tok/s` on `tg128`, `0.93x`.
+6. With the NVFP4 DFlash2 block-diffusion drafter (`--assistant Qwen4-35B-A3B-Dflash2`), sustained 3,000-token single-user decode on RTX 5090 reaches `713.43 tok/s` mean with `0` greedy diffs vs `loopy:off` (see [Qwen4-35B-A3B DFlash2 update](#qwen4-35b-a3b-dflash2-update-on-rtx-5090)).
 
 `loopy` also supports Gemma 4 Dense, Gemma 4 Edge E2B and E4B, and Gemma 3.
 
@@ -108,6 +109,24 @@ msg = client.messages.create(
 | `batch16` aggregate decode | `1,373.09 tok/s` | `505.05 tok/s` | `401.96 tok/s` |
 
 Single-user speculative modes match `loopy:off` on all `60/60` runs. Scored against each engine's own single-stream greedy output, batch slots match on `40/40` at B=8 and `80/80` at B=16 for `loopy`, on `11/40` and `12/80` for `llama.cpp`, and on `0/40` and `1/80` for Ollama, which is scored by output text. The linked table scores `loopy` against `live llama:none` instead and prints `FAIL 0/40` and `FAIL 0/80`. Those count matched slots out of the total. No `loopy` slot equals the `llama:none` output, because `loopy:off` already differs from `llama:none` on all 4 prompts.
+
+### Qwen4-35B-A3B DFlash2 update on RTX 5090
+
+On December 16, 2026, three consecutive 3,000-token greedy (`--temp 0.0`) runs on one RTX 5090 (`CUDA 13.0.88`, driver `580.178.04`) averaged **713.43 tok/s** (`713.52`, `713.41`, and `713.35 tok/s`), a **2.35x** speedup over `loopy --spec off` (`303.81 tok/s`) with all `9,000/9,000` generated token IDs matching `loopy:off` verbatim. Full run metadata and SHA-256 digests live in [bench/results/qwen4_dflash2_5090.json](bench/results/qwen4_dflash2_5090.json).
+
+| Mode (`3,000` greedy tokens) | Decode | Eff BW | TTFT | Spec accept / mean len | Greedy parity vs off |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `--spec off` | `303.81 tok/s` | `962.99 GB/s` | `153.63 ms` | n/a | baseline |
+| `--assistant Qwen4-35B-A3B-Dflash2` (3-run mean) | **`713.43 tok/s`** | **`2,261.38 GB/s`** | **`33.34 ms`** | `82.36%` / `4.33` | `9,000/9,000` (`0` diffs) |
+
+This build adds an `sm_120a` NVFP4 DFlash2 block-diffusion drafter with one-pass dynamic quantization, fused RMSNorm+quant, pre-quantized base MMA, and a merged 10-segment KV upload (`qwen4_dflash.cu`), paired with multi-row `R_GRP=2` MoE `down_reduce` kernels (`qwen4_quant.cu`), zero-copy `T=4..8` verify ping-pong CUDA graphs with `cudaGraphUpload`, and PDL `R_CTA=1` router GEMV. Run it directly with the external DFlash2 drafter directory:
+
+```sh
+./target/release/loopy run \
+  --model ~/.cache/loopy/models/Qwen4-35B-A3B-Q4_K_M.gguf \
+  --assistant ~/.cache/loopy/models/Qwen4-35B-A3B-Dflash2 \
+  --chat-template -p "Your prompt here" --max-tokens 3000
+```
 
 ### Inkling 2 CUDA update on RTX 5090
 

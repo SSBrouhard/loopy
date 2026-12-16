@@ -16,7 +16,7 @@ extern "C" {
 
 #define DS_MAX_TOK 16u     // block slots per draft, positions per injection launch
 #define DS_MAX_FEATS 8u    // target taps
-#define DS_MAX_SEGS 8u     // GEMV segments per launch, mix outputs per launch
+#define DS_MAX_SEGS 16u    // GEMV segments per launch, mix outputs per launch
 #define DS_MAX_LAYERS 4u
 #define DS_MAX_HEAD_DIM 256u
 #define DS_MAX_RANK 512u   // Markov rank
@@ -244,11 +244,16 @@ typedef struct {
 // Raw GGML BF16 rows need no repack. Q8_0 uses loopy_cuda_ink2_repack_q8_0.
 int32_t loopy_cuda_ds_embed(uint64_t stream, const DsEmbedArgs* args);
 int32_t loopy_cuda_ds_norm(uint64_t stream, const DsNormArgs* args);
+int32_t loopy_cuda_ds_norm_quant_f4(uint64_t stream, const DsNormArgs* args);
 int32_t loopy_cuda_ds_gemv(uint64_t stream, const DsGemvArgs* args);
+int32_t loopy_cuda_ds_gemv_preq(uint64_t stream, const DsGemvArgs* args);
+int32_t loopy_cuda_ds_gemv_splitk(uint64_t stream, const DsGemvArgs* args, uint64_t scratch, uint32_t split_k);
+int32_t loopy_cuda_ds_gemv_splitk_preq(uint64_t stream, const DsGemvArgs* args, uint64_t scratch, uint32_t split_k);
 int32_t loopy_cuda_ds_attn(uint64_t stream, const DsAttnArgs* args);
 int32_t loopy_cuda_ds_ctx_mix(uint64_t stream, const DsMixArgs* args);
 int32_t loopy_cuda_ds_ctx_store(uint64_t stream, const DsStoreArgs* args);
 int32_t loopy_cuda_ds_base(uint64_t stream, const DsBaseArgs* args);
+int32_t loopy_cuda_ds_base_preq(uint64_t stream, const DsBaseArgs* args);
 int32_t loopy_cuda_ds_joint(uint64_t stream, const DsJointArgs* args);
 // out_n_cta receives the number of partials (may be null).
 int32_t loopy_cuda_ds_markov(uint64_t stream, const DsMarkovArgs* args, uint32_t* out_n_cta);

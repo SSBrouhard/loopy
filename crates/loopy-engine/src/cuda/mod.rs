@@ -9,6 +9,7 @@ pub mod inkling2_weights;
 pub mod kv_cache;
 pub mod qwen4;
 pub mod qwen4_batch;
+pub mod qwen4_dflash;
 pub mod qwen4_weights;
 pub mod weights;
 
@@ -35,5 +36,9 @@ pub use inkling2_weights::{
 pub use kv_cache::{BatchedKvCache, KvCache, DEFAULT_SWA_SLACK};
 pub use qwen4::{CudaQwen4Engine, UnifiedMtpStepResult};
 pub use qwen4_batch::BatchQwen4Engine;
+pub use qwen4_dflash::{
+    generate_qwen4_dflash2, warmup_qwen4_dflash2, CudaQwen4DFlash2Drafter, Q4DFlashDebugOut,
+    Q4DFlashOptions, Q4DFlashRunStats,
+};
 pub use qwen4_weights::Qwen4Weights;
 pub use weights::{AssistantWeights, LoadOptions, ModelWeights};

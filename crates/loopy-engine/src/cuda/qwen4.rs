@@ -182,6 +182,16 @@ fn k1_pingpong_enabled() -> bool {
     })
 }
 
+/// LOOPY_QWEN4_VERIFY_PINGPONG=0 disables zero-copy T=4..8 GDN + PLE dst-bank verify graphs.
+fn verify_pingpong_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LOOPY_QWEN4_VERIFY_PINGPONG")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true)
+    })
+}
+
 /// LOOPY_QWEN4_L2_PERSIST=1 enables pinning the active GDN SSM arena in L2 during decode.
 fn l2_persist_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -262,16 +272,7 @@ pub(crate) fn qwen4_hcup_ntok_max() -> u32 {
         std::env::var("LOOPY_QWEN4_HCUP_NTOK_MAX")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(1u32)
-    })
-}
-
-fn qwen4_hcup_v2_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LOOPY_QWEN4_HCUP_V2")
-            .map(|v| v.trim() != "0")
-            .unwrap_or(true)
+            .unwrap_or(8u32)
     })
 }
 
@@ -281,7 +282,7 @@ pub(crate) fn qwen4_router_ntok_max() -> u32 {
         std::env::var("LOOPY_QWEN4_ROUTER_NTOK_MAX")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(4u32)
+            .unwrap_or(8u32)
     })
 }
 
@@ -457,6 +458,18 @@ fn qwen4_draft_q8_fused_s2_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("LOOPY_QWEN4_DRAFT_Q8_FUSED_S2").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// Maximum `n_tok` to invoke `lm_head_q8_0_argmax_prune4` (`LOOPY_QWEN4_LMH_PRUNE4_MAX_T`, default `8`).
+fn lmh_prune4_max_t() -> u32 {
+    static VAL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| {
+        std::env::var("LOOPY_QWEN4_LMH_PRUNE4_MAX_T")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(8)
+            .clamp(1, 16)
+    })
+}
+
 /// B=4 bit-plane Cauchy-Schwarz pruned draft head (default ON; `LOOPY_QWEN4_DRAFT_PRUNE4=0` disables).
 fn qwen4_draft_prune4_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -469,6 +482,17 @@ fn qwen4_draft_prune4_enabled() -> bool {
 fn qwen4_moe_d4_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("LOOPY_QWEN4_MOE_D4").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Minimum token count for deduplicated batched MoE (`LOOPY_QWEN4_BATCH_MOE_MIN`, default `9`).
+fn qwen4_batch_moe_min() -> u32 {
+    static MIN: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("LOOPY_QWEN4_BATCH_MOE_MIN")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(9)
+    })
 }
 
 /// Opt-in MTP `blk.40` `post_combine` + `hc_head` RMSNorm fusion (`LOOPY_QWEN4_MTP_FUSE_HEAD_POST=1`).
@@ -909,6 +933,7 @@ enum TrunkStateMode {
     SnapBank(usize),
     K1PingPong { live: usize, mid: usize },
     K2PingPong { live: usize, mid0: usize, mid1: usize },
+    PingPongDst { src: usize, dst: usize },
     Tree3(BankTriplet),
 }
 
@@ -1254,8 +1279,13 @@ impl Qwen4Scratch {
                     * 4,
                 Some("q4_moe_inter"),
             )?,
-            moe_slot_out: device
-                .alloc_uninit((moe_pairs * d * 4).max(16), Some("q4_moe_out"))?,
+            moe_slot_out: device.alloc_uninit(
+                (moe_pairs * d)
+                    .max(max_tok.min(16) * (top_k + 1) * d)
+                    .max(4)
+                    * 4,
+                Some("q4_moe_out"),
+            )?,
             shexp_inter: device
                 .alloc_uninit((max_tok * cfg.shared_expert_ff * 4).max(16), Some("q4_sh_inter"))?,
             argmax_partial_vals: device
@@ -1565,6 +1595,7 @@ pub struct CudaQwen4Engine {
     mtp_draft_top2_graphs: [Option<CudaGraphExec>; QWEN4_DECODE_BUCKETS],
     mtp_refresh_draft_top2_graphs: [Option<CudaGraphExec>; QWEN4_DECODE_BUCKETS],
     verify_graphs: HashMap<(usize, bool), CudaGraphExec>,
+    verify_pp_graphs: HashMap<(usize, bool, usize), CudaGraphExec>,
     verify_k1_graphs: [[Option<CudaGraphExec>; 2]; 3],
     verify_k2_graphs: [[Option<CudaGraphExec>; 2]; 3],
     verify_k2_snap_graphs: [[Option<CudaGraphExec>; 2]; 2],
@@ -1590,6 +1621,7 @@ pub struct CudaQwen4Engine {
     last_verify_was_k1_pp: bool,
     last_verify_was_k2_pp: bool,
     last_verify_snap_bank: Option<usize>,
+    last_verify_pp_dst: Option<(usize, usize)>,
     warmed_up: bool,
     /// Device copy of `token_history` (u32 per position) for the GPU PLE gather.
     /// `Some` only when the weights pinned the PLE table (`Qwen4Weights::ple_gpu`).
@@ -1604,6 +1636,9 @@ pub struct CudaQwen4Engine {
     /// Taps turn LOOPY_QWEN4_FUSE_POSTNORM off so `res_hc` is complete after every block (the
     /// fused kernel computes the same values).
     debug_taps: Option<Arc<CudaBuffer>>,
+    /// Per-layer hidden-state tap buffers for DFlash2 drafter (`[n_layers][max_tok, hidden_size]`).
+    dflash_taps: Option<Vec<Arc<CudaBuffer>>>,
+    dflash_tap_layers: Vec<usize>,
 }
 
 impl CudaQwen4Engine {
@@ -1780,6 +1815,7 @@ impl CudaQwen4Engine {
             mtp_draft_top2_graphs: [None, None, None, None, None],
             mtp_refresh_draft_top2_graphs: [None, None, None, None, None],
             verify_graphs: HashMap::new(),
+            verify_pp_graphs: HashMap::new(),
             verify_k1_graphs: [[None, None], [None, None], [None, None]],
             verify_k2_graphs: [[None, None], [None, None], [None, None]],
             verify_k2_snap_graphs: [[None, None], [None, None]],
@@ -1804,11 +1840,14 @@ impl CudaQwen4Engine {
             last_verify_was_k1_pp: false,
             last_verify_was_k2_pp: false,
             last_verify_snap_bank: None,
+            last_verify_pp_dst: None,
             warmed_up: false,
             ple_hist,
             pipe: None,
             draft_head,
             debug_taps,
+            dflash_taps: None,
+            dflash_tap_layers: Vec::new(),
         })
     }
 
@@ -1857,6 +1896,144 @@ impl CudaQwen4Engine {
 
     pub fn has_mtp(&self) -> bool {
         self.weights.has_mtp()
+    }
+
+    /// Enables capturing per-layer attention-input hidden states (`[n_tok, hidden_size]`)
+    /// at the 0-based trunk layer indices `capture_layers` for DFlash2 context injection.
+    pub fn enable_dflash_taps(&mut self, capture_layers: &[usize]) -> Result<()> {
+        if self.dflash_tap_layers.as_slice() == capture_layers && self.dflash_taps.is_some() {
+            return self.ensure_dflash_taps_capacity(self.scratch.max_tok);
+        }
+        self.stream.synchronize()?;
+        self.dflash_tap_layers = capture_layers.to_vec();
+        self.dflash_taps = None;
+        self.ensure_dflash_taps_capacity(self.scratch.max_tok)?;
+        self.invalidate_graphs();
+        Ok(())
+    }
+
+    fn ensure_dflash_taps_capacity(&mut self, max_tok: usize) -> Result<()> {
+        if self.dflash_tap_layers.is_empty() {
+            return Ok(());
+        }
+        let d = self.weights.config().hidden_size;
+        let need_bytes = max_tok.max(MAX_VERIFY_TOKENS) * d * 4;
+        let need_alloc = self
+            .dflash_taps
+            .as_ref()
+            .is_none_or(|v| v.len() != self.dflash_tap_layers.len() || v[0].len() < need_bytes);
+        if need_alloc {
+            let mut bufs = Vec::with_capacity(self.dflash_tap_layers.len());
+            for i in 0..self.dflash_tap_layers.len() {
+                bufs.push(
+                    self.device
+                        .alloc_zeroed(need_bytes.max(64), Some(&format!("q4_dflash_tap_{i}")))?,
+                );
+            }
+            self.dflash_taps = Some(bufs);
+        }
+        Ok(())
+    }
+
+    pub fn dflash_stream(&self) -> &CudaStream {
+        &self.stream
+    }
+
+    pub fn dflash_device(&self) -> &CudaDevice {
+        &self.device
+    }
+
+    pub fn dflash_tap_ptrs(&self) -> Result<Vec<u64>> {
+        let bufs = self
+            .dflash_taps
+            .as_ref()
+            .ok_or_else(|| EngineError::InvalidArgument("dflash taps not enabled".into()))?;
+        Ok(bufs.iter().map(|b| b.dev_ptr()).collect())
+    }
+
+    fn matrix_to_ds_mat(
+        w: &Qwen4MatrixWeight,
+        name: &str,
+    ) -> Result<loopy_cuda::inkling2_dspark::DsMat> {
+        use loopy_cuda::inkling2_dspark::{DsMat, DS_FMT_BF16, DS_FMT_F32, DS_FMT_Q8_0};
+        match w {
+            Qwen4MatrixWeight::Q8_0(p) => Ok(DsMat {
+                qs: p.qs.dev_ptr(),
+                scales: p.scales.dev_ptr(),
+                fmt: DS_FMT_Q8_0,
+                n_rows: p.n_rows as u32,
+                n_cols: p.n_cols as u32,
+                pad: 0,
+            }),
+            Qwen4MatrixWeight::BF16 {
+                view,
+                n_rows,
+                n_cols,
+                ..
+            } => Ok(DsMat {
+                qs: view.dev_ptr(),
+                scales: 0,
+                fmt: DS_FMT_BF16,
+                n_rows: *n_rows as u32,
+                n_cols: *n_cols as u32,
+                pad: 0,
+            }),
+            Qwen4MatrixWeight::F32 {
+                view,
+                n_rows,
+                n_cols,
+                ..
+            } => Ok(DsMat {
+                qs: view.dev_ptr(),
+                scales: 0,
+                fmt: DS_FMT_F32,
+                n_rows: *n_rows as u32,
+                n_cols: *n_cols as u32,
+                pad: 0,
+            }),
+            other => Err(EngineError::Unsupported(format!(
+                "DFlash2 target {name} requires Q8_0/BF16/F32, got {:?}",
+                other.qtype()
+            ))),
+        }
+    }
+
+    pub fn dflash_target_embed_mat(&self) -> Result<loopy_cuda::inkling2_dspark::DsMat> {
+        Self::matrix_to_ds_mat(&self.weights.token_embd, "token_embd")
+    }
+
+    pub fn dflash_target_lm_head_mat(&self) -> Result<loopy_cuda::inkling2_dspark::DsMat> {
+        Self::matrix_to_ds_mat(self.weights.lm_head(), "output.weight")
+    }
+
+    pub fn dflash_target_embed_q8(&self) -> Result<(u64, u64, u32, u32)> {
+        match &self.weights.token_embd {
+            Qwen4MatrixWeight::Q8_0(p) => Ok((
+                p.qs.dev_ptr(),
+                p.scales.dev_ptr(),
+                p.n_rows as u32,
+                p.n_cols as u32,
+            )),
+            other => Err(EngineError::Unsupported(format!(
+                "DFlash2 target token_embd requires Q8_0, got {:?}",
+                other.qtype()
+            ))),
+        }
+    }
+
+    pub fn dflash_target_lm_head_q8(&self) -> Result<(u64, u64, u32, u32)> {
+        match self.weights.lm_head() {
+            Qwen4MatrixWeight::Q8_0(p) => Ok((
+                p.qs.dev_ptr(),
+                p.scales.dev_ptr(),
+                p.n_rows as u32,
+                p.n_cols as u32,
+            )),
+            other => Err(EngineError::Unsupported(format!(
+                "DFlash2 target lm_head requires Q8_0, got {:?}",
+                other.qtype()
+            ))),
+        }
     }
 
     pub fn set_cond_loop_enabled(&mut self, on: bool) {
@@ -2087,6 +2264,46 @@ impl CudaQwen4Engine {
         Ok(())
     }
 
+    /// Pre-captures verify CUDA graphs for DFlash2 window sizes `2..=max_t` up front so decode
+    /// never stalls on cold graph capture mid-sequence.
+    pub fn warmup_verify_graphs(&mut self, max_t: usize) -> Result<()> {
+        let cap = max_t.min(MAX_VERIFY_TOKENS);
+        if cap < 2 {
+            return self.warmup();
+        }
+        self.warmup()?;
+        self.ensure_replay_buffers()?;
+        self.ensure_scratch_tokens(cap)?;
+        self.ensure_kv_capacity(cap + 64)?;
+        let use_k1_pp = k1_pingpong_enabled();
+        let use_k2_pp = self.is_k2_pingpong_active();
+        if use_k1_pp {
+            let k1_parities = if use_k2_pp { 3 } else { 2 };
+            for parity in 0..k1_parities {
+                self.ensure_verify_k1_graph(parity, false)?;
+            }
+        }
+        if use_k2_pp {
+            for parity in 0..3 {
+                self.ensure_verify_k2_graph(parity, false)?;
+            }
+        }
+        let use_pp = self.can_use_verify_pp_dst();
+        for t in 2..=cap {
+            if use_pp && (4..=8).contains(&t) {
+                let pp_banks = if use_k2_pp { 3 } else { 2 };
+                for src_bank in 0..pp_banks {
+                    self.ensure_verify_pp_graph(t, false, src_bank)?;
+                }
+            } else {
+                self.ensure_verify_graph(t, false)?;
+            }
+        }
+        self.stream.synchronize()?;
+        self.reset()?;
+        Ok(())
+    }
+
     pub fn reset(&mut self) -> Result<()> {
         for ple in self.ple_states.iter().flatten() {
             ple.zero_async(&self.stream)?;
@@ -2105,6 +2322,7 @@ impl CudaQwen4Engine {
         self.last_verify_was_k1_pp = false;
         self.last_verify_was_k2_pp = false;
         self.last_verify_snap_bank = None;
+        self.last_verify_pp_dst = None;
         Ok(())
     }
 
@@ -2116,6 +2334,7 @@ impl CudaQwen4Engine {
         self.mtp_draft_top2_graphs = [None, None, None, None, None];
         self.mtp_refresh_draft_top2_graphs = [None, None, None, None, None];
         self.verify_graphs.clear();
+        self.verify_pp_graphs.clear();
         self.verify_k1_graphs = [[None, None], [None, None], [None, None]];
         self.verify_k2_graphs = [[None, None], [None, None], [None, None]];
         self.verify_k2_snap_graphs = [[None, None], [None, None]];
@@ -2208,6 +2427,7 @@ impl CudaQwen4Engine {
             }
             self.stream.synchronize()?;
             self.scratch = Qwen4Scratch::alloc(&self.device, self.weights.config(), target)?;
+            self.ensure_dflash_taps_capacity(target)?;
             self.invalidate_graphs();
         }
         Ok(())
@@ -2917,9 +3137,7 @@ impl CudaQwen4Engine {
                             scratch.hc_xn.dev_ptr(),
                             scratch.cur.dev_ptr(),
                         )?)
-                    } else if n_tok <= qwen4_hcup_ntok_max()
-                        || (qwen4_hcup_v2_enabled() && (n_tok == 2 || n_tok == 3))
-                    {
+                    } else if (2..=qwen4_hcup_ntok_max()).contains(&n_tok) {
                         Ok(kernels.qwen4_hc_up_collapse_q8_0_ntok(
                             stream,
                             up.qs.dev_ptr(),
@@ -2955,7 +3173,7 @@ impl CudaQwen4Engine {
                             scratch.hc_xn.dev_ptr(),
                             scratch.cur.dev_ptr(),
                         )?)
-                    } else if n_tok <= qwen4_hcup_ntok_max() {
+                    } else if (2..=qwen4_hcup_ntok_max()).contains(&n_tok) {
                         Ok(kernels.qwen4_hc_up_collapse_q4_0_ntok(
                             stream,
                             up.qs.dev_ptr(),
@@ -2995,7 +3213,7 @@ impl CudaQwen4Engine {
                             scratch.hc_xn.dev_ptr(),
                             scratch.cur.dev_ptr(),
                         )?)
-                    } else if n_tok <= qwen4_hcup_ntok_max() {
+                    } else if (2..=qwen4_hcup_ntok_max()).contains(&n_tok) {
                         Ok(kernels.qwen4_hc_up_collapse_bf16_ntok(
                             stream,
                             view.dev_ptr(),
@@ -3019,7 +3237,7 @@ impl CudaQwen4Engine {
 
         let pn_mode = qwen4_hc_postnorm_down_mode();
         let can_flip = !fuse_post || (res_hc_out_ptr != 0 && res_hc_out_ptr != res_hc_ptr);
-        if pn_mode > 0 && can_flip && (1..=4).contains(&n_tok) && hc == 4 && d == 2048 {
+        if pn_mode > 0 && can_flip && (1..=8).contains(&n_tok) && hc == 4 && d == 2048 {
             let down_match = match &hc_w.down_proj {
                 Qwen4HcDownProj::Merged(Qwen4MatrixWeight::Q8_0(w)) if w.n_cols == 8192 => {
                     Some((w, hc_lr + hc, if want_inject { out_inject_ptr } else { 0 }))
@@ -3113,8 +3331,39 @@ impl CudaQwen4Engine {
             )?;
         }
 
+        let fused_down_up = |down_w: &crate::cuda::qwen4::Qwen4MatrixWeight,
+                             inj_ptr: u64|
+         -> Result<bool> {
+            if !(2..=qwen4_hcup_ntok_max()).contains(&n_tok) {
+                return Ok(false);
+            }
+            let (Qwen4MatrixWeight::Q8_0(dw), Qwen4MatrixWeight::Q8_0(up_w)) = (down_w, &hc_w.up)
+            else {
+                return Ok(false);
+            };
+            Ok(kernels.qwen4_hc_down_up_q8_0_ntok(
+                stream,
+                dw.qs.dev_ptr(),
+                dw.scales.dev_ptr(),
+                dw.n_rows as u32,
+                up_w.qs.dev_ptr(),
+                up_w.scales.dev_ptr(),
+                hc,
+                d,
+                hc_lr,
+                n_tok,
+                scratch.hc_xn.dev_ptr(),
+                scratch.hc_lo.dev_ptr(),
+                inj_ptr,
+                scratch.cur.dev_ptr(),
+            )?)
+        };
         match &hc_w.down_proj {
             Qwen4HcDownProj::Merged(w) => {
+                let inj_ptr = if want_inject { out_inject_ptr } else { 0 };
+                if fused_down_up(w, inj_ptr)? {
+                    return Ok(false);
+                }
                 w.encode_gemm(
                     kernels,
                     stream,
@@ -3122,7 +3371,6 @@ impl CudaQwen4Engine {
                     n_tok,
                     scratch.hc_lo_inject.dev_ptr(),
                 )?;
-                let inj_ptr = if want_inject { out_inject_ptr } else { 0 };
                 if try_fused_hcup(hc_lr + hc, inj_ptr)? {
                     return Ok(false);
                 }
@@ -3137,6 +3385,9 @@ impl CudaQwen4Engine {
                 )?;
             }
             Qwen4HcDownProj::Split { down, inject } => {
+                if (!want_inject || inject.is_none()) && fused_down_up(down, 0)? {
+                    return Ok(false);
+                }
                 down.encode_gemm(
                     kernels,
                     stream,
@@ -3204,6 +3455,7 @@ impl CudaQwen4Engine {
         ple_live: u64,
         ple_mid: u64,
         ple_mid1: u64,
+        ple_dst: u64,
         cfg: &Qwen4Config,
         kernels: &CudaKernels,
         stream: &CudaStream,
@@ -3237,7 +3489,7 @@ impl CudaQwen4Engine {
             }
         };
 
-        if qwen4_fuse_ple_conv_enabled() && (n_tok == 1 || n_tok == 2) && ple_mid1 == 0 {
+        if qwen4_fuse_ple_conv_enabled() && (n_tok == 1 || n_tok == 2) && ple_mid1 == 0 && ple_dst == 0 {
             kernels.qwen4_ple_gate_norm_conv1d_add(
                 stream,
                 key_ptr,
@@ -3296,7 +3548,23 @@ impl CudaQwen4Engine {
                 ple_normed,
             )?;
         }
-        if ple_mid != 0 && ple_mid1 != 0 {
+        if ple_dst != 0 {
+            kernels.qwen4_ple_dilated_conv1d_add_dst(
+                stream,
+                ple_normed,
+                ple_gated,
+                ple_w.conv1d_f16.dev_ptr(),
+                ple_live,
+                n_tok,
+                hc_dim,
+                cfg.ple_conv_kernel as u32,
+                cfg.ple_conv_dilation() as u32,
+                0,
+                0,
+                scratch.res_hc.dev_ptr(),
+                ple_dst,
+            )?;
+        } else if ple_mid != 0 && ple_mid1 != 0 {
             kernels.qwen4_ple_dilated_conv1d_add_pp2(
                 stream,
                 ple_normed,
@@ -3438,9 +3706,11 @@ impl CudaQwen4Engine {
         conv_live: u64,
         conv_mid: u64,
         conv_mid1: u64,
+        conv_dst: u64,
         ssm_live: u64,
         ssm_mid: u64,
         ssm_mid1: u64,
+        ssm_dst: u64,
         cfg: &Qwen4Config,
         kernels: &CudaKernels,
         stream: &CudaStream,
@@ -3557,6 +3827,38 @@ impl CudaQwen4Engine {
                     scratch.cur.dev_ptr(),
                     scratch.gdn_ba.dev_ptr(),
                 )?;
+            } else if conv_dst != 0 {
+                conv_done = kernels.qwen4_gdn_conv1d_ba_ntok_dst(
+                    stream,
+                    qkv_ptr,
+                    qkv_stride,
+                    gdn_w.conv1d.dev_ptr(),
+                    conv_live,
+                    n_tok,
+                    h_k,
+                    h_v,
+                    hd,
+                    hd,
+                    d_conv,
+                    eps,
+                    scratch.gdn_q.dev_ptr(),
+                    scratch.gdn_k.dev_ptr(),
+                    scratch.gdn_v.dev_ptr(),
+                    ba_w,
+                    ba_rows,
+                    ba_cols,
+                    scratch.cur.dev_ptr(),
+                    gdn_w.dt_bias.dev_ptr(),
+                    gdn_w.ssm_a.dev_ptr(),
+                    beta_buf,
+                    g_buf,
+                    conv_dst,
+                )?;
+                if !conv_done {
+                    return Err(EngineError::Unsupported(
+                        "gdn_conv1d_ba_ntok_dst rejected layer dims".into(),
+                    ));
+                }
             } else if conv_mid != 0 && conv_mid1 != 0 {
                 conv_done = kernels.qwen4_gdn_conv1d_ba_ntok_pp2(
                     stream,
@@ -3794,6 +4096,31 @@ impl CudaQwen4Engine {
                     eps,
                     scratch.gdn_done.dev_ptr(),
                 )?;
+            } else if ssm_dst != 0 {
+                kernels.qwen4_gdn_recurrence_gated_dst(
+                    stream,
+                    scratch.gdn_q.dev_ptr(),
+                    scratch.gdn_k.dev_ptr(),
+                    scratch.gdn_v.dev_ptr(),
+                    g_buf,
+                    beta_buf,
+                    ssm_live,
+                    n_tok,
+                    h_k,
+                    h_v,
+                    hd,
+                    hd,
+                    0,
+                    0,
+                    scratch.gdn_out.dev_ptr(),
+                    z_ptr,
+                    z_stride,
+                    z_offset,
+                    gdn_w.ssm_norm.dev_ptr(),
+                    eps,
+                    scratch.gdn_done.dev_ptr(),
+                    ssm_dst,
+                )?;
             } else if ssm_mid != 0 && ssm_mid1 != 0 {
                 kernels.qwen4_gdn_recurrence_gated_pp2(
                     stream,
@@ -3885,6 +4212,31 @@ impl CudaQwen4Engine {
                     h_v,
                     hd,
                     scratch.gdn_out.dev_ptr(),
+                )?;
+            } else if ssm_dst != 0 {
+                kernels.qwen4_gdn_recurrence_gated_dst(
+                    stream,
+                    scratch.gdn_q.dev_ptr(),
+                    scratch.gdn_k.dev_ptr(),
+                    scratch.gdn_v.dev_ptr(),
+                    g_buf,
+                    beta_buf,
+                    ssm_live,
+                    n_tok,
+                    h_k,
+                    h_v,
+                    hd,
+                    hd,
+                    0,
+                    0,
+                    scratch.gdn_out.dev_ptr(),
+                    z_ptr,
+                    z_stride,
+                    z_offset,
+                    gdn_w.ssm_norm.dev_ptr(),
+                    eps,
+                    scratch.gdn_done.dev_ptr(),
+                    ssm_dst,
                 )?;
             } else if ssm_mid != 0 && ssm_mid1 != 0 {
                 kernels.qwen4_gdn_recurrence_gated_pp2(
@@ -4666,6 +5018,32 @@ impl CudaQwen4Engine {
                 scratch.moe_d4_scratch.dev_ptr(),
             )?;
         }
+        if !fused && n_tok >= qwen4_batch_moe_min() && n_tok <= 16 {
+            fused = kernels.qwen4_moe_shexp_fused_batched(
+                stream,
+                scratch.topk_experts.dev_ptr(),
+                scratch.topk_weights.dev_ptr(),
+                n_tok,
+                top_k,
+                n_exp,
+                d,
+                moe_ff,
+                scratch.cur.dev_ptr(),
+                gate_view,
+                up_view,
+                down_view,
+                moe_w.shexp_gate_inp.dev_ptr(),
+                g_qt,
+                (g_p0, g_p1),
+                (u_p0, u_p1),
+                (d_p0, d_p1),
+                sh_ff,
+                scratch.moe_slot_inter.dev_ptr(),
+                scratch.moe_slot_out.dev_ptr(),
+                scratch.block_out.dev_ptr(),
+                scratch.moe_plan.dev_ptr(),
+            )?;
+        }
         if !fused {
             fused = kernels.qwen4_moe_shexp_fused(
                 stream,
@@ -4766,7 +5144,7 @@ impl CudaQwen4Engine {
             Qwen4MatrixWeight::Q8_0(p) => {
                 if let (true, Some(bp4)) = (
                     super::qwen4_weights::lmh_exact_prune_enabled()
-                        && (1..=4).contains(&n_tok)
+                        && (1..=lmh_prune4_max_t()).contains(&n_tok)
                         && p.n_cols == 2048,
                     weights.lm_head_bp4.as_ref(),
                 ) {
@@ -4921,11 +5299,51 @@ impl CudaQwen4Engine {
         state_mode: TrunkStateMode,
         join_ple_event: bool,
     ) -> Result<()> {
+        self.encode_trunk_layers_inner(
+            n_tok,
+            start_pos,
+            indirect_pos,
+            dense_splits,
+            use_sparse_kernel,
+            max_blocks,
+            block_scores_ptr,
+            top_blocks_ptr,
+            save_replay,
+            state_mode,
+            join_ple_event,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_trunk_layers_inner(
+        &self,
+        n_tok: u32,
+        start_pos: u32,
+        indirect_pos: bool,
+        dense_splits: u32,
+        use_sparse_kernel: bool,
+        max_blocks: u32,
+        block_scores_ptr: u64,
+        top_blocks_ptr: u64,
+        save_replay: bool,
+        state_mode: TrunkStateMode,
+        join_ple_event: bool,
+        mut stage_spans: Option<&mut Vec<(&'static str, CudaEvent, CudaEvent)>>,
+    ) -> Result<()> {
         let cfg = self.weights.config();
         let hc = cfg.hc_count as u32;
         let d = cfg.hidden_size as u32;
         let force_dense_gqa8 = self.is_tree3_active();
         let is_tree3 = matches!(state_mode, TrunkStateMode::Tree3(_));
+
+        let embed_ev0 = if stage_spans.is_some() {
+            let ev = CudaEvent::new()?;
+            ev.record(&self.stream)?;
+            Some(ev)
+        } else {
+            None
+        };
 
         let embed_indirect = indirect_pos && n_tok == 1;
         let embed_tok_ids = if embed_indirect {
@@ -4976,6 +5394,11 @@ impl CudaQwen4Engine {
                 self.scratch.res_hc.dev_ptr(),
             )?;
         }
+        if let (Some(ev0), Some(spans)) = (embed_ev0, stage_spans.as_mut()) {
+            let ev1 = CudaEvent::new()?;
+            ev1.record(&self.stream)?;
+            spans.push(("embed", ev0, ev1));
+        }
 
         let base_res_ptr = self.scratch.res_hc.dev_ptr();
         let alt_res_ptr = self.scratch.res_hc_alt.dev_ptr();
@@ -4987,6 +5410,13 @@ impl CudaQwen4Engine {
         let mut ple_joined = !join_ple_event;
         for (il, lw) in self.weights.trunk_layers.iter().enumerate() {
             if let Some(ple_w) = &lw.ple {
+                let ple_ev0 = if stage_spans.is_some() {
+                    let ev = CudaEvent::new()?;
+                    ev.record(&self.stream)?;
+                    Some(ev)
+                } else {
+                    None
+                };
                 if !ple_joined {
                     self.stream.wait_event(&self.ple_join_event)?;
                     ple_joined = true;
@@ -5032,6 +5462,7 @@ impl CudaQwen4Engine {
                             self.bank_ple_ptr(il, live),
                             self.bank_ple_ptr(il, mid),
                             0,
+                            0,
                             cfg,
                             &self.kernels,
                             &self.stream,
@@ -5045,6 +5476,21 @@ impl CudaQwen4Engine {
                             self.bank_ple_ptr(il, live),
                             self.bank_ple_ptr(il, mid0),
                             self.bank_ple_ptr(il, mid1),
+                            0,
+                            cfg,
+                            &self.kernels,
+                            &self.stream,
+                            &self.scratch,
+                            n_tok,
+                        )?;
+                    }
+                    TrunkStateMode::PingPongDst { src, dst } => {
+                        Self::encode_ple_fusion(
+                            ple_w,
+                            self.bank_ple_ptr(il, src),
+                            0,
+                            0,
+                            self.bank_ple_ptr(il, dst),
                             cfg,
                             &self.kernels,
                             &self.stream,
@@ -5060,6 +5506,7 @@ impl CudaQwen4Engine {
                         Self::encode_ple_fusion(
                             ple_w,
                             self.bank_ple_ptr(il, bank),
+                            0,
                             0,
                             0,
                             cfg,
@@ -5083,8 +5530,20 @@ impl CudaQwen4Engine {
                         }
                     }
                 }
+                if let (Some(ev0), Some(spans)) = (ple_ev0, stage_spans.as_mut()) {
+                    let ev1 = CudaEvent::new()?;
+                    ev1.record(&self.stream)?;
+                    spans.push(("ple", ev0, ev1));
+                }
             }
 
+            let hc_attn_ev0 = if stage_spans.is_some() {
+                let ev = CudaEvent::new()?;
+                ev.record(&self.stream)?;
+                Some(ev)
+            } else {
+                None
+            };
             let attn_out_ptr = other_res(active_res_ptr);
             if Self::encode_hc_pre_mix(
                 &lw.hc_attn,
@@ -5101,6 +5560,33 @@ impl CudaQwen4Engine {
                 active_res_ptr = attn_out_ptr;
             }
             pending_post = false;
+            if let (Some(ev0), Some(spans)) = (hc_attn_ev0, stage_spans.as_mut()) {
+                let ev1 = CudaEvent::new()?;
+                ev1.record(&self.stream)?;
+                spans.push(("hc_attn_mix", ev0, ev1));
+            }
+            if let Some(taps) = &self.dflash_taps {
+                if let Some(slot) = self.dflash_tap_layers.iter().position(|&l| l == il) {
+                    taps[slot].copy_d2d_async(
+                        0,
+                        self.scratch.cur.dev_ptr(),
+                        (n_tok as usize) * cfg.hidden_size * 4,
+                        &self.stream,
+                    )?;
+                }
+            }
+
+            let attn_ev0 = if stage_spans.is_some() {
+                let ev = CudaEvent::new()?;
+                ev.record(&self.stream)?;
+                Some(ev)
+            } else {
+                None
+            };
+            let attn_label = match &lw.attn {
+                Qwen4AttentionWeights::Gdn(_) => "gdn",
+                Qwen4AttentionWeights::Qsa(_) => "qsa",
+            };
 
             match &lw.attn {
                 Qwen4AttentionWeights::Gdn(gdn_w) => {
@@ -5133,8 +5619,10 @@ impl CudaQwen4Engine {
                                 conv_live,
                                 conv_mid,
                                 0,
+                                0,
                                 ssm_live,
                                 ssm_mid,
+                                0,
                                 0,
                                 cfg,
                                 &self.kernels,
@@ -5153,15 +5641,45 @@ impl CudaQwen4Engine {
                                 conv_live,
                                 conv_mid0,
                                 conv_mid1,
+                                0,
                                 ssm_live,
                                 ssm_mid0,
                                 ssm_mid1,
+                                0,
                                 cfg,
                                 &self.kernels,
                                 &self.stream,
                                 &self.scratch,
                                 n_tok,
                                 None,
+                            )?;
+                        }
+                        TrunkStateMode::PingPongDst { src, dst } => {
+                            let (conv_live, ssm_live) = self.bank_gdn_ptrs(il, src);
+                            let (conv_dst, ssm_dst) = self.bank_gdn_ptrs(il, dst);
+                            let replay_slot = if save_replay {
+                                self.replay
+                                    .as_ref()
+                                    .and_then(|r| r.gdn_slots[il].as_ref())
+                            } else {
+                                None
+                            };
+                            Self::encode_gdn_layer(
+                                gdn_w,
+                                conv_live,
+                                0,
+                                0,
+                                conv_dst,
+                                ssm_live,
+                                0,
+                                0,
+                                ssm_dst,
+                                cfg,
+                                &self.kernels,
+                                &self.stream,
+                                &self.scratch,
+                                n_tok,
+                                replay_slot,
                             )?;
                         }
                         TrunkStateMode::Normal | TrunkStateMode::SnapBank(_) => {
@@ -5182,7 +5700,9 @@ impl CudaQwen4Engine {
                                 conv_live,
                                 0,
                                 0,
+                                0,
                                 ssm_live,
+                                0,
                                 0,
                                 0,
                                 cfg,
@@ -5218,9 +5738,22 @@ impl CudaQwen4Engine {
                 }
             }
 
+            if let (Some(ev0), Some(spans)) = (attn_ev0, stage_spans.as_mut()) {
+                let ev1 = CudaEvent::new()?;
+                ev1.record(&self.stream)?;
+                spans.push((attn_label, ev0, ev1));
+            }
+
             if fuse_post {
                 pending_post = true;
             } else {
+                let post_ev0 = if stage_spans.is_some() {
+                    let ev = CudaEvent::new()?;
+                    ev.record(&self.stream)?;
+                    Some(ev)
+                } else {
+                    None
+                };
                 self.kernels.qwen4_hc_post_combine(
                     &self.stream,
                     active_res_ptr,
@@ -5231,6 +5764,11 @@ impl CudaQwen4Engine {
                     d,
                 )?;
                 self.encode_debug_tap(2 * il, active_res_ptr, n_tok, cfg.hc_dim())?;
+                if let (Some(ev0), Some(spans)) = (post_ev0, stage_spans.as_mut()) {
+                    let ev1 = CudaEvent::new()?;
+                    ev1.record(&self.stream)?;
+                    spans.push(("hc_post", ev0, ev1));
+                }
             }
 
             let next_has_ple = self
@@ -5246,6 +5784,13 @@ impl CudaQwen4Engine {
                 }
             } else {
                 other_res(active_res_ptr)
+            };
+            let ffn_ev0 = if stage_spans.is_some() {
+                let ev = CudaEvent::new()?;
+                ev.record(&self.stream)?;
+                Some(ev)
+            } else {
+                None
             };
             if Self::encode_hc_ffn_and_moe_at(
                 &lw.hc_ffn,
@@ -5264,10 +5809,22 @@ impl CudaQwen4Engine {
                 active_res_ptr = ffn_out_ptr;
             }
             pending_post = false;
+            if let (Some(ev0), Some(spans)) = (ffn_ev0, stage_spans.as_mut()) {
+                let ev1 = CudaEvent::new()?;
+                ev1.record(&self.stream)?;
+                spans.push(("hc_ffn_moe", ev0, ev1));
+            }
 
             if fuse_post {
                 pending_post = true;
             } else {
+                let post2_ev0 = if stage_spans.is_some() {
+                    let ev = CudaEvent::new()?;
+                    ev.record(&self.stream)?;
+                    Some(ev)
+                } else {
+                    None
+                };
                 self.kernels.qwen4_hc_post_combine(
                     &self.stream,
                     active_res_ptr,
@@ -5278,10 +5835,22 @@ impl CudaQwen4Engine {
                     d,
                 )?;
                 self.encode_debug_tap(2 * il + 1, active_res_ptr, n_tok, cfg.hc_dim())?;
+                if let (Some(ev0), Some(spans)) = (post2_ev0, stage_spans.as_mut()) {
+                    let ev1 = CudaEvent::new()?;
+                    ev1.record(&self.stream)?;
+                    spans.push(("hc_post", ev0, ev1));
+                }
             }
         }
 
         // Final HC collapse (no inject); `scratch.res_hc` still holds `h_nextn`.
+        let final_ev0 = if stage_spans.is_some() {
+            let ev = CudaEvent::new()?;
+            ev.record(&self.stream)?;
+            Some(ev)
+        } else {
+            None
+        };
         let final_out_ptr = other_res(active_res_ptr);
         if Self::encode_hc_pre_mix(
             &self.weights.output_hc,
@@ -5304,6 +5873,11 @@ impl CudaQwen4Engine {
                 (n_tok as usize) * cfg.hc_dim() * 4,
                 &self.stream,
             )?;
+        }
+        if let (Some(ev0), Some(spans)) = (final_ev0, stage_spans.as_mut()) {
+            let ev1 = CudaEvent::new()?;
+            ev1.record(&self.stream)?;
+            spans.push(("final_hc", ev0, ev1));
         }
         self.encode_debug_tap(
             2 * cfg.n_trunk_layers,
@@ -6919,6 +7493,151 @@ impl CudaQwen4Engine {
         Ok(())
     }
 
+    fn can_use_verify_pp_dst(&self) -> bool {
+        let cfg = self.weights.config();
+        verify_pingpong_enabled()
+            && qwen4_fuse_gdn_ba_enabled()
+            && qwen4_fuse_gdn_conv_enabled()
+            && qwen4_fuse_gdn_norm_enabled()
+            && cfg.ssm_state_size == 128
+            && cfg.ssm_time_step_rank * 2 <= 512
+            && cfg.ssm_conv_kernel <= 8
+            && self.weights.trunk_layers.iter().all(|lw| {
+                !matches!(lw.attn, Qwen4AttentionWeights::Gdn(_))
+                    || matches!(
+                        &lw.attn,
+                        Qwen4AttentionWeights::Gdn(gdn_w)
+                            if matches!(
+                                gdn_w.beta_alpha,
+                                Qwen4GdnBetaAlpha::Merged(Qwen4MatrixWeight::F32 { .. })
+                            )
+                    )
+            })
+    }
+
+    fn ensure_verify_pp_graph(
+        &mut self,
+        n_tok: usize,
+        use_sparse: bool,
+        src_bank: usize,
+    ) -> Result<()> {
+        let key = (n_tok, use_sparse, src_bank);
+        if self.verify_pp_graphs.contains_key(&key) {
+            return Ok(());
+        }
+        self.warmup()?;
+        self.ensure_replay_buffers()?;
+        if src_bank == 2 {
+            self.ensure_tree3_buffers()?;
+        }
+        let dst_bank = if src_bank == 0 { 1 } else { 0 };
+        let cfg = self.weights.config().clone();
+        let (max_blocks, scores_ptr, top_ptr) = if use_sparse {
+            let mb = self
+                .qsa_caches
+                .iter()
+                .flatten()
+                .map(QsaDeviceCache::max_blocks)
+                .max()
+                .unwrap_or(1);
+            let kpool = self
+                .qsa_caches
+                .iter()
+                .flatten()
+                .map(|c| c.compress_ratio)
+                .find(|&r| r > 0)
+                .unwrap_or(4);
+            let n_top = (cfg.indexer_top_k / kpool).max(1);
+            let (sp, tp, reallocated) = self.scratch.ensure_indexer_scratch(
+                &self.device,
+                &self.stream,
+                n_tok,
+                mb,
+                n_top,
+            )?;
+            if reallocated {
+                self.invalidate_graphs();
+            }
+            (mb as u32, sp, tp)
+        } else {
+            (0, 0, 0)
+        };
+
+        self.set_l2_persist_window_for_bank(src_bank)?;
+        let fork_ple = self.can_fork_ple_branch();
+        GraphCapture::begin(&self.stream)?;
+        let res = (|| -> Result<()> {
+            if fork_ple {
+                self.ple_fork_event.record(&self.stream)?;
+                self.ple_stream.wait_event(&self.ple_fork_event)?;
+                self.encode_ple_gather_gpu_window_on_stream(
+                    &self.ple_stream,
+                    self.scratch.tok_ids.dev_ptr(),
+                    n_tok as u32,
+                    self.scratch.step_state.dev_ptr(),
+                )?;
+                self.ple_join_event.record(&self.ple_stream)?;
+            } else if self.ple_on_gpu() {
+                self.encode_ple_gather_gpu_window_on_stream(
+                    &self.stream,
+                    self.scratch.tok_ids.dev_ptr(),
+                    n_tok as u32,
+                    self.scratch.step_state.dev_ptr(),
+                )?;
+            }
+            self.encode_trunk_layers(
+                n_tok as u32,
+                0,
+                true,
+                1,
+                use_sparse,
+                max_blocks,
+                scores_ptr,
+                top_ptr,
+                true,
+                TrunkStateMode::PingPongDst {
+                    src: src_bank,
+                    dst: dst_bank,
+                },
+                fork_ple,
+            )?;
+            if self.weights.has_mtp() {
+                if let Some(h_saved) = &self.scratch.mtp_h_saved {
+                    h_saved.copy_d2d_async(
+                        0,
+                        self.scratch.res_hc.dev_ptr(),
+                        n_tok * cfg.hc_dim() * 4,
+                        &self.stream,
+                    )?;
+                }
+            }
+            Self::encode_lm_head_argmax(
+                &self.weights,
+                &self.kernels,
+                &self.stream,
+                &self.scratch,
+                self.scratch.cur.dev_ptr(),
+                n_tok as u32,
+                false,
+            )?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                let exec = GraphCapture::end_instantiate(&self.stream)?;
+                self.verify_pp_graphs.insert(key, exec);
+                Ok(())
+            }
+            Err(e) => {
+                if fork_ple {
+                    let _ = self.stream.wait_event(&self.ple_join_event);
+                }
+                let _ = GraphCapture::end_instantiate(&self.stream);
+                Err(e)
+            }
+        }
+    }
+
     fn ensure_verify_graph(&mut self, n_tok: usize, use_sparse: bool) -> Result<()> {
         let key = (n_tok, use_sparse);
         if self.verify_graphs.contains_key(&key) {
@@ -8110,6 +8829,28 @@ impl CudaQwen4Engine {
         sampling: SamplingMode,
         populate_mtp: bool,
     ) -> Result<PrefillOutput> {
+        self.prefill_impl(tokens, sampling, populate_mtp, None)
+    }
+
+    pub fn prefill_with_dflash_taps<F>(
+        &mut self,
+        tokens: &[u32],
+        sampling: SamplingMode,
+        mut on_chunk_taps: F,
+    ) -> Result<PrefillOutput>
+    where
+        F: FnMut(&CudaStream, usize, usize, &[u64]) -> Result<()>,
+    {
+        self.prefill_impl(tokens, sampling, false, Some(&mut on_chunk_taps))
+    }
+
+    fn prefill_impl(
+        &mut self,
+        tokens: &[u32],
+        sampling: SamplingMode,
+        populate_mtp: bool,
+        mut on_chunk_taps: Option<&mut dyn FnMut(&CudaStream, usize, usize, &[u64]) -> Result<()>>,
+    ) -> Result<PrefillOutput> {
         if tokens.is_empty() {
             return Err(EngineError::InvalidArgument("prefill requires >= 1 token".into()));
         }
@@ -8208,6 +8949,11 @@ impl CudaQwen4Engine {
                 TrunkStateMode::Normal,
                 false,
             )?;
+
+            if let Some(cb) = on_chunk_taps.as_deref_mut() {
+                let ptrs = self.dflash_tap_ptrs()?;
+                cb(&self.stream, offset, chunk_len, &ptrs)?;
+            }
 
             // Save trunk `res_hc` for MTP prefill and draft step 0 before MTP runs.
             if do_mtp {
@@ -8449,7 +9195,11 @@ impl CudaQwen4Engine {
             save_replay && sampling == SamplingMode::Greedy && n_tok == 2 && k1_pingpong_enabled();
         let use_k2_pp =
             save_replay && sampling == SamplingMode::Greedy && n_tok == 3 && self.is_k2_pingpong_active();
-        if (!use_k1_pp && !use_k2_pp)
+        let use_pp_dst = save_replay
+            && sampling == SamplingMode::Greedy
+            && (4..=8).contains(&n_tok)
+            && self.can_use_verify_pp_dst();
+        if (!use_k1_pp && !use_k2_pp && !use_pp_dst)
             || (!self.is_k2_pingpong_active() && (self.bank_triplet.active >= 2 || self.k1_state_parity >= 2))
         {
             self.sync_state_bank_to_zero()?;
@@ -8523,30 +9273,31 @@ impl CudaQwen4Engine {
             .unwrap_or(0);
         let use_sparse = kpool > 0 && (end_pos + 1) / kpool > cfg.indexer_top_k / kpool;
 
-        // Fast CUDA Graph path for speculative greedy verify (`n_tok = 2..=8`, captures
-        // all 60 replay snapshots + 40 trunk layers + MTP h_saved + LM head in 1 graph launch!).
-        if save_replay && sampling == SamplingMode::Greedy && (2..=8).contains(&n_tok) {
+        // Fast CUDA Graph path for speculative greedy verify (`n_tok = 2..=MAX_VERIFY_TOKENS`,
+        // captures replay snapshots + 40 trunk layers + MTP h_saved + LM head in 1 graph launch!).
+        if save_replay
+            && sampling == SamplingMode::Greedy
+            && (2..=MAX_VERIFY_TOKENS).contains(&n_tok)
+        {
             let parity = self.k1_state_parity % 3;
+            let dst_bank = if parity == 0 { 1 } else { 0 };
             if use_k1_pp {
                 self.ensure_verify_k1_graph(parity, use_sparse)?;
             } else if use_k2_pp {
                 self.ensure_verify_k2_graph(parity, use_sparse)?;
+            } else if use_pp_dst {
+                self.ensure_verify_pp_graph(n_tok, use_sparse, parity)?;
             } else {
                 self.ensure_verify_graph(n_tok, use_sparse)?;
             }
 
-            let st = DeviceStepState {
-                cur_tok: tokens[0],
-                cur_pos: start_pos as u32,
-                out_tok: 0,
-                chain_len: 0,
-                chain_tokens: [0u32; 64],
-            };
-            self.scratch.host_state.write_pod(&[st])?;
+            self.scratch
+                .host_state
+                .write_pod(&[tokens[0], start_pos as u32, 0u32, 0u32])?;
             self.scratch.step_state.upload_from_pinned_async(
                 &self.stream,
                 &self.scratch.host_state,
-                std::mem::size_of::<DeviceStepState>(),
+                16,
             )?;
             self.scratch.host_tok_ids.write_pod(tokens)?;
             self.scratch.tok_ids.upload_from_pinned_async(
@@ -8558,7 +9309,9 @@ impl CudaQwen4Engine {
                 self.upload_ple_for_range(start_pos, n_tok)?;
             }
 
-            self.set_l2_persist_window_for_bank(if use_k1_pp || use_k2_pp { parity } else { 0 })?;
+            self.set_l2_persist_window_for_bank(
+                if use_k1_pp || use_k2_pp || use_pp_dst { parity } else { 0 },
+            )?;
             self.scratch.ev_start.record(&self.stream)?;
             if use_k1_pp {
                 self.verify_k1_graphs[parity][usize::from(use_sparse)]
@@ -8567,6 +9320,7 @@ impl CudaQwen4Engine {
                     .launch(&self.stream)?;
                 self.last_verify_was_k1_pp = true;
                 self.last_verify_was_k2_pp = false;
+                self.last_verify_pp_dst = None;
             } else if use_k2_pp {
                 self.verify_k2_graphs[parity][usize::from(use_sparse)]
                     .as_ref()
@@ -8574,6 +9328,15 @@ impl CudaQwen4Engine {
                     .launch(&self.stream)?;
                 self.last_verify_was_k1_pp = false;
                 self.last_verify_was_k2_pp = true;
+                self.last_verify_pp_dst = None;
+            } else if use_pp_dst {
+                self.verify_pp_graphs
+                    .get(&(n_tok, use_sparse, parity))
+                    .unwrap()
+                    .launch(&self.stream)?;
+                self.last_verify_was_k1_pp = false;
+                self.last_verify_was_k2_pp = false;
+                self.last_verify_pp_dst = Some((parity, dst_bank));
             } else {
                 self.verify_graphs
                     .get(&(n_tok, use_sparse))
@@ -8581,6 +9344,7 @@ impl CudaQwen4Engine {
                     .launch(&self.stream)?;
                 self.last_verify_was_k1_pp = false;
                 self.last_verify_was_k2_pp = false;
+                self.last_verify_pp_dst = None;
             }
             self.scratch.out_tokens.download_to_pinned_async(
                 &self.stream,
@@ -8604,6 +9368,7 @@ impl CudaQwen4Engine {
         self.sync_k1_parity_to_zero()?;
         self.last_verify_was_k1_pp = false;
         self.last_verify_was_k2_pp = false;
+        self.last_verify_pp_dst = None;
         if save_replay {
             self.encode_snapshot_replay_states()?;
         }
@@ -8738,6 +9503,132 @@ impl CudaQwen4Engine {
         })
     }
 
+    /// Profiles a single eager `n_tok` verify pass with CUDA events bracketing each stage
+    /// (`embed`, `ple`, `hc_attn_mix`, `gdn`, `qsa`, `hc_ffn_moe`, `final_hc`, `lm_head`, `replay_snap`).
+    pub fn profile_verify_stages(&mut self, tokens: &[u32], save_replay: bool) -> Result<Vec<(&'static str, f32)>> {
+        let n_tok = tokens.len();
+        if n_tok == 0 || n_tok > MAX_VERIFY_TOKENS {
+            return Err(EngineError::InvalidArgument(format!(
+                "profile_verify_stages n_tok={n_tok} must be in 1..={MAX_VERIFY_TOKENS}"
+            )));
+        }
+        self.warmup()?;
+        self.flush_pending_mtp_refresh()?;
+        self.sync_state_bank_to_zero()?;
+        self.sync_k1_parity_to_zero()?;
+        let start_pos = self.seq_len;
+        let end_pos = start_pos + n_tok - 1;
+        self.ensure_kv_capacity(start_pos + n_tok + 64)?;
+        self.ensure_scratch_tokens(n_tok)?;
+        if save_replay {
+            self.ensure_replay_buffers()?;
+        }
+
+        let cfg = self.weights.config().clone();
+        let kpool = cfg
+            .layers
+            .iter()
+            .find(|l| !l.is_recurrent)
+            .map(|l| l.compress_ratio)
+            .unwrap_or(0);
+        let use_sparse = kpool > 0 && (end_pos + 1) / kpool > cfg.indexer_top_k / kpool;
+        let (max_blocks, scores_ptr, top_ptr) = if use_sparse {
+            let mb = self
+                .qsa_caches
+                .iter()
+                .flatten()
+                .map(QsaDeviceCache::max_blocks)
+                .max()
+                .unwrap_or(1);
+            let n_top = (cfg.indexer_top_k / kpool).max(1);
+            let (sp, tp, _) = self
+                .scratch
+                .ensure_indexer_scratch(&self.device, &self.stream, n_tok, mb, n_top)?;
+            (mb as u32, sp, tp)
+        } else {
+            (0, 0, 0)
+        };
+
+        self.scratch.host_tok_ids.write_pod(tokens)?;
+        self.scratch
+            .tok_ids
+            .upload_from_pinned_async(&self.stream, &self.scratch.host_tok_ids, n_tok * 4)?;
+        self.upload_ple_for_range(start_pos, n_tok)?;
+        if save_replay || n_tok <= 2 {
+            self.set_l2_persist_window(self.ssm_arena_a.dev_ptr(), self.ssm_arena_a.len() as u64)?;
+        } else {
+            self.set_l2_persist_window(0, 0)?;
+        }
+
+        let mut spans: Vec<(&'static str, CudaEvent, CudaEvent)> = Vec::with_capacity(256);
+        if save_replay {
+            let ev0 = CudaEvent::new()?;
+            ev0.record(&self.stream)?;
+            self.encode_snapshot_replay_states()?;
+            let ev1 = CudaEvent::new()?;
+            ev1.record(&self.stream)?;
+            spans.push(("replay_snap", ev0, ev1));
+        }
+
+        self.encode_trunk_layers_inner(
+            n_tok as u32,
+            start_pos as u32,
+            false,
+            Self::n_splits_for_bucket(self.qsa_bucket_for_pos(end_pos)),
+            use_sparse,
+            max_blocks,
+            scores_ptr,
+            top_ptr,
+            save_replay,
+            TrunkStateMode::Normal,
+            false,
+            Some(&mut spans),
+        )?;
+
+        let lm_ev0 = CudaEvent::new()?;
+        lm_ev0.record(&self.stream)?;
+        Self::encode_lm_head_argmax(
+            &self.weights,
+            &self.kernels,
+            &self.stream,
+            &self.scratch,
+            self.scratch.cur.dev_ptr(),
+            n_tok as u32,
+            false,
+        )?;
+        let lm_ev1 = CudaEvent::new()?;
+        lm_ev1.record(&self.stream)?;
+        spans.push(("lm_head", lm_ev0, lm_ev1));
+
+        self.stream.synchronize()?;
+        let order = [
+            "replay_snap",
+            "embed",
+            "ple",
+            "hc_attn_mix",
+            "gdn",
+            "qsa",
+            "hc_post",
+            "hc_ffn_moe",
+            "final_hc",
+            "lm_head",
+        ];
+        let mut sums = [0.0f32; 10];
+        for (label, e0, e1) in spans {
+            let dt = CudaEvent::elapsed_ms(&e0, &e1)? as f32;
+            if let Some(idx) = order.iter().position(|&k| k == label) {
+                sums[idx] += dt;
+            }
+        }
+        self.token_history.extend_from_slice(tokens);
+        self.seq_len = start_pos + n_tok;
+        Ok(order
+            .into_iter()
+            .zip(sums)
+            .filter(|&(_, v)| v > 0.0)
+            .collect())
+    }
+
     /// Commits `n_keep` tokens (`1..=n_verify`) out of the previous `forward_verify_with_replay`
     /// call. When `n_keep < n_verify`, restores the pre-verify GDN + PLE snapshots and replays
     /// state-only conv1d + recurrence on `0..n_keep` (zero weight reads, 100% bit-exact with Off).
@@ -8761,6 +9652,7 @@ impl CudaQwen4Engine {
         let was_k1_pp = self.last_verify_was_k1_pp;
         let was_k2_pp = self.last_verify_was_k2_pp;
         let snap_bank = self.last_verify_snap_bank.take();
+        let pp_dst = self.last_verify_pp_dst.take();
         self.last_verify_was_k1_pp = false;
         self.last_verify_was_k2_pp = false;
 
@@ -8794,6 +9686,94 @@ impl CudaQwen4Engine {
                     BankTriplet { active: 1, mid: 0, alt: 2 }
                 };
                 self.set_l2_persist_window_for_bank(new_bank)?;
+                self.seq_len = verify_start_pos + n_keep;
+                self.token_history.truncate(self.seq_len);
+            }
+        } else if let Some((src_bank, dst_bank)) = pp_dst {
+            if n_keep == n_verify {
+                self.k1_state_parity = dst_bank;
+                self.bank_triplet = BankTriplet {
+                    active: dst_bank,
+                    mid: (dst_bank + 1) % 3,
+                    alt: (dst_bank + 2) % 3,
+                };
+                self.set_l2_persist_window_for_bank(dst_bank)?;
+            } else {
+                // `src_bank` still holds the untouched pre-verify state; replay `n_keep` in place.
+                if let Some(replay) = &self.replay {
+                    let hc_dim = cfg.hc_dim() as u32;
+                    let h_k = cfg.ssm_group_count as u32;
+                    let h_v = cfg.ssm_time_step_rank as u32;
+                    let hd = cfg.ssm_state_size as u32;
+                    let d_conv = cfg.ssm_conv_kernel as u32;
+                    let eps = cfg.rms_norm_eps;
+                    for (il, lw) in self.weights.trunk_layers.iter().enumerate() {
+                        if let (Some(ple_w), Some(slot)) = (&lw.ple, &replay.ple_slots[il]) {
+                            self.kernels.qwen4_ple_dilated_conv1d_add(
+                                &self.stream,
+                                slot.normed_saved.dev_ptr(),
+                                0,
+                                ple_w.conv1d_f16.dev_ptr(),
+                                self.bank_ple_ptr(il, src_bank),
+                                n_keep as u32,
+                                hc_dim,
+                                cfg.ple_conv_kernel as u32,
+                                cfg.ple_conv_dilation() as u32,
+                                0,
+                                0,
+                                0,
+                            )?;
+                        }
+                        if let (Qwen4AttentionWeights::Gdn(gdn_w), Some(slot)) =
+                            (&lw.attn, &replay.gdn_slots[il])
+                        {
+                            let (conv_dst, ssm_dst) = self.bank_gdn_ptrs(il, src_bank);
+                            self.kernels.qwen4_gdn_conv1d_silu_l2norm(
+                                &self.stream,
+                                slot.qkv_saved.dev_ptr(),
+                                slot.qkv_stride as u32,
+                                gdn_w.conv1d.dev_ptr(),
+                                conv_dst,
+                                n_keep as u32,
+                                h_k,
+                                h_v,
+                                hd,
+                                hd,
+                                d_conv,
+                                eps,
+                                0,
+                                0,
+                                self.scratch.gdn_q.dev_ptr(),
+                                self.scratch.gdn_k.dev_ptr(),
+                                self.scratch.gdn_v.dev_ptr(),
+                            )?;
+                            self.kernels.qwen4_gdn_recurrence(
+                                &self.stream,
+                                self.scratch.gdn_q.dev_ptr(),
+                                self.scratch.gdn_k.dev_ptr(),
+                                self.scratch.gdn_v.dev_ptr(),
+                                slot.g_saved.dev_ptr(),
+                                slot.beta_saved.dev_ptr(),
+                                ssm_dst,
+                                n_keep as u32,
+                                h_k,
+                                h_v,
+                                hd,
+                                hd,
+                                0,
+                                0,
+                                0,
+                            )?;
+                        }
+                    }
+                }
+                self.k1_state_parity = src_bank;
+                self.bank_triplet = BankTriplet {
+                    active: src_bank,
+                    mid: (src_bank + 1) % 3,
+                    alt: (src_bank + 2) % 3,
+                };
+                self.set_l2_persist_window_for_bank(src_bank)?;
                 self.seq_len = verify_start_pos + n_keep;
                 self.token_history.truncate(self.seq_len);
             }

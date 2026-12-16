@@ -2764,6 +2764,69 @@ impl CudaKernels {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn qwen4_gdn_conv1d_ba_ntok_dst(
+        &self,
+        stream: &CudaStream,
+        qkv_in: u64,
+        qkv_stride: u32,
+        conv_w: u64,
+        conv_state: u64,
+        n_tok: u32,
+        h_k: u32,
+        h_v: u32,
+        head_k_dim: u32,
+        head_v_dim: u32,
+        conv_kernel: u32,
+        eps: f32,
+        q_out: u64,
+        k_out: u64,
+        v_out: u64,
+        ba_w: u64,
+        n_ba_rows: u32,
+        n_cols: u32,
+        x: u64,
+        dt_bias: u64,
+        ssm_a: u64,
+        beta_out: u64,
+        g_out: u64,
+        conv_state_dst: u64,
+    ) -> Result<bool> {
+        let rc = unsafe {
+            ffi::loopy_cuda_qwen4_gdn_conv1d_ba_ntok_dst(
+                stream.raw(),
+                qkv_in,
+                qkv_stride,
+                conv_w,
+                conv_state,
+                n_tok,
+                h_k,
+                h_v,
+                head_k_dim,
+                head_v_dim,
+                conv_kernel,
+                eps,
+                q_out,
+                k_out,
+                v_out,
+                ba_w,
+                n_ba_rows,
+                n_cols,
+                x,
+                dt_bias,
+                ssm_a,
+                beta_out,
+                g_out,
+                conv_state_dst,
+            )
+        };
+        if rc < 0 {
+            return Ok(false);
+        }
+        ffi::check_cuda(rc)?;
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn qwen4_gdn_conv1d_ba_batched(
         &self,
         stream: &CudaStream,
@@ -3052,6 +3115,49 @@ impl CudaKernels {
                 n_tok,
                 inject_out,
                 xn,
+                cur_out,
+            )
+        };
+        if rc < 0 {
+            return Ok(false);
+        }
+        ffi::check_cuda(rc)?;
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qwen4_hc_down_up_q8_0_ntok(
+        &self,
+        stream: &CudaStream,
+        down_qs: u64,
+        down_scales: u64,
+        down_rows: u32,
+        up_qs: u64,
+        up_scales: u64,
+        hc: u32,
+        d: u32,
+        hc_lr: u32,
+        n_tok: u32,
+        xn: u64,
+        lo_tmp: u64,
+        inject_out: u64,
+        cur_out: u64,
+    ) -> Result<bool> {
+        let rc = unsafe {
+            ffi::loopy_cuda_qwen4_hc_down_up_q8_0_ntok(
+                stream.raw(),
+                down_qs,
+                down_scales,
+                down_rows,
+                up_qs,
+                up_scales,
+                hc,
+                d,
+                hc_lr,
+                n_tok,
+                xn,
+                lo_tmp,
+                inject_out,
                 cur_out,
             )
         };
@@ -3469,6 +3575,42 @@ impl CudaKernels {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn qwen4_ple_dilated_conv1d_add_dst(
+        &self,
+        stream: &CudaStream,
+        normed: u64,
+        gated: u64,
+        conv_w_f16: u64,
+        ple_conv_state: u64,
+        n_tok: u32,
+        channels: u32,
+        conv_kernel: u32,
+        dilation: u32,
+        batch_slots: u64,
+        batch_state_stride: u64,
+        res_hc: u64,
+        ple_conv_state_dst: u64,
+    ) -> Result<()> {
+        ffi::check_cuda(unsafe {
+            ffi::loopy_cuda_qwen4_ple_dilated_conv1d_add_dst(
+                stream.raw(),
+                normed,
+                gated,
+                conv_w_f16,
+                ple_conv_state,
+                n_tok,
+                channels,
+                conv_kernel,
+                dilation,
+                batch_slots,
+                batch_state_stride,
+                res_hc,
+                ple_conv_state_dst,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn qwen4_gdn_beta_decay(
         &self,
         stream: &CudaStream,
@@ -3868,6 +4010,60 @@ impl CudaKernels {
                 gdn_done,
                 ssm_state_mid,
                 ssm_state_mid1,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qwen4_gdn_recurrence_gated_dst(
+        &self,
+        stream: &CudaStream,
+        q: u64,
+        k: u64,
+        v: u64,
+        g: u64,
+        beta: u64,
+        ssm_state: u64,
+        n_tok: u32,
+        h_k: u32,
+        h_v: u32,
+        head_k_dim: u32,
+        head_v_dim: u32,
+        batch_slots: u64,
+        batch_state_stride: u64,
+        out: u64,
+        z: u64,
+        z_stride: u32,
+        z_offset: u32,
+        ssm_norm: u64,
+        eps: f32,
+        gdn_done: u64,
+        ssm_state_dst: u64,
+    ) -> Result<()> {
+        ffi::check_cuda(unsafe {
+            ffi::loopy_cuda_qwen4_gdn_recurrence_gated_dst(
+                stream.raw(),
+                q,
+                k,
+                v,
+                g,
+                beta,
+                ssm_state,
+                n_tok,
+                h_k,
+                h_v,
+                head_k_dim,
+                head_v_dim,
+                batch_slots,
+                batch_state_stride,
+                out,
+                z,
+                z_stride,
+                z_offset,
+                ssm_norm,
+                eps,
+                gdn_done,
+                ssm_state_dst,
             )
         })
     }

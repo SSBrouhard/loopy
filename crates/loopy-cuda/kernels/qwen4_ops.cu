@@ -844,7 +844,8 @@ __global__ void qwen4_ple_dilated_conv1d_add_kernel(
     size_t batch_state_stride,
     float* __restrict__ res_hc,            // [n_tok, channels] in-place (nullptr = state-only replay)
     float* __restrict__ ple_conv_state_mid,  // nullable; snapshot after t=0 for K=1/K=2 ping-pong
-    float* __restrict__ ple_conv_state_mid1 = nullptr // nullable; snapshot after t=1 for K=2 ping-pong
+    float* __restrict__ ple_conv_state_mid1 = nullptr, // nullable; snapshot after t=1 for K=2 ping-pong
+    float* __restrict__ ple_conv_state_dst = nullptr   // nullable; write final state here instead of ple_conv_state
 ) {
     const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t hist = (conv_kernel - 1u) * dilation;
@@ -918,8 +919,9 @@ __global__ void qwen4_ple_dilated_conv1d_add_kernel(
                 }
             }
         }
+        float* final_st = (ple_conv_state_dst != nullptr) ? ple_conv_state_dst : ple_conv_state;
         for (uint32_t s = 0u; s < hist; ++s) {
-            ple_conv_state[static_cast<size_t>(s) * channels + c] = buf[s];
+            final_st[static_cast<size_t>(s) * channels + c] = buf[s];
         }
     }
 }
@@ -1455,7 +1457,8 @@ __global__ void __launch_bounds__(256) qwen4_gdn_conv1d_ba_ntok_kernel(
     float* __restrict__ beta_out,
     float* __restrict__ g_out,
     float* __restrict__ conv_state_mid,
-    float* __restrict__ conv_state_mid1 = nullptr
+    float* __restrict__ conv_state_mid1 = nullptr,
+    float* __restrict__ conv_state_dst = nullptr
 ) {
     __shared__ float s_red[8][TC];
     __shared__ float smem_warp[8];
@@ -1601,9 +1604,10 @@ __global__ void __launch_bounds__(256) qwen4_gdn_conv1d_ba_ntok_kernel(
             }
         }
         if (v0) {
-            conv_state[static_cast<size_t>(0u) * conv_ch + (ch_base + d0)] = b0;
-            conv_state[static_cast<size_t>(1u) * conv_ch + (ch_base + d0)] = b1;
-            conv_state[static_cast<size_t>(2u) * conv_ch + (ch_base + d0)] = b2;
+            float* final_st = (conv_state_dst != nullptr) ? conv_state_dst : conv_state;
+            final_st[static_cast<size_t>(0u) * conv_ch + (ch_base + d0)] = b0;
+            final_st[static_cast<size_t>(1u) * conv_ch + (ch_base + d0)] = b1;
+            final_st[static_cast<size_t>(2u) * conv_ch + (ch_base + d0)] = b2;
         }
     } else {
         float b0[8];
@@ -1646,8 +1650,9 @@ __global__ void __launch_bounds__(256) qwen4_gdn_conv1d_ba_ntok_kernel(
         }
 
         if (v0) {
+            float* final_st = (conv_state_dst != nullptr) ? conv_state_dst : conv_state;
             for (uint32_t s = 0u; s < hist; ++s) {
-                conv_state[static_cast<size_t>(s) * conv_ch + (ch_base + d0)] = b0[s];
+                final_st[static_cast<size_t>(s) * conv_ch + (ch_base + d0)] = b0[s];
             }
         }
     }
@@ -1659,7 +1664,7 @@ static int32_t loopy_cuda_qwen4_gdn_conv1d_ba_ntok_impl(
     uint32_t conv_kernel, float eps, uint64_t q_out, uint64_t k_out, uint64_t v_out,
     uint64_t ba_w, uint32_t n_ba_rows, uint32_t n_cols, uint64_t x,
     uint64_t dt_bias, uint64_t ssm_a, uint64_t beta_out, uint64_t g_out, uint64_t conv_state_mid,
-    uint64_t conv_state_mid1
+    uint64_t conv_state_mid1, uint64_t conv_state_dst = 0ULL
 ) {
     const uint32_t total_heads = 2u * h_k + h_v;
     if (n_tok < 2u || n_tok > 8u || total_heads == 0u || n_ba_rows == 0u || n_ba_rows != 2u * h_v
@@ -1679,7 +1684,8 @@ static int32_t loopy_cuda_qwen4_gdn_conv1d_ba_ntok_impl(
             reinterpret_cast<const float*>(ba_w), n_ba_rows, n_cols, reinterpret_cast<const float*>(x),
             reinterpret_cast<const float*>(dt_bias), reinterpret_cast<const float*>(ssm_a),
             reinterpret_cast<float*>(beta_out), reinterpret_cast<float*>(g_out),
-            reinterpret_cast<float*>(conv_state_mid), reinterpret_cast<float*>(conv_state_mid1));
+            reinterpret_cast<float*>(conv_state_mid), reinterpret_cast<float*>(conv_state_mid1),
+            reinterpret_cast<float*>(conv_state_dst));
     } else if (n_tok <= 4u) {
         loopy_launch_pdl(qwen4_gdn_conv1d_ba_ntok_kernel<4u>, grid, threads, 0, st,
             reinterpret_cast<const float*>(qkv_in), qkv_stride, reinterpret_cast<const float*>(conv_w),
@@ -1688,7 +1694,8 @@ static int32_t loopy_cuda_qwen4_gdn_conv1d_ba_ntok_impl(
             reinterpret_cast<const float*>(ba_w), n_ba_rows, n_cols, reinterpret_cast<const float*>(x),
             reinterpret_cast<const float*>(dt_bias), reinterpret_cast<const float*>(ssm_a),
             reinterpret_cast<float*>(beta_out), reinterpret_cast<float*>(g_out),
-            reinterpret_cast<float*>(conv_state_mid), reinterpret_cast<float*>(conv_state_mid1));
+            reinterpret_cast<float*>(conv_state_mid), reinterpret_cast<float*>(conv_state_mid1),
+            reinterpret_cast<float*>(conv_state_dst));
     } else {
         loopy_launch_pdl(qwen4_gdn_conv1d_ba_ntok_kernel<8u>, grid, threads, 0, st,
             reinterpret_cast<const float*>(qkv_in), qkv_stride, reinterpret_cast<const float*>(conv_w),
@@ -1697,7 +1704,8 @@ static int32_t loopy_cuda_qwen4_gdn_conv1d_ba_ntok_impl(
             reinterpret_cast<const float*>(ba_w), n_ba_rows, n_cols, reinterpret_cast<const float*>(x),
             reinterpret_cast<const float*>(dt_bias), reinterpret_cast<const float*>(ssm_a),
             reinterpret_cast<float*>(beta_out), reinterpret_cast<float*>(g_out),
-            reinterpret_cast<float*>(conv_state_mid), reinterpret_cast<float*>(conv_state_mid1));
+            reinterpret_cast<float*>(conv_state_mid), reinterpret_cast<float*>(conv_state_mid1),
+            reinterpret_cast<float*>(conv_state_dst));
     }
     return static_cast<int32_t>(cudaGetLastError());
 }
@@ -1712,7 +1720,7 @@ extern "C" int32_t loopy_cuda_qwen4_gdn_conv1d_ba_ntok(
     return loopy_cuda_qwen4_gdn_conv1d_ba_ntok_impl(
         stream, qkv_in, qkv_stride, conv_w, conv_state, n_tok, h_k, h_v, head_k_dim, head_v_dim,
         conv_kernel, eps, q_out, k_out, v_out, ba_w, n_ba_rows, n_cols, x, dt_bias, ssm_a,
-        beta_out, g_out, 0ULL, 0ULL);
+        beta_out, g_out, 0ULL, 0ULL, 0ULL);
 }
 
 extern "C" int32_t loopy_cuda_qwen4_gdn_conv1d_ba_ntok_pp(
@@ -1725,7 +1733,7 @@ extern "C" int32_t loopy_cuda_qwen4_gdn_conv1d_ba_ntok_pp(
     return loopy_cuda_qwen4_gdn_conv1d_ba_ntok_impl(
         stream, qkv_in, qkv_stride, conv_w, conv_state, n_tok, h_k, h_v, head_k_dim, head_v_dim,
         conv_kernel, eps, q_out, k_out, v_out, ba_w, n_ba_rows, n_cols, x, dt_bias, ssm_a,
-        beta_out, g_out, conv_state_mid, 0ULL);
+        beta_out, g_out, conv_state_mid, 0ULL, 0ULL);
 }
 
 extern "C" int32_t loopy_cuda_qwen4_gdn_conv1d_ba_ntok_pp2(
@@ -1739,7 +1747,21 @@ extern "C" int32_t loopy_cuda_qwen4_gdn_conv1d_ba_ntok_pp2(
     return loopy_cuda_qwen4_gdn_conv1d_ba_ntok_impl(
         stream, qkv_in, qkv_stride, conv_w, conv_state, n_tok, h_k, h_v, head_k_dim, head_v_dim,
         conv_kernel, eps, q_out, k_out, v_out, ba_w, n_ba_rows, n_cols, x, dt_bias, ssm_a,
-        beta_out, g_out, conv_state_mid, conv_state_mid1);
+        beta_out, g_out, conv_state_mid, conv_state_mid1, 0ULL);
+}
+
+extern "C" int32_t loopy_cuda_qwen4_gdn_conv1d_ba_ntok_dst(
+    uint64_t stream, uint64_t qkv_in, uint32_t qkv_stride, uint64_t conv_w, uint64_t conv_state,
+    uint32_t n_tok, uint32_t h_k, uint32_t h_v, uint32_t head_k_dim, uint32_t head_v_dim,
+    uint32_t conv_kernel, float eps, uint64_t q_out, uint64_t k_out, uint64_t v_out,
+    uint64_t ba_w, uint32_t n_ba_rows, uint32_t n_cols, uint64_t x,
+    uint64_t dt_bias, uint64_t ssm_a, uint64_t beta_out, uint64_t g_out,
+    uint64_t conv_state_dst
+) {
+    return loopy_cuda_qwen4_gdn_conv1d_ba_ntok_impl(
+        stream, qkv_in, qkv_stride, conv_w, conv_state, n_tok, h_k, h_v, head_k_dim, head_v_dim,
+        conv_kernel, eps, q_out, k_out, v_out, ba_w, n_ba_rows, n_cols, x, dt_bias, ssm_a,
+        beta_out, g_out, 0ULL, 0ULL, conv_state_dst);
 }
 
 // Batched multi-token (n_tok = 1..16, distinct batch slots) parallel-CTA GDN conv1d + SiLU + L2 norm
@@ -2755,7 +2777,8 @@ __global__ void __launch_bounds__(256) qwen4_gdn_recurrence_k128_prefill_kernel(
     float eps,
     unsigned int* __restrict__ gdn_done,  // optional zeroed [h_v] atomic counter
     float* __restrict__ ssm_state_mid,    // nullable; snapshot after t=0 for K=1/K=2 ping-pong
-    float* __restrict__ ssm_state_mid1 = nullptr // nullable; snapshot after t=1 for K=2 ping-pong
+    float* __restrict__ ssm_state_mid1 = nullptr, // nullable; snapshot after t=1 for K=2 ping-pong
+    float* __restrict__ ssm_state_dst = nullptr   // nullable; write final state here instead of ssm_state
 ) {
     LOOPY_PDL_ENTRY();
     __shared__ float4 smem_q4[T_TILE][32];
@@ -2860,7 +2883,8 @@ __global__ void __launch_bounds__(256) qwen4_gdn_recurrence_k128_prefill_kernel(
     }
 
     if (valid_row) {
-        st4[row_off] = s_reg;
+        float4* dst4 = (ssm_state_dst != nullptr) ? reinterpret_cast<float4*>(ssm_state_dst) : st4;
+        dst4[row_off] = s_reg;
     }
 
     if (out != nullptr && z != nullptr && ssm_norm != nullptr && gdn_done != nullptr && head_v_dim <= 256u) {
@@ -5949,7 +5973,7 @@ void launch_qwen4_ple_gate_norm(
     );
 }
 
-void launch_qwen4_ple_dilated_conv1d_add_pp2(
+static void launch_qwen4_ple_dilated_conv1d_add_internal(
     cudaStream_t stream,
     const float* normed,
     const float* gated,
@@ -5963,12 +5987,13 @@ void launch_qwen4_ple_dilated_conv1d_add_pp2(
     uint64_t batch_state_stride,
     float* res_hc,
     float* ple_conv_state_mid,
-    float* ple_conv_state_mid1
+    float* ple_conv_state_mid1,
+    float* ple_conv_state_dst
 ) {
     if (n_tok == 0u || channels == 0u || conv_kernel == 0u) return;
     const uint32_t hist = (conv_kernel - 1u) * dilation;
     if (batch_slots == nullptr && ple_conv_state_mid == nullptr && ple_conv_state_mid1 == nullptr
-        && n_tok >= 16u && hist <= 16u && conv_kernel <= 8u) {
+        && ple_conv_state_dst == nullptr && n_tok >= 16u && hist <= 16u && conv_kernel <= 8u) {
         if (res_hc != nullptr) {
             dim3 pgrid((channels + 255u) / 256u, (n_tok + 15u) / 16u);
             qwen4_ple_dilated_conv1d_add_prefill_kernel<<<pgrid, 256, 0, stream>>>(
@@ -5985,7 +6010,52 @@ void launch_qwen4_ple_dilated_conv1d_add_pp2(
         normed, gated, conv_w_f16, ple_conv_state,
         n_tok, channels, conv_kernel, dilation,
         batch_slots, static_cast<size_t>(batch_state_stride), res_hc,
-        ple_conv_state_mid, ple_conv_state_mid1
+        ple_conv_state_mid, ple_conv_state_mid1, ple_conv_state_dst
+    );
+}
+
+void launch_qwen4_ple_dilated_conv1d_add_pp2(
+    cudaStream_t stream,
+    const float* normed,
+    const float* gated,
+    const __half* conv_w_f16,
+    float* ple_conv_state,
+    uint32_t n_tok,
+    uint32_t channels,
+    uint32_t conv_kernel,
+    uint32_t dilation,
+    const uint32_t* batch_slots,
+    uint64_t batch_state_stride,
+    float* res_hc,
+    float* ple_conv_state_mid,
+    float* ple_conv_state_mid1
+) {
+    launch_qwen4_ple_dilated_conv1d_add_internal(
+        stream, normed, gated, conv_w_f16, ple_conv_state,
+        n_tok, channels, conv_kernel, dilation, batch_slots, batch_state_stride, res_hc,
+        ple_conv_state_mid, ple_conv_state_mid1, nullptr
+    );
+}
+
+void launch_qwen4_ple_dilated_conv1d_add_dst(
+    cudaStream_t stream,
+    const float* normed,
+    const float* gated,
+    const __half* conv_w_f16,
+    float* ple_conv_state,
+    uint32_t n_tok,
+    uint32_t channels,
+    uint32_t conv_kernel,
+    uint32_t dilation,
+    const uint32_t* batch_slots,
+    uint64_t batch_state_stride,
+    float* res_hc,
+    float* ple_conv_state_dst
+) {
+    launch_qwen4_ple_dilated_conv1d_add_internal(
+        stream, normed, gated, conv_w_f16, ple_conv_state,
+        n_tok, channels, conv_kernel, dilation, batch_slots, batch_state_stride, res_hc,
+        nullptr, nullptr, ple_conv_state_dst
     );
 }
 
@@ -6221,7 +6291,7 @@ void launch_qwen4_gdn_wy_prefill(
         dim3 grid(h_v, (head_v_dim + 7u) / 8u, 1u);
         loopy_launch_pdl(qwen4_gdn_recurrence_k128_prefill_kernel<16u>, grid, 256, 0, stream,
             q, k, v, g, beta, ssm_state, n_tok, h_k, h_v, head_v_dim, out,
-            nullptr, 0u, 0u, nullptr, 0.0f, nullptr, nullptr, nullptr
+            nullptr, 0u, 0u, nullptr, 0.0f, nullptr, nullptr, nullptr, nullptr
         );
     } else {
         dim3 grid(h_v, (head_v_dim + 3u) / 4u, 1u);
@@ -6287,11 +6357,12 @@ void launch_qwen4_gdn_recurrence_pp_internal(
             auto kern = (n_tok <= 2u)
                 ? qwen4_gdn_recurrence_k128_prefill_kernel<2u>
                 : ((n_tok <= 4u) ? qwen4_gdn_recurrence_k128_prefill_kernel<4u>
-                                 : qwen4_gdn_recurrence_k128_prefill_kernel<16u>);
+                                 : ((n_tok <= 8u) ? qwen4_gdn_recurrence_k128_prefill_kernel<8u>
+                                                  : qwen4_gdn_recurrence_k128_prefill_kernel<16u>));
             loopy_launch_pdl(kern, grid, 256, 0, stream,
                 q, k, v, g, beta, ssm_state,
                 n_tok, h_k, h_v, head_v_dim, out,
-                nullptr, 0u, 0u, nullptr, 0.0f, nullptr, ssm_state_mid, ssm_state_mid1
+                nullptr, 0u, 0u, nullptr, 0.0f, nullptr, ssm_state_mid, ssm_state_mid1, nullptr
             );
         }
     } else {
@@ -6398,11 +6469,12 @@ void launch_qwen4_gdn_recurrence_gated_pp2(
             auto kern = (n_tok <= 2u)
                 ? qwen4_gdn_recurrence_k128_prefill_kernel<2u>
                 : ((n_tok <= 4u) ? qwen4_gdn_recurrence_k128_prefill_kernel<4u>
-                                 : qwen4_gdn_recurrence_k128_prefill_kernel<16u>);
+                                 : ((n_tok <= 8u) ? qwen4_gdn_recurrence_k128_prefill_kernel<8u>
+                                                  : qwen4_gdn_recurrence_k128_prefill_kernel<16u>));
             loopy_launch_pdl(kern, grid, 256, 0, stream,
                 q, k, v, g, beta, ssm_state,
                 n_tok, h_k, h_v, head_v_dim, out,
-                nullptr, 0u, 0u, nullptr, 0.0f, nullptr, ssm_state_mid, ssm_state_mid1
+                nullptr, 0u, 0u, nullptr, 0.0f, nullptr, ssm_state_mid, ssm_state_mid1, nullptr
             );
             launch_qwen4_gdn_sigmoid_gated_rmsnorm(stream, out, z, z_stride, z_offset, ssm_norm,
                 n_tok, h_v, head_v_dim, eps, out);
@@ -6427,11 +6499,12 @@ void launch_qwen4_gdn_recurrence_gated_pp2(
         auto kern = (n_tok <= 2u)
             ? qwen4_gdn_recurrence_k128_prefill_kernel<2u>
             : ((n_tok <= 4u) ? qwen4_gdn_recurrence_k128_prefill_kernel<4u>
-                             : qwen4_gdn_recurrence_k128_prefill_kernel<16u>);
+                             : ((n_tok <= 8u) ? qwen4_gdn_recurrence_k128_prefill_kernel<8u>
+                                              : qwen4_gdn_recurrence_k128_prefill_kernel<16u>));
         loopy_launch_pdl(kern, grid, 256, 0, stream,
             q, k, v, g, beta, ssm_state,
             n_tok, h_k, h_v, head_v_dim, out,
-            z, z_stride, z_offset, ssm_norm, eps, gdn_done, ssm_state_mid, ssm_state_mid1
+            z, z_stride, z_offset, ssm_norm, eps, gdn_done, ssm_state_mid, ssm_state_mid1, nullptr
         );
         return;
     }
@@ -6533,6 +6606,51 @@ void launch_qwen4_gdn_recurrence_gated(
         stream, q, k, v, g, beta, ssm_state, n_tok, h_k, h_v, head_k_dim, head_v_dim,
         batch_slots, batch_state_stride, out, z, z_stride, z_offset, ssm_norm, eps, gdn_done, nullptr
     );
+}
+
+void launch_qwen4_gdn_recurrence_gated_dst(
+    cudaStream_t stream,
+    const float* q,
+    const float* k,
+    const float* v,
+    const float* g,
+    const float* beta,
+    float* ssm_state,
+    uint32_t n_tok,
+    uint32_t h_k,
+    uint32_t h_v,
+    uint32_t head_k_dim,
+    uint32_t head_v_dim,
+    const uint32_t* batch_slots,
+    uint64_t batch_state_stride,
+    float* out,
+    const float* z,
+    uint32_t z_stride,
+    uint32_t z_offset,
+    const float* ssm_norm,
+    float eps,
+    unsigned int* gdn_done,
+    float* ssm_state_dst
+) {
+    (void)batch_slots;
+    (void)batch_state_stride;
+    (void)gdn_done;
+    if (n_tok == 0u || h_k == 0u || h_v == 0u || head_k_dim != 128u || head_v_dim > 256u) return;
+    dim3 grid(h_v, (head_v_dim + 7u) / 8u, 1u);
+    auto kern = (n_tok <= 2u)
+        ? qwen4_gdn_recurrence_k128_prefill_kernel<2u>
+        : ((n_tok <= 4u) ? qwen4_gdn_recurrence_k128_prefill_kernel<4u>
+                         : ((n_tok <= 8u) ? qwen4_gdn_recurrence_k128_prefill_kernel<8u>
+                                          : qwen4_gdn_recurrence_k128_prefill_kernel<16u>));
+    loopy_launch_pdl(kern, grid, 256, 0, stream,
+        q, k, v, g, beta, ssm_state,
+        n_tok, h_k, h_v, head_v_dim, out,
+        nullptr, 0u, 0u, nullptr, 0.0f, nullptr, nullptr, nullptr, ssm_state_dst
+    );
+    if (out != nullptr && z != nullptr && ssm_norm != nullptr) {
+        launch_qwen4_gdn_sigmoid_gated_rmsnorm(stream, out, z, z_stride, z_offset, ssm_norm,
+            n_tok, h_v, head_v_dim, eps, out);
+    }
 }
 
 void launch_qwen4_qsa_qknorm_rope_kvwrite_packed(
