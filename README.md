@@ -9,6 +9,8 @@ Self-hosted LLM inference engine in Rust, CUDA, and Apple Silicon Metal. Runs GG
 
 ## Supported models and benchmark gains
 
+The [latest Inkling 2 CUDA benchmarks](#inkling-2-cuda-update-on-rtx-5090) compare two `loopy` builds. Mini reached **304.91 tok/s** with DSpark and **1,217.16 tok/s** across 16 users. The table below keeps the original head-to-head runs with `llama.cpp`.
+
 All throughput values are in `tok/s`. Every GGUF row compares `loopy` with `llama.cpp` on the same file, using speculative decoding where noted. On the RTX 5090 and the M1 Max the two engines ran in interleaved rounds. On the Mac mini M4 Pro, `loopy` ran 5 rounds against one stored `llama.cpp` run made earlier. Full tables, dates, parity checks, and Ollama comparisons live in [Benchmarks](#benchmarks).
 
 | Model | Hardware | Decode, tok/s | vs llama.cpp | Prefill, tok/s | vs llama.cpp | Batch, tok/s | vs llama.cpp |
@@ -106,6 +108,15 @@ msg = client.messages.create(
 | `batch16` aggregate decode | `1,373.09 tok/s` | `505.05 tok/s` | `401.96 tok/s` |
 
 Single-user speculative modes match `loopy:off` on all `60/60` runs. Scored against each engine's own single-stream greedy output, batch slots match on `40/40` at B=8 and `80/80` at B=16 for `loopy`, on `11/40` and `12/80` for `llama.cpp`, and on `0/40` and `1/80` for Ollama, which is scored by output text. The linked table scores `loopy` against `live llama:none` instead and prints `FAIL 0/40` and `FAIL 0/80`. Those count matched slots out of the total. No `loopy` slot equals the `llama:none` output, because `loopy:off` already differs from `llama:none` on all 4 prompts.
+
+### Inkling 2 CUDA update on RTX 5090
+
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="bench/results/loopy_inkling2_decode_5090_light.png">
+  <img src="bench/results/loopy_inkling2_decode_5090.png" alt="Inkling 2 on RTX 5090. Single-user decode reached 304.91 tok/s for Mini with DSpark, 228.68 for Mini and 182.50 for Mini Base.">
+</picture>
+
+On December 15, 2026, we ran each release build three times on the same RTX 5090. All 29,184 generated token IDs matched `e5cc236` in the corresponding mode. Prefill changed by less than 0.2% on both models. See the [individual runs](bench/results/inkling2_decode_ab_5090.json) and [benchmark commands](docs/inkling2_mini_spec.md#decode-comparison-on-december-15-2026). Run `python3 scripts/render_inkling2_decode.py` to recreate both charts.
 
 ### Inkling 2 Mini NVFP4 on one RTX 5090
 

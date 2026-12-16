@@ -134,12 +134,27 @@ fn test_cuda_synthetic_inkling2_no_loop_cpu_ref_parity() {
 /// window token, logits after the last one, and every greedy token.
 #[test]
 fn test_cuda_inkling2_window_matches_single_step_bitwise() {
-    let spec = MiniInkling2Spec::default();
-    let (_gguf, mut engine) = synthetic(&spec);
+    check_window_bits(&MiniInkling2Spec::default(), INKLING2_MAX_WINDOW);
+}
+
+#[test]
+fn test_cuda_inkling2_eight_expert_down_bitwise() {
+    // T=1..4 uses one warp per expert. T=5 exercises the generic fallback.
+    let spec = MiniInkling2Spec {
+        n_experts: 32,
+        n_experts_used: 8,
+        expert_ff: 1152,
+        ..MiniInkling2Spec::default()
+    };
+    check_window_bits(&spec, 5);
+}
+
+fn check_window_bits(spec: &MiniInkling2Spec, max_window: usize) {
+    let (_gguf, mut engine) = synthetic(spec);
     let vocab = spec.vocab_size_unpadded;
     let base = test_tokens(11, 1, vocab);
 
-    for t in 1..=INKLING2_MAX_WINDOW {
+    for t in 1..=max_window {
         let window = test_tokens(t, 2 + t, vocab);
 
         // Single steps.

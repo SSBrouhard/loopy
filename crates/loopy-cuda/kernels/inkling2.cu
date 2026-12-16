@@ -3053,7 +3053,7 @@ __device__ __forceinline__ uint32_t ink2_moe_tokens(
 }
 
 // Single-token MoE gate/up projection with zero uniq/token-search barriers and direct slot ids.
-template <int FMT>
+template <int FMT, bool MINI = false>
 __global__ void __launch_bounds__(256, 2) ink2_moe_gate_up1_kernel(Ink2MoeArgs a) {
     using F = Ink2Fmt<FMT>;
     extern __shared__ float4 ink2_gu1_smem[];
@@ -3069,12 +3069,12 @@ __global__ void __launch_bounds__(256, 2) ink2_moe_gate_up1_kernel(Ink2MoeArgs a
     const uint32_t grp = blockIdx.x % a.n_groups;
     if (k >= a.topk) return;
     const uint32_t e = loopy_ld_act(ink2_p<const uint32_t>(a.ids) + k);
-    const uint32_t d = a.d;
+    const uint32_t d = MINI ? 2304u : a.d;
     const float* x = ink2_p<const float>(a.x);
     const float* gamma = ink2_p<const float>(a.gamma);
 
     float inv;
-    if (a.xinv != 0u) {
+    if (MINI || a.xinv != 0u) {
         inv = loopy_ld_act(ink2_p<const float>(a.xinv));
     } else {
         float ss = 0.0f;
@@ -3095,25 +3095,26 @@ __global__ void __launch_bounds__(256, 2) ink2_moe_gate_up1_kernel(Ink2MoeArgs a
     }
 
     const uint32_t n_units = d / F::EPU;
-    const uint32_t cap = a.chunk_units;
+    const uint32_t cap = MINI ? n_units : a.chunk_units;
     const uint32_t n_chunks = (n_units + cap - 1u) / cap;
     const uint32_t tstride = F::PLANES * cap;
-    const uint32_t lpr = a.lpr;
+    const uint32_t lpr = MINI ? 4u : a.lpr;
     const uint32_t rpg = 32u / lpr;
     const uint32_t sl = lane & (lpr - 1u);
     const uint32_t slot = lane / lpr;
     const uint32_t rows_step = 8u * rpg;
-    const uint32_t ff = a.ff;
+    const uint32_t ff = MINI ? 1152u : a.ff;
     const size_t qb = ink2_row_q_bytes(FMT, d);
     const size_t sb = ink2_row_s_bytes(FMT, d);
     const float inv_beta = __fdiv_rn(1.0f, a.situ_beta);
     const float inv_lb = a.situ_linear_beta > 0.0f ? __fdiv_rn(1.0f, a.situ_linear_beta) : 0.0f;
     const float* rsc = ink2_p<const float>(a.gate_up.row_scale);
     float* act = ink2_p<float>(a.act);
-    const bool use_p256 = ink2_use_pair256(a.gate_up, cap);
+    const bool use_p256 = MINI || ink2_use_pair256(a.gate_up, cap);
 
-    for (uint32_t ri = 0u; ri < a.rpw; ++ri) {
-        const uint32_t p = (grp * a.rpw + ri) * rows_step + warp * rpg + slot;
+    const uint32_t rpw = MINI ? 1u : a.rpw;
+    for (uint32_t ri = 0u; ri < rpw; ++ri) {
+        const uint32_t p = (grp * rpw + ri) * rows_step + warp * rpg + slot;
         const bool valid = p < ff;
         const size_t row_g = static_cast<size_t>(e) * (2u * ff) + p;
         const size_t row_u = row_g + ff;
@@ -3122,7 +3123,7 @@ __global__ void __launch_bounds__(256, 2) ink2_moe_gate_up1_kernel(Ink2MoeArgs a
         for (uint32_t c0 = 0u; c0 < n_units; c0 += cap) {
             const uint32_t cn = min(cap, n_units - c0);
             if (n_chunks > 1u || ri == 0u) {
-                __syncthreads();
+                if (ri != 0u || c0 != 0u) __syncthreads();
                 const uint32_t per_tok = cn * F::PLANES;
                 for (uint32_t i = tid; i < per_tok; i += INK2_THREADS) {
                     const uint32_t cu = i / F::PLANES;
@@ -3184,12 +3185,31 @@ __global__ void __launch_bounds__(256, 2) ink2_moe_gate_up_kernel(Ink2MoeArgs a)
     ink2_pdl_entry(INK2_TRIG(8u));
 
     const uint32_t* ids = ink2_p<const uint32_t>(a.ids);
-    const uint32_t n_uniq = ink2_moe_uniq(ids, a.n_tok * a.topk, a.n_exp, sw + INK2_MT_FLAG, sw + INK2_MT_WTOT, sw + INK2_MT_UNIQ);
     const uint32_t u = blockIdx.x / a.n_groups;
     const uint32_t grp = blockIdx.x % a.n_groups;
-    if (u >= n_uniq) return;
-    const uint32_t e = sw[INK2_MT_UNIQ + u];
-    const uint32_t nc = ink2_moe_tokens(ids, a.n_tok, a.topk, e, sw + INK2_MT_TOK, sw + INK2_MT_SLOT, sw + INK2_MT_CNT);
+    const uint32_t n_ids = a.n_tok * a.topk;
+    uint32_t e, nc;
+    if (n_ids <= 32u && n_ids <= a.n_exp) {
+        // One CTA group per route. Only the first occurrence of each expert
+        // runs its projection, for all tokens that chose it in token order.
+        const uint32_t id = lane < n_ids ? loopy_ld_act(ids + lane) : 0xffffffffu;
+        e = __shfl_sync(0xffffffffu, id, u);
+        const uint32_t matches = __ballot_sync(0xffffffffu, id == e);
+        if (__ffs(matches) != u + 1u) return;
+        nc = __popc(matches);
+        if (warp == 0u && id == e) {
+            const uint32_t idx = __popc(matches & ((1u << lane) - 1u));
+            sw[INK2_MT_TOK + idx] = lane / a.topk;
+            sw[INK2_MT_SLOT + idx] = lane % a.topk;
+        }
+        __syncthreads();
+    } else {
+        const uint32_t n_uniq = ink2_moe_uniq(ids, n_ids, a.n_exp, sw + INK2_MT_FLAG,
+                                              sw + INK2_MT_WTOT, sw + INK2_MT_UNIQ);
+        if (u >= n_uniq) return;
+        e = sw[INK2_MT_UNIQ + u];
+        nc = ink2_moe_tokens(ids, a.n_tok, a.topk, e, sw + INK2_MT_TOK, sw + INK2_MT_SLOT, sw + INK2_MT_CNT);
+    }
     const uint32_t* s_tok = sw + INK2_MT_TOK;
     const uint32_t* s_slot = sw + INK2_MT_SLOT;
     const uint32_t d = a.d;
@@ -3497,6 +3517,81 @@ __global__ void __launch_bounds__(256, 2) ink2_moe_down_kernel(Ink2MoeArgs a) {
         }
     }
     if (tid == 0u) *cnt = 0u;
+}
+
+// Eight rows per CTA, one warp per selected expert. A warp reuses its own
+// activation tile across tokens. Only the final combine needs a CTA barrier.
+template <bool SINGLE>
+__global__ void __launch_bounds__(256, 2) ink2_down_warp_kernel(Ink2MoeArgs a) {
+    constexpr uint32_t FF = 1152u;
+    constexpr uint32_t UNITS = FF / Ink2Fmt<INK2_FMT_NVFP4>::EPU;
+    constexpr uint32_t STRIDE = FF / 4u;
+    constexpr uint32_t NT = SINGLE ? 1u : 4u;
+    __shared__ float4 xs[8][STRIDE];
+    __shared__ float ys[NT][8][8];
+    __shared__ float totals[NT][8];
+
+    ink2_pdl_entry(INK2_TRIG(SINGLE ? 10u : 9u));
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t r0 = blockIdx.x * 8u;
+    const uint32_t nt = SINGLE ? 1u : a.n_tok;
+    const uint32_t* ids = ink2_p<const uint32_t>(a.ids);
+    const float4* act = ink2_p<const float4>(a.act);
+    const float* rsc = ink2_p<const float>(a.down.row_scale);
+    const uint32_t pos0 = loopy_ld_act(&ink2_p<const Ink2Step>(a.st)->pos0);
+    for (uint32_t t = 0u; t < nt; ++t) {
+        const uint32_t slot = t * 8u + warp;
+        const size_t row = static_cast<size_t>(loopy_ld_act(ids + slot)) * a.d + r0 + lane / 4u;
+        const uint8_t* rq = ink2_p<const uint8_t>(a.down.qs) + row * ink2_row_q_bytes(INK2_FMT_NVFP4, FF);
+        const uint8_t* rs = ink2_p<const uint8_t>(a.down.scales) + row * ink2_row_s_bytes(INK2_FMT_NVFP4, FF);
+#pragma unroll
+        for (uint32_t i = lane; i < STRIDE; i += 32u) {
+            xs[warp][(i % 8u) * UNITS + i / 8u] = loopy_ld_act(act + slot * STRIDE + i);
+        }
+        __syncwarp();
+        float acc[1] = {0.0f};
+        ink2_rows_acc_pair256<INK2_FMT_NVFP4, 1u>(
+            rq, rs, 0u, UNITS, xs[warp], UNITS, STRIDE, lane & 3u, 4u, 1u, acc
+        );
+        const float y = ink2_group_sum(acc[0], 4u);
+        if ((lane & 3u) == 0u) ys[t][warp][lane / 4u] = rsc ? __fmul_rn(y, ink2_ldw(rsc + row)) : y;
+        if (!SINGLE && t + 1u < nt) __syncwarp();
+    }
+    if (SINGLE) ink2_pdl_late(INK2_TRIG(10u));
+    __syncthreads();
+
+    if (warp != 0u) return;
+    const uint32_t t = lane / 8u;
+    const uint32_t i = lane & 7u;
+    const uint32_t c = r0 + i;
+    const float* wts = ink2_p<const float>(a.wts);
+    float total = 0.0f;
+    if (t < nt) {
+#pragma unroll
+        for (uint32_t k = 0u; k < 8u; ++k) {
+            total = fmaf(loopy_ld_act(wts + t * 8u + k), ys[t][k][i], total);
+        }
+        totals[t][i] = total;
+    }
+    __syncwarp();
+    if (t >= nt) return;
+    // The history ring has space for the entire window and three prior rows.
+    float* hist = ink2_p<float>(a.hist);
+    const float* cw = ink2_p<const float>(a.conv_w) + c * 4u;
+    float sacc = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int tau = static_cast<int>(t) - 3 + j;
+        const float xv = tau >= 0 ? totals[tau][i]
+            : ink2_conv_hist(hist, pos0, tau, a.hist_rows, a.hist_stride, a.hist_off + c);
+        sacc = fmaf(ink2_ldw(cw + j), xv, sacc);
+    }
+    const size_t idx = static_cast<size_t>(t) * a.d + c;
+    const float yv = __fmul_rn(__fadd_rn(total, sacc), a.conv_scale);
+    ink2_p<float>(a.out)[idx] = __fadd_rn(loopy_ld_act(ink2_p<const float>(a.resid) + idx), yv);
+    hist[static_cast<size_t>((pos0 + t) % a.hist_rows) * a.hist_stride + a.hist_off + c] = total;
 }
 
 // One-token down projection without the cross-CTA combine. CTA b owns rows [b R, b R + R) of
@@ -4380,6 +4475,10 @@ extern "C" int32_t loopy_cuda_ink2_moe_gate_up(uint64_t stream, const Ink2MoeArg
         if (a.gate_up.fmt == INK2_FMT_Q8_0) {
             return ink2_launch(ink2_moe_gate_up1_kernel<INK2_FMT_Q8_0>, grid, dim3(256), smem, stream, a.n_tok, a);
         } else if (a.gate_up.fmt == INK2_FMT_NVFP4) {
+            if (a.d == 2304u && a.ff == 1152u && a.rpw == 1u && a.lpr == 4u && a.xinv != 0u
+                && a.chunk_units == n_units && ink2_use_pair256(a.gate_up, n_units)) {
+                return ink2_launch(ink2_moe_gate_up1_kernel<INK2_FMT_NVFP4, true>, grid, dim3(256), smem, stream, a.n_tok, a);
+            }
             return ink2_launch(ink2_moe_gate_up1_kernel<INK2_FMT_NVFP4>, grid, dim3(256), smem, stream, a.n_tok, a);
         } else if (a.gate_up.fmt == INK2_FMT_BF16) {
             return ink2_launch(ink2_moe_gate_up1_kernel<INK2_FMT_BF16>, grid, dim3(256), smem, stream, a.n_tok, a);
@@ -4419,6 +4518,9 @@ extern "C" int32_t loopy_cuda_ink2_moe_down(uint64_t stream, const Ink2MoeArgs* 
     if (!ink2_moe_ok(a)) return INK2_BAD;
     if (a.conv_k == 0u || a.conv_k > INK2_MAX_CONV || a.hist_rows < a.n_tok + a.conv_k - 1u) return INK2_BAD;
     if (a.ybuf == 0u || a.counter == 0u || a.st == 0u || a.out == 0u || a.resid == 0u) return INK2_BAD;
+    static const bool warp_down = ink2_env_int("LOOPY_INKLING2_DOWN_WARP", 1) != 0;
+    const bool warp_shape = warp_down && a.down.fmt == INK2_FMT_NVFP4 && a.ff == 1152u
+        && a.topk == 8u && a.conv_k == 4u && a.d % 8u == 0u && ink2_use_pair256(a.down, 36u);
     // One token: ink2_moe_down1_kernel, LOOPY_INKLING2_DOWN1_ROWS rows of every expert per CTA
     // (default 8). LOOPY_INKLING2_DOWN1=0 keeps the per-expert grid with the last-CTA combine.
     static const int env_d1 = ink2_env_int("LOOPY_INKLING2_DOWN1", 1);
@@ -4435,6 +4537,9 @@ extern "C" int32_t loopy_cuda_ink2_moe_down(uint64_t stream, const Ink2MoeArgs* 
             static const int env_sm_grid = ink2_env_int("LOOPY_INKLING2_DOWN1_SM_GRID", 0);
             const uint32_t n_ctas = (env_sm_grid != 0 && a.n_groups > ink2_sm_count()) ? ink2_sm_count() : a.n_groups;
             const dim3 grid1(n_ctas);
+            if (warp_shape && a.lpr == 4u && rows == 8u && n_ctas == a.n_groups) {
+                return ink2_launch(ink2_down_warp_kernel<true>, grid1, dim3(256), 0, stream, a.n_tok, a);
+            }
             if (a.down.fmt == INK2_FMT_Q8_0) {
                 return ink2_launch(ink2_moe_down1_kernel<INK2_FMT_Q8_0>, grid1, dim3(256), smem1, stream, a.n_tok, a);
             } else if (a.down.fmt == INK2_FMT_NVFP4) {
@@ -4464,6 +4569,9 @@ extern "C" int32_t loopy_cuda_ink2_moe_down(uint64_t stream, const Ink2MoeArgs* 
             a.rpw = rows;
             a.n_groups = (a.d + rows - 1u) / rows;
             const dim3 grids(a.n_groups);
+            if (warp_shape && a.lpr == 4u && rows == 8u && a.n_tok <= 4u) {
+                return ink2_launch(ink2_down_warp_kernel<false>, grids, dim3(256), 0, stream, a.n_tok, a);
+            }
 #define INK2_DS(T)                                                                                                  \
     if (a.down.fmt == INK2_FMT_Q8_0) {                                                                              \
         return ink2_launch(ink2_moe_down_small_kernel<INK2_FMT_Q8_0, T>, grids, dim3(256), smems, stream, a.n_tok, a); \

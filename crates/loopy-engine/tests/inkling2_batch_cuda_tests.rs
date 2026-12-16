@@ -48,9 +48,28 @@ fn greedy_single_tokens(engine: &mut CudaInkling2Engine, prompt: &[u32], max_tok
 
 #[test]
 fn test_inkling2_batch_matches_single_f16_kv() {
-    let spec = MiniInkling2Spec::default();
+    check_batch_f16(&MiniInkling2Spec::default(), [5, 12, 20, 35]);
+}
+
+#[test]
+fn test_inkling2_batch_wide_heads_mixed_splits() {
+    let spec = MiniInkling2Spec {
+        n_heads: 6,
+        n_kv_heads: 2,
+        head_dim: 128,
+        rel_dim: 16,
+        rel_extent: 40,
+        sliding_window: 48,
+        ..MiniInkling2Spec::default()
+    };
+    // Full attention spans multiple splits. The 48-key sliding window crosses
+    // a block boundary during decode but still uses a single split.
+    check_batch_f16(&spec, [62, 5, 127, 197]);
+}
+
+fn check_batch_f16(spec: &MiniInkling2Spec, lengths: [usize; 4]) {
     let gguf = Arc::new(
-        GgufFile::from_bytes(build_mini_inkling2_gguf(&spec)).expect("parse synthetic gguf"),
+        GgufFile::from_bytes(build_mini_inkling2_gguf(spec)).expect("parse synthetic gguf"),
     );
     let device = Device::system_default().expect("cuda device");
     let weights = Arc::new(
@@ -60,12 +79,11 @@ fn test_inkling2_batch_matches_single_f16_kv() {
     let mut single = CudaInkling2Engine::new(Arc::clone(&weights), EngineConfig::default())
         .expect("single engine");
 
-    let prompts = vec![
-        test_tokens(5, 0, spec.vocab_size_unpadded),
-        test_tokens(12, 1, spec.vocab_size_unpadded),
-        test_tokens(20, 2, spec.vocab_size_unpadded),
-        test_tokens(35, 3, spec.vocab_size_unpadded),
-    ];
+    let prompts: Vec<_> = lengths
+        .into_iter()
+        .enumerate()
+        .map(|(seed, len)| test_tokens(len, seed, spec.vocab_size_unpadded))
+        .collect();
     let max_tokens = 8usize;
 
     let mut expected_tokens = Vec::with_capacity(prompts.len());

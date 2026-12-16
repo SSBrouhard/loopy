@@ -193,7 +193,7 @@ static __device__ __forceinline__ void ink2a_pf_l1(const void* p, uint32_t bytes
 }
 
 // GQ = query heads per KV head. A compile-time GQ keeps the per-head register arrays exact.
-template <uint32_t GQ>
+template <uint32_t GQ, uint32_t HD = 0u>
 __global__ void __launch_bounds__(INK2A_THREADS) ink2a_attn_split_kernel(Ink2AttnSplitArgs sa) {
     {
         // This KV head's conv weights and its query heads' clip vectors.
@@ -221,7 +221,7 @@ __global__ void __launch_bounds__(INK2A_THREADS) ink2a_attn_split_kernel(Ink2Att
     const uint32_t tid = threadIdx.x;
     const uint32_t lane = tid & 31u;
     const uint32_t warp = tid >> 5;
-    const uint32_t hd = a.head_dim;
+    const uint32_t hd = HD != 0u ? HD : a.head_dim;
     const uint32_t G = GQ;
     const uint32_t rel = a.rel_dim;
     const uint32_t kv_dim = a.n_kv_heads * hd;
@@ -233,16 +233,18 @@ __global__ void __launch_bounds__(INK2A_THREADS) ink2a_attn_split_kernel(Ink2Att
 
     const uint32_t n_keys = a.window != 0u ? min(pos + 1u, a.window) : pos + 1u;
     const uint32_t lo = pos + 1u - n_keys;
-    const uint32_t B = ink2a_block_size(n_keys, S);
-    const uint32_t b_first = lo / B;
-    const uint32_t b_last = pos / B;
+    // Sliding attention and short full contexts fit in minimum-size blocks.
+    const bool small = n_keys <= (S - 1u) * INK2A_MIN_BLOCK;
+    const uint32_t B = small ? INK2A_MIN_BLOCK : ink2a_block_size(n_keys, S);
+    const uint32_t b_first = small ? lo / INK2A_MIN_BLOCK : lo / B;
+    const uint32_t b_last = small ? pos / INK2A_MIN_BLOCK : pos / B;
     const uint32_t n_act = b_last - b_first + 1u;
     const uint32_t blk = b_first + s;
     const bool active = s < n_act;
     if (!active) return;
 
     // Shared memory, float4 units so every region is 16 byte aligned.
-    const uint32_t win_f4 = (INK2_MAX_TOK * hd) / 8u;   // f16 rows of one window buffer
+    const uint32_t win_f4 = (a.n_tok * hd) / 8u;   // f16 rows of one window buffer
     __half* kwin = reinterpret_cast<__half*>(ink2a_smem);
     __half* vwin = reinterpret_cast<__half*>(ink2a_smem + win_f4);
     float* qf = reinterpret_cast<float*>(ink2a_smem + 2u * win_f4);   // [G][hd]
@@ -502,12 +504,8 @@ __global__ void __launch_bounds__(INK2A_THREADS) ink2a_attn_split_kernel(Ink2Att
                 for (uint32_t i = 0u; i < 8u; ++i) {
                     other.acc[i] = __shfl_xor_sync(0xffffffffu, stt[g].acc[i], o);
                 }
-                if ((lane & o) == 0u) {
-                    ink2a_merge(stt[g], other);
-                } else {
-                    ink2a_merge(other, stt[g]);
-                    stt[g] = other;
-                }
+                // Only the lower slot feeds the next round or writes the result.
+                if ((lane & o) == 0u) ink2a_merge(stt[g], other);
             }
         }
         if (lane < lpk) {
@@ -632,8 +630,8 @@ extern "C" uint32_t loopy_cuda_ink2a_n_splits(uint32_t window) {
     return n < INK2A_MAX_SPLITS ? n : INK2A_MAX_SPLITS;
 }
 
-static size_t ink2a_smem_bytes(uint32_t hd) {
-    const size_t win = 2u * (INK2_MAX_TOK * hd) * sizeof(__half);
+static size_t ink2a_smem_bytes(uint32_t hd, uint32_t n_tok) {
+    const size_t win = 2u * (n_tok * hd) * sizeof(__half);
     const size_t small = (INK2_MAX_GQA * hd + INK2_MAX_GQA * 16u + INK2_MAX_GQA + 4u) * sizeof(float);
     const size_t ws = static_cast<size_t>(INK2A_WARPS) * INK2_MAX_GQA * (hd + 2u) * sizeof(float);
     return win + small + ws;
@@ -657,12 +655,19 @@ extern "C" int32_t loopy_cuda_ink2a_attn_split(uint64_t stream, const Ink2AttnSp
     const dim3 grid(n_splits, a.n_kv_heads, a.n_tok);
     const cudaStream_t st = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(stream));
     const bool pdl = ink2a_pdl(a.n_tok);
-    const size_t smem = ink2a_smem_bytes(hd);
+    const size_t smem = ink2a_smem_bytes(hd, a.n_tok);
     cudaError_t e = cudaErrorInvalidValue;
     switch (a.n_heads / a.n_kv_heads) {
         case 1u: e = loopy_launch_pdl_if(pdl, ink2a_attn_split_kernel<1u>, grid, dim3(INK2A_THREADS), smem, st, sa); break;
         case 2u: e = loopy_launch_pdl_if(pdl, ink2a_attn_split_kernel<2u>, grid, dim3(INK2A_THREADS), smem, st, sa); break;
-        case 3u: e = loopy_launch_pdl_if(pdl, ink2a_attn_split_kernel<3u>, grid, dim3(INK2A_THREADS), smem, st, sa); break;
+        case 3u:
+            // Mini and Base both use 128 channels and three queries per KV head.
+            if (hd == 128u) {
+                e = loopy_launch_pdl_if(pdl, ink2a_attn_split_kernel<3u, 128u>, grid, dim3(INK2A_THREADS), smem, st, sa);
+            } else {
+                e = loopy_launch_pdl_if(pdl, ink2a_attn_split_kernel<3u>, grid, dim3(INK2A_THREADS), smem, st, sa);
+            }
+            break;
         case 4u: e = loopy_launch_pdl_if(pdl, ink2a_attn_split_kernel<4u>, grid, dim3(INK2A_THREADS), smem, st, sa); break;
         default: break;
     }

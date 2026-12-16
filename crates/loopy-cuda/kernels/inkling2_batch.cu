@@ -412,7 +412,31 @@ __global__ void __launch_bounds__(128) ink2b_kv_f16_to_fp8_kernel(const Ink2Batc
     }
 }
 
-template <uint32_t GQ>
+// Each warp merges one query head. Adjacent lanes read adjacent channels,
+// preserving the order of the partial sums for each channel.
+struct Ink2bHeadPartial {
+    float m;
+    float l;
+    float acc[4];
+};
+
+static __device__ __forceinline__ void ink2b_finish_head(
+    const Ink2BatchAttnArgs& a, size_t head_idx, uint32_t lane, const Ink2bHeadPartial& st
+) {
+    const float mx = fmaxf(st.m, 0.0f);
+    const float sc = st.m == INK2B_NEG_INF ? 0.0f : ink2b_exp2f(__fsub_rn(st.m, mx));
+    const float denom = __fadd_rn(__fmul_rn(st.l, sc), ink2b_exp2f(-mx));
+    const float scale = __fdiv_rn(sc, denom);
+    const float* gr = ink2b_p<const float>(a.gate_raw) + head_idx * a.head_dim + lane;
+    float* out = ink2b_p<float>(a.out) + head_idx * a.head_dim + lane;
+#pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        const uint32_t c = i * (a.head_dim / 4u);
+        out[c] = __fmul_rn(__fmul_rn(st.acc[i], scale), ink2b_sigmoid(loopy_ld_act(gr + c)));
+    }
+}
+
+template <uint32_t GQ, bool F16_128 = false>
 __global__ void __launch_bounds__(INK2B_THREADS) ink2b_attn_split_kernel(const Ink2BatchAttnArgs a) {
     LOOPY_PDL_ENTRY();
     extern __shared__ __align__(16) uint8_t ink2b_dyn_smem[];
@@ -429,13 +453,15 @@ __global__ void __launch_bounds__(INK2B_THREADS) ink2b_attn_split_kernel(const I
     const uint32_t pos = loopy_ld_act(&st->pos[b]);
     const uint32_t n_keys = a.window != 0u ? min(pos + 1u, a.window) : (pos + 1u);
     const uint32_t lo = pos + 1u - n_keys;
-    const uint32_t B = ink2b_block_size(n_keys, a.n_splits);
+    // A single split must cover the whole sliding window even when it
+    // straddles an absolute block boundary. No reduction runs in that case.
+    const uint32_t B = a.n_splits == 1u ? pos + 1u : ink2b_block_size(n_keys, a.n_splits);
     const uint32_t b_first = lo / B;
     const uint32_t b_last = pos / B;
     const uint32_t n_act = b_last - b_first + 1u;
     if (s >= n_act) return;
 
-    const uint32_t hd = a.head_dim;
+    const uint32_t hd = F16_128 ? 128u : a.head_dim;
     const uint32_t kv_dim = a.n_kv_heads * hd;
     const uint32_t rel_dim = a.rel_dim;
     const uint32_t blk = b_first + s;
@@ -531,7 +557,7 @@ __global__ void __launch_bounds__(INK2B_THREADS) ink2b_attn_split_kernel(const I
             const uint32_t hoff = do_v ? a.v_off : a.k_off;
             float* hist_w = hist_slot + static_cast<size_t>(pos % a.hist_rows) * a.hist_stride;
             float* win = do_v ? vwin : kwin;
-            if (a.fp8_kv != 0u) {
+            if (!F16_128 && a.fp8_kv != 0u) {
                 const float gmax = ink2b_warp_max(amax);
                 const float sc = gmax > 0.0f ? (gmax / 448.0f) : 1.0f;
                 const float inv_sc = __fdiv_rn(1.0f, sc);
@@ -614,25 +640,26 @@ __global__ void __launch_bounds__(INK2B_THREADS) ink2b_attn_split_kernel(const I
     const __half* kv_v16 = ink2b_p<const __half>(a.kv_v) + kv_slot_off;
     const uint8_t* kv_k8 = ink2b_p<const uint8_t>(a.kv_k) + kv_slot_off;
     const uint8_t* kv_v8 = ink2b_p<const uint8_t>(a.kv_v) + kv_slot_off;
-    const float* kv_ksc = a.fp8_kv != 0u ? (ink2b_p<const float>(a.kv_k_scale) + sc_slot_off) : nullptr;
-    const float* kv_vsc = a.fp8_kv != 0u ? (ink2b_p<const float>(a.kv_v_scale) + sc_slot_off) : nullptr;
+    const float* kv_ksc = !F16_128 && a.fp8_kv != 0u ? (ink2b_p<const float>(a.kv_k_scale) + sc_slot_off) : nullptr;
+    const float* kv_vsc = !F16_128 && a.fp8_kv != 0u ? (ink2b_p<const float>(a.kv_v_scale) + sc_slot_off) : nullptr;
     const float* rel_bias = ink2b_p<const float>(a.rel_bias);
     const uint32_t blk0 = blk * B;
     const uint32_t lo_r = k_lo - blk0;
     const uint32_t hi_r = k_hi - blk0;
     const uint32_t ws_stride = hd + 2u;
 
-    const bool use_fp8_u4 = (a.fp8_kv != 0u) && (hd >= 64u) && ((hd & 15u) == 0u)
+    const bool use_fp8_u4 = (!F16_128 && a.fp8_kv != 0u) && (hd >= 64u) && ((hd & 15u) == 0u)
         && (((a.kv_k | a.kv_v) & 15u) == 0u) && ((kv_dim & 15u) == 0u);
     const bool use_f16_v8 = (a.fp8_kv == 0u) && (hd >= 64u) && ((hd & 15u) == 0u)
         && (((a.kv_k | a.kv_v) & 31u) == 0u) && ((kv_dim & 15u) == 0u);
-    if (use_fp8_u4 || use_f16_v8) {
+    if (F16_128 || use_fp8_u4 || use_f16_v8) {
         const uint32_t lpk = hd / 16u;
-        const uint32_t sub = lane % lpk;
+        // The launcher checks that the number of lanes per key is a power of two.
+        const uint32_t shift = __ffs(lpk) - 1u;
+        const uint32_t sub = lane & (lpk - 1u);
         const uint32_t sub_mask = (lpk >= 32u) ? 0xffffffffu : (((1u << lpk) - 1u) << (lane - sub));
-        const uint32_t n_slot_w = 32u / lpk;
-        const uint32_t slot = warp * n_slot_w + lane / lpk;
-        const uint32_t n_slots = INK2B_WARPS * n_slot_w;
+        const uint32_t slot = tid >> shift;
+        const uint32_t n_slots = INK2B_THREADS >> shift;
         Ink2bAttnState16 stt[GQ];
 #pragma unroll
         for (uint32_t g = 0u; g < GQ; ++g) {
@@ -657,10 +684,9 @@ __global__ void __launch_bounds__(INK2B_THREADS) ink2b_attn_split_kernel(const I
 #pragma unroll
             for (uint32_t g = 0u; g < GQ; ++g) rf_reg[g] = sub < rel_dim ? rf[g * 16u + sub] : 0.0f;
         }
-        uint32_t r0 = slot;
-        if (r0 < lo_r) r0 += ((lo_r - r0 + n_slots - 1u) / n_slots) * n_slots;
+        const uint32_t r0 = lo_r + ((slot - lo_r) & (n_slots - 1u));
         const uint32_t hi_cached_excl = (k_hi == pos) ? hi_r : (hi_r + 1u);
-        const bool has_pos_key = (k_hi == pos) && (hi_r >= r0) && (((hi_r - r0) % n_slots) == 0u);
+        const bool has_pos_key = (k_hi == pos) && (hi_r >= r0) && ((hi_r & (n_slots - 1u)) == slot);
         const uint32_t step_mod = n_slots % a.kv_cap;
         auto adv_row = [&](uint32_t rp) {
             rp += step_mod;
@@ -833,11 +859,12 @@ __global__ void __launch_bounds__(INK2B_THREADS) ink2b_attn_split_kernel(const I
         __syncthreads();
     } else {
         const uint32_t lpk = hd / 8u;
-        const uint32_t sub = lane % lpk;
+        // The launcher checks that the number of lanes per key is a power of two.
+        const uint32_t shift = __ffs(lpk) - 1u;
+        const uint32_t sub = lane & (lpk - 1u);
         const uint32_t sub_mask = (lpk >= 32u) ? 0xffffffffu : (((1u << lpk) - 1u) << (lane - sub));
-        const uint32_t n_slot_w = 32u / lpk;
-        const uint32_t slot = warp * n_slot_w + lane / lpk;
-        const uint32_t n_slots = INK2B_WARPS * n_slot_w;
+        const uint32_t slot = tid >> shift;
+        const uint32_t n_slots = INK2B_THREADS >> shift;
         Ink2bAttnState stt[GQ];
 #pragma unroll
         for (uint32_t g = 0u; g < GQ; ++g) {
@@ -866,12 +893,9 @@ __global__ void __launch_bounds__(INK2B_THREADS) ink2b_attn_split_kernel(const I
             }
         }
 
-        uint32_t r0 = slot;
-        if (r0 < lo_r) {
-            r0 += ((lo_r - r0 + n_slots - 1u) / n_slots) * n_slots;
-        }
+        const uint32_t r0 = lo_r + ((slot - lo_r) & (n_slots - 1u));
         const uint32_t hi_cached_excl = (k_hi == pos) ? hi_r : (hi_r + 1u);
-        const bool has_pos_key = (k_hi == pos) && (hi_r >= r0) && (((hi_r - r0) % n_slots) == 0u);
+        const bool has_pos_key = (k_hi == pos) && (hi_r >= r0) && ((hi_r & (n_slots - 1u)) == slot);
         const uint32_t step_mod = n_slots % a.kv_cap;
         auto adv_row = [&](uint32_t rp) {
             rp += step_mod;
@@ -899,7 +923,7 @@ __global__ void __launch_bounds__(INK2B_THREADS) ink2b_attn_split_kernel(const I
         if (r0 < hi_cached_excl) {
             uint32_t r = r0;
             uint32_t row_pos = (blk0 + r0) % a.kv_cap;
-            if (a.fp8_kv != 0u) {
+            if (!F16_128 && a.fp8_kv != 0u) {
                 const size_t kv_off = static_cast<size_t>(row_pos) * kv_dim + hk * hd;
                 const size_t sc_off = static_cast<size_t>(row_pos) * a.n_kv_heads + hk;
                 uint2 kr8 = loopy_ld_act(reinterpret_cast<const uint2*>(kv_k8 + kv_off) + sub);
@@ -1038,49 +1062,36 @@ __global__ void __launch_bounds__(INK2B_THREADS) ink2b_attn_split_kernel(const I
         }
         __syncthreads();
     }
-    const uint32_t lpk = hd / 8u;
-    if (warp == 0u && lane < lpk) {
-        float* part = ink2b_p<float>(a.part);
+    const uint32_t lanes = hd / 4u;
+    if (warp >= GQ || lane >= lanes) return;
+    const uint32_t g = warp;
+    Ink2bHeadPartial st_tot;
+    const float* r0_w = ws + g * ws_stride;
+    st_tot.m = r0_w[0];
+    st_tot.l = r0_w[1];
 #pragma unroll
-        for (uint32_t g = 0u; g < GQ; ++g) {
-            Ink2bAttnState st_tot;
-            const float* r0_w = ws + g * ws_stride;
-            st_tot.m = r0_w[0];
-            st_tot.l = r0_w[1];
+    for (uint32_t i = 0u; i < 4u; ++i) st_tot.acc[i] = r0_w[2u + lane + lanes * i];
+    for (uint32_t w = 1u; w < INK2B_WARPS; ++w) {
+        const float* rw = ws + (w * GQ + g) * ws_stride;
+        Ink2bHeadPartial hi;
+        hi.m = rw[0];
+        hi.l = rw[1];
 #pragma unroll
-            for (uint32_t i = 0u; i < 8u; ++i) st_tot.acc[i] = r0_w[2u + 8u * lane + i];
-            for (uint32_t w = 1u; w < INK2B_WARPS; ++w) {
-                const float* rw = ws + (w * GQ + g) * ws_stride;
-                Ink2bAttnState hi;
-                hi.m = rw[0];
-                hi.l = rw[1];
-#pragma unroll
-                for (uint32_t i = 0u; i < 8u; ++i) hi.acc[i] = rw[2u + 8u * lane + i];
-                ink2b_attn_merge(st_tot, hi);
-            }
-            const uint32_t h = hk * GQ + g;
-            const size_t head_idx = static_cast<size_t>(b) * a.n_heads + h;
-            if (n_act == 1u) {
-                const float mx = fmaxf(st_tot.m, 0.0f);
-                const float sc = st_tot.m == INK2B_NEG_INF ? 0.0f : ink2b_exp2f(__fsub_rn(st_tot.m, mx));
-                const float denom = __fadd_rn(__fmul_rn(st_tot.l, sc), ink2b_exp2f(-mx));
-                const float scale = __fdiv_rn(sc, denom);
-                const float* gr = ink2b_p<const float>(a.gate_raw) + head_idx * a.head_dim + 8u * lane;
-                float* out = ink2b_p<float>(a.out) + head_idx * a.head_dim + 8u * lane;
-#pragma unroll
-                for (uint32_t i = 0u; i < 8u; ++i) {
-                    out[i] = __fmul_rn(__fmul_rn(st_tot.acc[i], scale), ink2b_sigmoid(loopy_ld_act(gr + i)));
-                }
-            } else {
-                float* dst = part + (head_idx * INK2B_MAX_SPLITS + s) * ws_stride;
-                if (lane == 0u) {
-                    dst[0] = st_tot.m;
-                    dst[1] = st_tot.l;
-                }
-#pragma unroll
-                for (uint32_t i = 0u; i < 8u; ++i) dst[2u + 8u * lane + i] = st_tot.acc[i];
-            }
+        for (uint32_t i = 0u; i < 4u; ++i) hi.acc[i] = rw[2u + lane + lanes * i];
+        ink2b_attn_merge_n(st_tot, hi, 4u);
+    }
+    const uint32_t h = hk * GQ + g;
+    const size_t head_idx = static_cast<size_t>(b) * a.n_heads + h;
+    if (n_act == 1u) {
+        ink2b_finish_head(a, head_idx, lane, st_tot);
+    } else {
+        float* dst = ink2b_p<float>(a.part) + (head_idx * INK2B_MAX_SPLITS + s) * ws_stride;
+        if (lane == 0u) {
+            dst[0] = st_tot.m;
+            dst[1] = st_tot.l;
         }
+#pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) dst[2u + lane + lanes * i] = st_tot.acc[i];
     }
 }
 
@@ -1091,8 +1102,8 @@ __global__ void __launch_bounds__(128) ink2b_attn_reduce_kernel(const Ink2BatchA
     const uint32_t G = a.n_heads / a.n_kv_heads;
     const uint32_t warp = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t lpk = a.head_dim / 8u;
-    if (b >= a.n_active || hk >= a.n_kv_heads || warp >= G || lane >= lpk) return;
+    const uint32_t lanes = a.head_dim / 4u;
+    if (b >= a.n_active || hk >= a.n_kv_heads || warp >= G || lane >= lanes) return;
 
     const Ink2BatchState* st = ink2b_p<const Ink2BatchState>(a.st);
     const uint32_t pos = loopy_ld_act(&st->pos[b]);
@@ -1106,30 +1117,21 @@ __global__ void __launch_bounds__(128) ink2b_attn_reduce_kernel(const Ink2BatchA
     const uint32_t ws_stride = a.head_dim + 2u;
     const size_t head_idx = static_cast<size_t>(b) * a.n_heads + h;
     const float* part = ink2b_p<const float>(a.part) + head_idx * INK2B_MAX_SPLITS * ws_stride;
-    Ink2bAttnState acc_st;
+    Ink2bHeadPartial acc_st;
     acc_st.m = loopy_ld_act(part);
     acc_st.l = loopy_ld_act(part + 1);
 #pragma unroll
-    for (uint32_t i = 0u; i < 8u; ++i) acc_st.acc[i] = loopy_ld_act(part + 2u + 8u * lane + i);
+    for (uint32_t i = 0u; i < 4u; ++i) acc_st.acc[i] = loopy_ld_act(part + 2u + lane + lanes * i);
     for (uint32_t s = 1u; s < n_act; ++s) {
         const float* ps = part + s * ws_stride;
-        Ink2bAttnState hi;
+        Ink2bHeadPartial hi;
         hi.m = loopy_ld_act(ps);
         hi.l = loopy_ld_act(ps + 1);
 #pragma unroll
-        for (uint32_t i = 0u; i < 8u; ++i) hi.acc[i] = loopy_ld_act(ps + 2u + 8u * lane + i);
-        ink2b_attn_merge(acc_st, hi);
+        for (uint32_t i = 0u; i < 4u; ++i) hi.acc[i] = loopy_ld_act(ps + 2u + lane + lanes * i);
+        ink2b_attn_merge_n(acc_st, hi, 4u);
     }
-    const float mx = fmaxf(acc_st.m, 0.0f);
-    const float sc = acc_st.m == INK2B_NEG_INF ? 0.0f : ink2b_exp2f(__fsub_rn(acc_st.m, mx));
-    const float denom = __fadd_rn(__fmul_rn(acc_st.l, sc), ink2b_exp2f(-mx));
-    const float scale = __fdiv_rn(sc, denom);
-    const float* gr = ink2b_p<const float>(a.gate_raw) + head_idx * a.head_dim + 8u * lane;
-    float* out = ink2b_p<float>(a.out) + head_idx * a.head_dim + 8u * lane;
-#pragma unroll
-    for (uint32_t i = 0u; i < 8u; ++i) {
-        out[i] = __fmul_rn(__fmul_rn(acc_st.acc[i], scale), ink2b_sigmoid(loopy_ld_act(gr + i)));
-    }
+    ink2b_finish_head(a, head_idx, lane, acc_st);
 }
 
 __global__ void __launch_bounds__(INK2B_THREADS) ink2b_post_conv_resid_kernel(const Ink2BatchPostArgs a) {
@@ -1485,12 +1487,18 @@ extern "C" int32_t loopy_cuda_ink2b_attn(uint64_t stream, const Ink2BatchAttnArg
     switch (G) {
         case 1u: es = ink2b_launch_pdl(ink2b_attn_split_kernel<1u>, grid_split, dim3(INK2B_THREADS), smem, stream, a); break;
         case 2u: es = ink2b_launch_pdl(ink2b_attn_split_kernel<2u>, grid_split, dim3(INK2B_THREADS), smem, stream, a); break;
-        case 3u: es = ink2b_launch_pdl(ink2b_attn_split_kernel<3u>, grid_split, dim3(INK2B_THREADS), smem, stream, a); break;
+        case 3u:
+            if (a.head_dim == 128u && a.fp8_kv == 0u && ((a.kv_k | a.kv_v) & 31u) == 0u) {
+                es = ink2b_launch_pdl(ink2b_attn_split_kernel<3u, true>, grid_split, dim3(INK2B_THREADS), smem, stream, a);
+            } else {
+                es = ink2b_launch_pdl(ink2b_attn_split_kernel<3u>, grid_split, dim3(INK2B_THREADS), smem, stream, a);
+            }
+            break;
         default: es = ink2b_launch_pdl(ink2b_attn_split_kernel<4u>, grid_split, dim3(INK2B_THREADS), smem, stream, a); break;
     }
     if (es != 0) return es;
     if (a.n_splits == 1u) return 0;
-    return ink2b_launch_pdl(ink2b_attn_reduce_kernel, dim3(a.n_kv_heads, a.n_active), dim3(128), 0u, stream, a);
+    return ink2b_launch_pdl(ink2b_attn_reduce_kernel, dim3(a.n_kv_heads, a.n_active), dim3(32u * G), 0u, stream, a);
 }
 
 extern "C" int32_t loopy_cuda_ink2b_post_conv_resid(uint64_t stream, const Ink2BatchPostArgs* args) {

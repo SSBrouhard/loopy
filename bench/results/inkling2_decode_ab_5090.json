@@ -1,0 +1,452 @@
+{
+  "baseline": "e5cc236213d847be37ce0b331042f0647a4d88a7",
+  "hardware": "NVIDIA GeForce RTX 5090",
+  "cuda": "13.0.88",
+  "driver": "580.178.04",
+  "build": "cargo build --release -p loopy-cli",
+  "kernels_sha256": {
+    "inkling2.cu": "fbbdf963017a452d6ac5bea5031ffd8e2739ff244c59c20a14921227b7af7346",
+    "inkling2_attn.cu": "ca9b05d9a58e675a9c7fcba23940740cff0ea45bb7b995ced457356b073ddcfe",
+    "inkling2_batch.cu": "a394bf30df0acc5be0fcf28cb8dcf158b0b92914583e0ca1174b341efa08c8cb"
+  },
+  "method": "Three runs per binary. Each prompt generates 128 greedy tokens. Single-stream decode is the mean of four per-prompt medians. Batch decode is aggregate. The first run is followed by two alternating runs, candidate first then baseline first. Standalone batch 8 is measured separately with the eight-slot default.",
+  "units": "tokens/s",
+  "results": {
+    "mini": {
+      "model": "Inkling-2-Mini-NVFP4.gguf",
+      "parity": {
+        "matched_tokens_per_round": 512,
+        "rounds": 3,
+        "token_ids_sha256": "2fd41f9a3983be1eb61a1cd2a160cb4621a0e836fcbcdf555b17c441a2f2edd6"
+      },
+      "prompts": {
+        "short_qa": {
+          "before": [
+            226.017,
+            225.6,
+            225.57
+          ],
+          "after": [
+            233.904,
+            233.65,
+            233.694
+          ],
+          "before_median": 225.6,
+          "after_median": 233.694,
+          "change_pct": 3.59
+        },
+        "code_refactor": {
+          "before": [
+            218.557,
+            218.248,
+            218.188
+          ],
+          "after": [
+            226.568,
+            226.307,
+            226.285
+          ],
+          "before_median": 218.248,
+          "after_median": 226.307,
+          "change_pct": 3.69
+        },
+        "long_context": {
+          "before": [
+            214.413,
+            214.095,
+            213.968
+          ],
+          "after": [
+            222.111,
+            221.941,
+            221.808
+          ],
+          "before_median": 214.095,
+          "after_median": 221.941,
+          "change_pct": 3.66
+        },
+        "story_gen": {
+          "before": [
+            224.972,
+            224.546,
+            224.577
+          ],
+          "after": [
+            232.961,
+            232.77,
+            232.756
+          ],
+          "before_median": 224.577,
+          "after_median": 232.77,
+          "change_pct": 3.65
+        }
+      },
+      "decode_mean": {
+        "before": 220.63,
+        "after": 228.678,
+        "change_pct": 3.65
+      },
+      "pp2048": {
+        "before": [
+          20015.953,
+          19980.958,
+          19964.408
+        ],
+        "after": [
+          19843.195,
+          19957.352,
+          19968.83
+        ],
+        "before_median": 19980.958,
+        "after_median": 19957.352,
+        "change_pct": -0.12
+      },
+      "tg128": {
+        "before": [
+          227.95,
+          226.626,
+          227.576
+        ],
+        "after": [
+          235.808,
+          235.586,
+          235.351
+        ],
+        "before_median": 227.576,
+        "after_median": 235.586,
+        "change_pct": 3.52
+      },
+      "tg256": {
+        "before": [
+          226.329,
+          225.991,
+          225.959
+        ],
+        "after": [
+          234.466,
+          234.176,
+          234.122
+        ],
+        "before_median": 225.991,
+        "after_median": 234.176,
+        "change_pct": 3.62
+      },
+      "batch16": {
+        "before": [
+          1151.176,
+          1149.67,
+          1150.2
+        ],
+        "after": [
+          1218.248,
+          1216.699,
+          1217.155
+        ],
+        "before_median": 1150.2,
+        "after_median": 1217.155,
+        "change_pct": 5.82,
+        "parity": {
+          "matched_tokens_per_round": 2048,
+          "rounds": 3,
+          "token_ids_sha256": "c8e02b606821db34d7bdecc52654c30dc359094f3da8be23dfab0cf7787d0546"
+        }
+      },
+      "batch8_capacity16": {
+        "before": [
+          632.127,
+          630.608,
+          631.076
+        ],
+        "after": [
+          655.994,
+          654.645,
+          655.363
+        ],
+        "before_median": 631.076,
+        "after_median": 655.363,
+        "change_pct": 3.85,
+        "parity": {
+          "matched_tokens_per_round": 1024,
+          "rounds": 3,
+          "token_ids_sha256": "e9eafc2b476f3f7fc511f0784e0499f034b0a0a724570e20ebd558e823f9e079"
+        }
+      },
+      "batch8": {
+        "before": [
+          507.924,
+          508.766,
+          508.977
+        ],
+        "after": [
+          524.161,
+          524.557,
+          524.412
+        ],
+        "before_median": 508.766,
+        "after_median": 524.412,
+        "change_pct": 3.08,
+        "parity": {
+          "matched_tokens_per_round": 1024,
+          "rounds": 3,
+          "token_ids_sha256": "804866aaf68068f18a416610fff2183ad004bee5fe42147b7eaafc39fe44a880"
+        }
+      }
+    },
+    "base": {
+      "model": "Inkling-2-Mini-Base-NVFP4.gguf",
+      "parity": {
+        "matched_tokens_per_round": 512,
+        "rounds": 3,
+        "token_ids_sha256": "ff5cf398df51dbfaec11827497198af4c4bc52309dfe2b7dca3600b30e59507a"
+      },
+      "prompts": {
+        "short_qa": {
+          "before": [
+            180.485,
+            180.444,
+            180.435
+          ],
+          "after": [
+            186.005,
+            185.764,
+            185.822
+          ],
+          "before_median": 180.444,
+          "after_median": 185.822,
+          "change_pct": 2.98
+        },
+        "code_refactor": {
+          "before": [
+            176.073,
+            176.107,
+            176.021
+          ],
+          "after": [
+            181.615,
+            181.574,
+            181.594
+          ],
+          "before_median": 176.073,
+          "after_median": 181.594,
+          "change_pct": 3.14
+        },
+        "long_context": {
+          "before": [
+            172.566,
+            172.588,
+            172.571
+          ],
+          "after": [
+            177.853,
+            177.825,
+            177.814
+          ],
+          "before_median": 172.571,
+          "after_median": 177.825,
+          "change_pct": 3.04
+        },
+        "story_gen": {
+          "before": [
+            179.17,
+            179.173,
+            179.18
+          ],
+          "after": [
+            184.776,
+            184.73,
+            184.743
+          ],
+          "before_median": 179.173,
+          "after_median": 184.743,
+          "change_pct": 3.11
+        }
+      },
+      "decode_mean": {
+        "before": 177.065,
+        "after": 182.496,
+        "change_pct": 3.07
+      },
+      "pp2048": {
+        "before": [
+          17593.822,
+          17581.905,
+          17581.115
+        ],
+        "after": [
+          17512.724,
+          17567.008,
+          17573.968
+        ],
+        "before_median": 17581.905,
+        "after_median": 17567.008,
+        "change_pct": -0.08
+      },
+      "tg128": {
+        "before": [
+          181.372,
+          181.478,
+          181.46
+        ],
+        "after": [
+          186.839,
+          186.654,
+          186.596
+        ],
+        "before_median": 181.46,
+        "after_median": 186.654,
+        "change_pct": 2.86
+      },
+      "tg256": {
+        "before": [
+          180.47,
+          180.425,
+          180.408
+        ],
+        "after": [
+          186.054,
+          185.85,
+          185.868
+        ],
+        "before_median": 180.425,
+        "after_median": 185.868,
+        "change_pct": 3.02
+      },
+      "batch16": {
+        "before": [
+          981.032,
+          980.697,
+          980.841
+        ],
+        "after": [
+          1020.211,
+          1027.515,
+          1027.863
+        ],
+        "before_median": 980.841,
+        "after_median": 1027.515,
+        "change_pct": 4.76,
+        "parity": {
+          "matched_tokens_per_round": 2048,
+          "rounds": 3,
+          "token_ids_sha256": "fd2651b8a4cc4302d4f370a07248ef4fcbeca21a5afa220cba333237ea46d00f"
+        }
+      },
+      "batch8_capacity16": {
+        "before": [
+          529.305,
+          529.145,
+          529.244
+        ],
+        "after": [
+          545.259,
+          545.892,
+          545.82
+        ],
+        "before_median": 529.244,
+        "after_median": 545.82,
+        "change_pct": 3.13,
+        "parity": {
+          "matched_tokens_per_round": 1024,
+          "rounds": 3,
+          "token_ids_sha256": "8fc4f57045385b3a48fe362f7fcdc026e26dac3d84d781e1619c2a01e3339a12"
+        }
+      },
+      "batch8": {
+        "before": [
+          429.915,
+          429.819,
+          430.01
+        ],
+        "after": [
+          440.839,
+          440.775,
+          440.843
+        ],
+        "before_median": 429.915,
+        "after_median": 440.839,
+        "change_pct": 2.54,
+        "parity": {
+          "matched_tokens_per_round": 1024,
+          "rounds": 3,
+          "token_ids_sha256": "8f11a28c3c0e226d838ae42a9dcb9d592531b3886ede7a6bde32a81b8556b5d1"
+        }
+      }
+    },
+    "dspark": {
+      "model": "Inkling-2-Mini-NVFP4.gguf",
+      "assistant": "dspark-Inkling-2-Mini-Q8_0.gguf",
+      "parity": {
+        "matched_tokens_per_round": 512,
+        "rounds": 3,
+        "token_ids_sha256": "2fd41f9a3983be1eb61a1cd2a160cb4621a0e836fcbcdf555b17c441a2f2edd6"
+      },
+      "prompts": {
+        "short_qa": {
+          "before": [
+            277.29,
+            276.851,
+            276.864
+          ],
+          "after": [
+            288.685,
+            288.394,
+            288.636
+          ],
+          "before_median": 276.864,
+          "after_median": 288.636,
+          "change_pct": 4.25
+        },
+        "code_refactor": {
+          "before": [
+            307.122,
+            306.946,
+            306.975
+          ],
+          "after": [
+            323.114,
+            323.146,
+            322.671
+          ],
+          "before_median": 306.975,
+          "after_median": 323.114,
+          "change_pct": 5.26
+        },
+        "long_context": {
+          "before": [
+            317.448,
+            317.215,
+            316.534
+          ],
+          "after": [
+            334.121,
+            334.001,
+            333.308
+          ],
+          "before_median": 317.215,
+          "after_median": 334.001,
+          "change_pct": 5.29
+        },
+        "story_gen": {
+          "before": [
+            263.042,
+            263.0,
+            262.708
+          ],
+          "after": [
+            274.058,
+            273.874,
+            273.818
+          ],
+          "before_median": 263.0,
+          "after_median": 273.874,
+          "change_pct": 4.13
+        }
+      },
+      "decode_mean": {
+        "before": 291.014,
+        "after": 304.906,
+        "change_pct": 4.77
+      }
+    }
+  }
+}

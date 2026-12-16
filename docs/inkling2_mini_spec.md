@@ -553,9 +553,9 @@ DSpark acceptance on the CPU reference, measured before the GPU drafter existed,
 - Top-k runs once per token inside the router launch. Every launch fusion sits behind `LOOPY_INKLING2_FUSE`, which is off by default because each one measured slower: the attention mix in the QKV GEMV, the output mix, norm and argmax in the LM head, and the controller and router rows in the mix launches. A fused mix runs at the start of every CTA of the bigger kernel and delays its first weight load. A separate one-CTA mix runs while the next GEMV prefetches its weights. A decode step is 484 launches.
 - Small kernels batch their loads: each thread loads several elements, then runs its fmaf chain in the original element order, so the bits match the unbatched loop. The residual mix, the controller kernels, the GEMV norm pass and the GEMV staging loop work this way. Attention spreads the K and V convs of a window over all 256 threads, then norms K and V on the warps that Phase B leaves free, in parallel with Phase B.
 - Small weight vectors (norm gammas, mix queries, the router selection bias, attention conv weights and clip vectors) are prefetched into L1 before the PDL wait. Prefetches issued after the wait measured slower every time they were tried.
-- One-token MoE down runs `ink2_moe_down1_kernel`: each CTA owns 8 rows of every selected expert and combines, convolves and adds the residual itself, with no cross-CTA counter. Windows keep the per-expert grid with the last-CTA combine. Gate/up reads the RMS scale the router launch already computed for the same input.
-- Attention is split-K over fixed 64-aligned key blocks with a last-CTA merge, so it fills the GPU at long context without an extra launch.
-- Windows group MoE tokens by expert, so each selected expert is read once per window.
+- For one to four tokens, `ink2_down_warp_kernel` assigns each of eight selected NVFP4 experts to a warp. Each warp computes eight rows at a time and reuses its own shared memory. The block synchronizes once before the first warp combines the experts in rank order and applies the four-tap convolution. This path requires an expert width of 1,152 and four lanes per row. Set `LOOPY_INKLING2_DOWN_WARP=0` to use the previous kernels.
+- For up to 32 token and expert pairs, gate/up uses one warp ballot to find all routes to an expert when the grid has one group per pair. The first matching route handles that expert for all its tokens. Larger windows use the shared expert list. Both paths keep the original rank for each token.
+- Split-K attention reserves shared K and V rows for the current verify window. A single step with 128 channels needs 512 bytes for those rows, down from 8,192. The last block still merges splits in position order.
 - PDL only for windows of up to 4 tokens, weight prefetch before the PDL wait, and an L2 persistence window over the state arena.
 - Where each kernel fires its PDL trigger is set per launch class and compiled in (`INK2_TRIG_DEFAULT`). The GEMVs and `ctrl_down` trigger after their wait, the one-token MoE down never triggers, and the rest trigger before their wait. A launch that starts early prefetches its weights, and that prefetch takes DRAM bandwidth from the kernel still streaming. Holding the QKV prefetch back until MoE down exits, and each GEMV's successor until the GEMV has passed its wait, gained 4.5%. Reading the modes from a constant-memory table at kernel entry instead cost 1.7%, so the table only exists in A/B builds.
 - Greedy argmax runs over soft-capped logits and the lowest id wins a tie, on CPU and GPU.
@@ -573,7 +573,27 @@ DSpark acceptance on the CPU reference, measured before the GPU drafter existed,
 
 - `BatchInkling2Engine` (`crates/loopy-engine/src/cuda/inkling2_batch.rs`, `inkling2_batch.cu`) serves up to `INK2B_MAX_BATCH = 128` concurrent sequences with CUDA graph capture (`LOOPY_INKLING2_BATCH_GRAPH=1`), per-engine `hist_rows = 4`, VRAM-aware `max_context` capping, `MIN_SPLITS=1, TARGET_MULT=2` split-K scheduling, F16 KV below `max_batch = 32`, and FP8 E4M3 KV at `max_batch >= 32` (`LOOPY_INKLING2_BATCH_FP8_KV`).
 - Dense projections switch from GEMV to tensor-core GEMMs at `n_active >= 8` (`LOOPY_INKLING2_BATCH_GEMM_MIN=8`), MoE defaults to persistent scheduling (`LOOPY_INKLING2_BATCH_MOE_PERSIST=1`, uniform `BN=16` or `32`), MoE combines/post-convs fuse via `moe_combine_post_conv`, and the LM head reduces argmax partials directly via `argmax_partials`.
-- Batched MoE defaults to `Fp4Tier::Int` below `max_batch = 16`, `Fp4Tier::Nvfp4x2` at `max_batch` 16..31 (preserving single-stream token parity at `B=16`), and `Fp4Tier::Nvfp4` at `max_batch >= 32` (`LOOPY_INKLING2_BATCH_FP4`, with `LOOPY_INKLING2_BATCH_Q8_INT8=1` when not `int`).
+- Batched attention merges each query head on a separate warp. Each lane handles four channels. The aligned F16 path specializes for 128 channels and three query heads per KV head. A single split covers the whole sliding window even when it crosses an absolute block boundary.
+- On the RTX 5090, Mini and Base use `Fp4Tier::Int` for `max_batch < 16` and `Fp4Tier::Nvfp4` for `max_batch >= 16` by default. The latter also enables INT8 activations for Q8 projections. To measure the standalone eight-slot default, run `--batch 8` separately. With `--batch 8,16`, both sizes share a 16-slot engine.
+
+### Decode comparison on December 15, 2026
+
+The [RTX 5090 results](../bench/results/inkling2_decode_ab_5090.json) compare this change with `e5cc236`. Both release binaries ran three times on the same GPU. Each prompt generated 128 greedy tokens. The single-stream rates below average the four prompt medians. Batch rates count all streams. We checked the generated token IDs against the earlier build in the same mode.
+
+| Model | Plain tok/s | DSpark tok/s | Batch 16 tok/s | Prefill 2,048 tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| Mini before | 220.63 | 291.01 | 1,150.20 | 19,980.96 |
+| Mini after | 228.68 | 304.91 | 1,217.16 | 19,957.35 |
+| Base before | 177.07 | | 980.84 | 17,581.91 |
+| Base after | 182.50 | | 1,027.52 | 17,567.01 |
+
+Run the following commands for each binary. For Base, use the Base GGUF and `bench/prompts_inkling2_base.json` with the two plain commands. DSpark uses the Mini Q8_0 drafter.
+
+```sh
+loopy bench -m "$MINI" --prompts-json bench/prompts_inkling2.json --spec off --batch 8,16 --json
+loopy bench -m "$MINI" --prompts-json bench/prompts_inkling2.json --spec off --batch 8 --skip-synthetic --skip-prompts --json
+loopy bench -m "$MINI" --prompts-json bench/prompts_inkling2.json --spec mtp --assistant "$DSPARK" --skip-synthetic --json
+```
 
 ### Environment switches
 
