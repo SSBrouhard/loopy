@@ -16,7 +16,7 @@ All notable changes to loopy live in this file.
 ### Changed
 
 - Inkling 2 Mini and Mini Base CUDA decode optimizations reaching 304.91 tok/s single-user with DSpark and 1,217.16 tok/s across 16 users on one RTX 5090, with paired benchmark tables and charts.
-- Apple Silicon Metal support for paravirtual GPUs without residency sets, capping no-copy weight buffers at 1 GiB, touching large weight buffers at load, running Inkling 2 fused row kernels on 1024 threads, and reading contiguous packed MoE down chunks.
+- Apple Silicon Metal support for paravirtual GPUs without residency sets, capping no-copy weight buffers at 1 GiB, touching large weight buffers at load, running Inkling 2 fused row kernels on up to 1024 threads within pipeline limits, and reading contiguous packed MoE down chunks.
 - Trimmed README to a focused quickstart and simplified the embedded Web UI with model examples and updated styling.
 - The HTTP API now rejects unknown model IDs, multiple prompts, invalid sampling values, and unsupported content. Gemma batch mode reports its greedy decoding limit. See [client migration notes](docs/api.md#upgrading).
 - Streaming text completions send usage in a separate event. Messages streams report input tokens at the start. Interrupted workers return an error.

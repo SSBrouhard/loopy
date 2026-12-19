@@ -26,10 +26,10 @@ const TPG_64: [u32; 3] = [64, 1, 1];
 const TPG_128: [u32; 3] = [128, 1, 1];
 const TPG_256: [u32; 3] = [256, 1, 1];
 
-/// Threads per threadgroup of `ink2_row_fused` (`RF_TPG` in the shader). A one-token window runs
-/// on a single threadgroup, so 1024 threads instead of 256 shorten each serial phase: Inkling 2
-/// Mini decode went from 35.1 to 36.6 tok/s on the M6.
-const ROW_FUSED_TPG: [u32; 3] = [1024, 1, 1];
+/// Upper threadgroup size cap for `ink2_row_fused`. The dispatcher clamps to the compiled
+/// pipeline's `maxTotalThreadsPerThreadgroup` rounded down to a multiple of 32, so devices that
+/// support 1024 threads get shorter serial phases while tighter GPUs still execute cleanly.
+const ROW_FUSED_MAX_TPG: u32 = 1024;
 
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -817,6 +817,13 @@ impl Inkling2OpsKernels {
         }
         let norm = mix.and_then(|m| m.norm);
         let pso = self.pso("ink2_row_fused", QuantType::F32, 1)?;
+        let max_tpg = pso.maxTotalThreadsPerThreadgroup() as u32;
+        let tpg = max_tpg.min(ROW_FUSED_MAX_TPG) & !31;
+        if tpg == 0 {
+            return Err(MetalError::InvalidParams(format!(
+                "ink2_row_fused: pipeline allows only {max_tpg} threads per threadgroup"
+            )));
+        }
         let p = Ink2RowFusedParams {
             n_tok,
             dim,
@@ -866,7 +873,7 @@ impl Inkling2OpsKernels {
             ],
             &p,
             [n_tok, 1, 1],
-            ROW_FUSED_TPG,
+            [tpg, 1, 1],
         );
         Ok(())
     }
