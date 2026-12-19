@@ -46,6 +46,17 @@ loopy pull inkling2-mini-base
 loopy run inkling2-mini-base -p "The opening paragraph of the novel"
 ```
 
+### Muse Glimmer 1.5
+
+Muse Glimmer 1.5 30B runs on CUDA in the terminal. It has no built-in name yet, so download the files with the script and pass the model path. `loopy serve` does not support it yet.
+
+```sh
+bench/download_glimmer.sh
+loopy run ~/.cache/loopy/models/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --chat
+```
+
+The script also downloads the DFlash-2 drafter, about 17.6 GB in total. `loopy` finds the drafter next to the model by its `dflash-` name and uses it by default; pass `--spec off` to decode without it. Decoding is greedy. See the [RTX 5090 benchmarks](../BENCHMARKS.md#muse-glimmer-15-30b-on-one-rtx-5090).
+
 ### Gemma and Qwen
 
 With `gemma4-26b` already downloaded, run `loopy pull gemma4-26b-mtp` and then `loopy run gemma4-26b --assistant gemma4-26b-mtp --chat`. The server uses a single request slot with the Gemma assistant.

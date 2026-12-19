@@ -834,6 +834,7 @@ pub fn execute(mut args: RunArgs) -> anyhow::Result<()> {
     match detect_model_arch(&model)? {
         ModelArch::Qwen4 => return execute_qwen4(args, &model, raw_prompt),
         ModelArch::Inkling2 => return execute_inkling2(args, &model, raw_prompt),
+        ModelArch::Glimmer => return crate::glimmer::execute_run(args, &model, raw_prompt),
         ModelArch::Gemma4 => {}
     }
 

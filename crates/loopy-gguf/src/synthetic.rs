@@ -1,5 +1,5 @@
 use crate::gguf::{GgufArray, GgufValue, GGUF_DEFAULT_ALIGNMENT, GGUF_MAGIC};
-use crate::quant::{quantize_row, GgmlType};
+use crate::quant::{quantize_row, quantize_row_q4_k_g256, GgmlType};
 use crate::tokenizer::gpt2_byte_to_char;
 
 pub struct GgufBuilder {
@@ -2017,6 +2017,369 @@ pub fn build_mini_inkling2_gguf(spec: &MiniInkling2Spec) -> Vec<u8> {
             }
         }
     }
+
+    b.build()
+}
+
+/// Shape and quant choices for `build_mini_glimmer_gguf`.
+#[derive(Clone, Debug)]
+pub struct MiniGlimmerSpec {
+    pub seed: u64,
+    /// Must be a multiple of 256 (Q4_K row length).
+    pub hidden_size: usize,
+    /// Must be a multiple of 256.
+    pub ff_dim: usize,
+    pub n_heads: usize,
+    pub n_kv_heads: usize,
+    /// `n_heads * head_dim` must be a multiple of 256.
+    pub head_dim: usize,
+    pub n_layers: usize,
+    /// Per layer, `true` = sliding window with RoPE. Must have `n_layers` entries.
+    pub layer_is_swa: Vec<bool>,
+    pub sliding_window: usize,
+    /// At least 272.
+    pub vocab_size: usize,
+    pub context_length: usize,
+    pub rms_norm_eps: f32,
+    pub rope_theta: f32,
+    pub logit_scale: f32,
+    /// `0.0` leaves the key out.
+    pub final_logit_softcap: f32,
+    /// `true` stores every matrix as Q4_K in G256 form (one scale and offset per 256 weights),
+    /// like the real INT4 file. `false` stores ordinary Q4_K.
+    pub g256: bool,
+}
+
+impl Default for MiniGlimmerSpec {
+    fn default() -> Self {
+        Self {
+            seed: 0x61B3_3E12_0015_3000,
+            hidden_size: 256,
+            ff_dim: 512,
+            // The GPU attention kernels need a head dim that is a multiple of 64.
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 64,
+            n_layers: 8,
+            layer_is_swa: vec![true, true, true, false, true, true, true, false],
+            sliding_window: 6,
+            vocab_size: 320,
+            context_length: 512,
+            rms_norm_eps: 1e-5,
+            rope_theta: 500_000.0,
+            logit_scale: 0.35,
+            final_logit_softcap: 20.0,
+            g256: true,
+        }
+    }
+}
+
+/// Special token ids of the mini Glimmer vocabulary.
+pub const MINI_GLIMMER_PAD: u32 = 256;
+pub const MINI_GLIMMER_BOS: u32 = 257;
+pub const MINI_GLIMMER_EOS: u32 = 258;
+pub const MINI_GLIMMER_EOT: u32 = 259;
+pub const MINI_GLIMMER_EOM: u32 = 260;
+pub const MINI_GLIMMER_START: u32 = 261;
+
+/// `(tokens, token_types, merges)` of the mini Glimmer tokenizer: 256 byte tokens, the
+/// special tokens above, `<|message|>` as the last id and a mask token before it.
+fn synthetic_glimmer_vocab(vocab_size: usize) -> (Vec<String>, Vec<i32>, Vec<String>) {
+    assert!(vocab_size >= 272);
+    let (mut tokens, mut ttypes, merges, _, _, _) = synthetic_qwen4_vocab(vocab_size);
+    let mut set = |id: usize, s: &str| {
+        tokens[id] = s.to_string();
+        ttypes[id] = 3;
+    };
+    set(MINI_GLIMMER_PAD as usize, "<|finetune_right_pad|>");
+    set(MINI_GLIMMER_BOS as usize, "<|begin_of_text|>");
+    set(MINI_GLIMMER_EOS as usize, "<|end_of_text|>");
+    set(MINI_GLIMMER_EOT as usize, "<|eot|>");
+    set(MINI_GLIMMER_EOM as usize, "<|eom|>");
+    set(MINI_GLIMMER_START as usize, "<|start|>");
+    set(vocab_size - 2, "<|reserved_special_token_mask|>");
+    set(vocab_size - 1, "<|message|>");
+    (tokens, ttypes, merges)
+}
+
+fn add_glimmer_tokenizer_kv(b: GgufBuilder, vocab_size: usize, pre: &str) -> GgufBuilder {
+    let (tokens, ttypes, merges) = synthetic_glimmer_vocab(vocab_size);
+    b.kv_str("tokenizer.ggml.model", "gpt2")
+        .kv_str("tokenizer.ggml.pre", pre)
+        .kv_array("tokenizer.ggml.tokens", GgufArray::String(tokens))
+        .kv_array("tokenizer.ggml.token_type", GgufArray::I32(ttypes))
+        .kv_array("tokenizer.ggml.merges", GgufArray::String(merges))
+        .kv_u32("tokenizer.ggml.bos_token_id", MINI_GLIMMER_BOS)
+        .kv_u32("tokenizer.ggml.eos_token_id", MINI_GLIMMER_EOS)
+        .kv_u32("tokenizer.ggml.padding_token_id", MINI_GLIMMER_PAD)
+        .kv_u32("tokenizer.ggml.eot_token_id", MINI_GLIMMER_EOT)
+        .kv_bool("tokenizer.ggml.add_bos_token", true)
+        .kv_bool("tokenizer.ggml.add_sep_token", false)
+        .kv_bool("tokenizer.ggml.add_eos_token", false)
+}
+
+/// Adds a `[cols, rows]` matrix as Q4_K, in G256 form when `g256` is set. The G256 min
+/// multiplier varies by row so loaders cannot assume one value.
+fn add_q4k_matrix(
+    b: &mut GgufBuilder,
+    name: String,
+    cols: usize,
+    rows: usize,
+    values: &[f32],
+    g256: bool,
+) {
+    assert!(cols.is_multiple_of(256), "{name}: Q4_K needs a row length that is a multiple of 256");
+    if !g256 {
+        b.add_quantized_tensor(name, &[cols as u64, rows as u64], GgmlType::Q4_K, values);
+        return;
+    }
+    let mut bytes = Vec::with_capacity(rows * cols / 256 * 144);
+    for r in 0..rows {
+        let m = [21u8, 9, 63, 1][r % 4];
+        bytes.extend_from_slice(
+            &quantize_row_q4_k_g256(&values[r * cols..(r + 1) * cols], m).expect("valid G256 row"),
+        );
+    }
+    b.add_raw_tensor(name, &[cols as u64, rows as u64], GgmlType::Q4_K, bytes);
+}
+
+/// Builds a small in-memory `muse-glimmer` GGUF with every tensor and metadata key of the real
+/// INT4 file.
+pub fn build_mini_glimmer_gguf(spec: &MiniGlimmerSpec) -> Vec<u8> {
+    let arch = "muse-glimmer";
+    let d = spec.hidden_size;
+    let hd = spec.head_dim;
+    let q_dim = spec.n_heads * hd;
+    let kv_dim = spec.n_kv_heads * hd;
+    let ff = spec.ff_dim;
+    assert_eq!(spec.layer_is_swa.len(), spec.n_layers);
+    assert!(spec.n_heads.is_multiple_of(spec.n_kv_heads));
+    assert!(hd.is_multiple_of(2));
+
+    let key = |s: &str| format!("{arch}.{s}");
+    let mut b = GgufBuilder::new()
+        .kv_str("general.architecture", arch)
+        .kv_str("general.name", "mini-glimmer")
+        .kv_u32(key("block_count"), spec.n_layers as u32)
+        .kv_u32(key("context_length"), spec.context_length as u32)
+        .kv_u32(key("embedding_length"), d as u32)
+        .kv_u32(key("feed_forward_length"), ff as u32)
+        .kv_u32(key("attention.head_count"), spec.n_heads as u32)
+        .kv_u32(key("attention.head_count_kv"), spec.n_kv_heads as u32)
+        .kv_u32(key("attention.key_length"), hd as u32)
+        .kv_u32(key("attention.value_length"), hd as u32)
+        .kv_f32(key("attention.layer_norm_rms_epsilon"), spec.rms_norm_eps)
+        .kv_f32(key("rope.freq_base"), spec.rope_theta)
+        .kv_f32(key("rope.freq_base_swa"), spec.rope_theta)
+        .kv_u32(key("rope.dimension_count"), hd as u32)
+        .kv_u32(key("attention.sliding_window"), spec.sliding_window as u32)
+        .kv_array(
+            key("attention.sliding_window_pattern"),
+            GgufArray::Bool(spec.layer_is_swa.clone()),
+        )
+        .kv_f32(key("logit_scale"), spec.logit_scale)
+        .kv_u32(key("vocab_size"), spec.vocab_size as u32);
+    if spec.final_logit_softcap != 0.0 {
+        b = b.kv_f32(key("final_logit_softcapping"), spec.final_logit_softcap);
+    }
+    let mut b = add_glimmer_tokenizer_kv(b, spec.vocab_size, "inkling2");
+
+    let mut rng = DetRng(spec.seed);
+    let v = spec.vocab_size;
+    add_q4k_matrix(&mut b, "token_embd.weight".into(), d, v, &rng.vec(d * v, 0.25), spec.g256);
+    add_q4k_matrix(&mut b, "output.weight".into(), d, v, &rng.vec(d * v, 0.5), spec.g256);
+    b.add_f32_tensor("output_norm.weight", &[d as u64], &rng.norm_vec(d));
+
+    for il in 0..spec.n_layers {
+        let p = format!("blk.{il}");
+        for (name, cols, rows) in [
+            ("attn_q", d, q_dim),
+            ("attn_k", d, kv_dim),
+            ("attn_v", d, kv_dim),
+            ("attn_gate", d, q_dim),
+            ("attn_output", q_dim, d),
+            ("ffn_gate", d, ff),
+            ("ffn_up", d, ff),
+            ("ffn_down", ff, d),
+        ] {
+            let vals = rng.vec(cols * rows, 0.2);
+            add_q4k_matrix(&mut b, format!("{p}.{name}.weight"), cols, rows, &vals, spec.g256);
+        }
+        for name in ["attn_norm", "post_attention_norm", "ffn_norm", "post_ffw_norm"] {
+            b.add_f32_tensor(format!("{p}.{name}.weight"), &[d as u64], &rng.norm_vec(d));
+        }
+        // The real file stores a constant `qk_scale_factor` in `attn_q_norm` and ones in
+        // `attn_k_norm`. Use varied values so a swapped or skipped weight shows up.
+        let qn: Vec<f32> = (0..hd).map(|_| 2.0 + rng.next_sym(0.5)).collect();
+        b.add_f32_tensor(format!("{p}.attn_q_norm.weight"), &[hd as u64], &qn);
+        b.add_f32_tensor(format!("{p}.attn_k_norm.weight"), &[hd as u64], &rng.norm_vec(hd));
+    }
+
+    b.build()
+}
+
+/// Shape choices for `build_mini_dflash2_gguf`, a DFlash-2 drafter for the mini Glimmer model
+/// of `MiniGlimmerSpec::default()`.
+#[derive(Clone, Debug)]
+pub struct MiniDFlash2Spec {
+    pub seed: u64,
+    /// Must equal the target's width.
+    pub hidden_size: usize,
+    pub ff_dim: usize,
+    pub n_layers: usize,
+    pub n_heads: usize,
+    pub n_kv_heads: usize,
+    pub head_dim: usize,
+    pub block_size: usize,
+    pub conv_kernel: usize,
+    pub conv_group_size: usize,
+    pub selector_rank: usize,
+    pub selector_top_k: usize,
+    /// Target layers whose input is tapped.
+    pub target_layers: Vec<usize>,
+    /// Vocabulary of the target.
+    pub vocab_size: usize,
+    /// `0` leaves the sliding-window keys out.
+    pub sliding_window: usize,
+    pub rms_norm_eps: f32,
+    pub rope_theta: f32,
+    /// Stores the 4-bit matrices in G256 form, like the real file.
+    pub g256: bool,
+}
+
+impl Default for MiniDFlash2Spec {
+    fn default() -> Self {
+        Self {
+            seed: 0xDF1A_5402_0000_0001,
+            hidden_size: 256,
+            ff_dim: 512,
+            n_layers: 2,
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 64,
+            block_size: 6,
+            conv_kernel: 2,
+            conv_group_size: 16,
+            selector_rank: 8,
+            selector_top_k: 4,
+            target_layers: vec![1, 4, 7],
+            vocab_size: 320,
+            sliding_window: 6,
+            rms_norm_eps: 1e-5,
+            rope_theta: 500_000.0,
+            g256: true,
+        }
+    }
+}
+
+/// Builds a small in-memory DFlash-2 drafter GGUF with every tensor and metadata key of
+/// `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`. Like the real file it has no `token_embd` or
+/// `output`.
+pub fn build_mini_dflash2_gguf(spec: &MiniDFlash2Spec) -> Vec<u8> {
+    let d = spec.hidden_size;
+    let hd = spec.head_dim;
+    let q_dim = spec.n_heads * hd;
+    let kv_dim = spec.n_kv_heads * hd;
+    let ff = spec.ff_dim;
+    let rank = spec.selector_rank;
+    let v = spec.vocab_size;
+    let nf = spec.target_layers.len();
+    let groups = d / spec.conv_group_size;
+    let proj = 2 * spec.conv_kernel * groups;
+    assert!(spec.n_heads.is_multiple_of(spec.n_kv_heads));
+    assert!(d.is_multiple_of(spec.conv_group_size));
+
+    let key = |s: &str| format!("dflash.{s}");
+    let mut b = GgufBuilder::new()
+        .kv_str("general.architecture", "dflash")
+        .kv_str("general.name", "mini-dflash2")
+        .kv_u32(key("block_count"), spec.n_layers as u32)
+        .kv_u32(key("context_length"), 4096)
+        .kv_u32(key("embedding_length"), d as u32)
+        .kv_u32(key("feed_forward_length"), ff as u32)
+        .kv_u32(key("attention.head_count"), spec.n_heads as u32)
+        .kv_u32(key("attention.head_count_kv"), spec.n_kv_heads as u32)
+        .kv_bool(key("attention.causal"), false)
+        .kv_f32(key("rope.freq_base"), spec.rope_theta)
+        .kv_f32(key("attention.layer_norm_rms_epsilon"), spec.rms_norm_eps)
+        .kv_u32(key("attention.key_length"), hd as u32)
+        .kv_u32(key("attention.value_length"), hd as u32)
+        .kv_u32(key("block_size"), spec.block_size as u32)
+        .kv_u32(key("conv_kernel_size"), spec.conv_kernel as u32)
+        .kv_u32(key("conv_group_size"), spec.conv_group_size as u32)
+        .kv_u32(key("selector_rank"), rank as u32)
+        .kv_u32(key("selector_top_k"), spec.selector_top_k as u32)
+        .kv_array(
+            key("target_layers"),
+            GgufArray::I32(spec.target_layers.iter().map(|&l| l as i32).collect()),
+        );
+    if spec.sliding_window > 0 {
+        b = b
+            .kv_u32(key("attention.sliding_window"), spec.sliding_window as u32)
+            .kv_array(
+                key("attention.sliding_window_pattern"),
+                GgufArray::Bool(vec![true; spec.n_layers]),
+            );
+    }
+    let mut b = add_glimmer_tokenizer_kv(b, v, "llama4")
+        .kv_u32("tokenizer.ggml.mask_token_id", (v - 2) as u32);
+
+    let mut rng = DetRng(spec.seed);
+    b.add_quantized_tensor(
+        "selector_hidden.weight",
+        &[d as u64, rank as u64],
+        GgmlType::BF16,
+        &rng.vec(d * rank, 0.3),
+    );
+    for name in ["selector_predecessor.weight", "selector_successor.weight"] {
+        b.add_quantized_tensor(name, &[rank as u64, v as u64], GgmlType::BF16, &rng.vec(rank * v, 1.0));
+    }
+    add_q4k_matrix(&mut b, "fc.weight".into(), nf * d, d, &rng.vec(nf * d * d, 0.2), spec.g256);
+    b.add_f32_tensor("enc.output_norm.weight", &[d as u64], &rng.norm_vec(d));
+
+    for il in 0..spec.n_layers {
+        let p = format!("blk.{il}");
+        for conv in ["attn", "ffn"] {
+            // Base near an identity on the current tap, plus a smaller previous-slot tap.
+            let mut base = Vec::with_capacity(d * spec.conv_kernel * 2);
+            for _side in 0..2 {
+                for tap in 0..spec.conv_kernel {
+                    for _ in 0..d {
+                        base.push(if tap == 0 { 1.0 } else { 0.0 } + rng.next_sym(0.3));
+                    }
+                }
+            }
+            b.add_f32_tensor(
+                format!("{p}.{conv}_conv_base"),
+                &[d as u64, spec.conv_kernel as u64, 2],
+                &base,
+            );
+            b.add_quantized_tensor(
+                format!("{p}.{conv}_conv_proj.weight"),
+                &[d as u64, proj as u64],
+                GgmlType::BF16,
+                &rng.vec(d * proj, 0.05),
+            );
+        }
+        for (name, cols, rows) in [
+            ("attn_q", d, q_dim),
+            ("attn_k", d, kv_dim),
+            ("attn_v", d, kv_dim),
+            ("attn_output", q_dim, d),
+            ("ffn_gate", d, ff),
+            ("ffn_up", d, ff),
+            ("ffn_down", ff, d),
+        ] {
+            let vals = rng.vec(cols * rows, 0.2);
+            add_q4k_matrix(&mut b, format!("{p}.{name}.weight"), cols, rows, &vals, spec.g256);
+        }
+        b.add_f32_tensor(format!("{p}.attn_norm.weight"), &[d as u64], &rng.norm_vec(d));
+        b.add_f32_tensor(format!("{p}.ffn_norm.weight"), &[d as u64], &rng.norm_vec(d));
+        let qn: Vec<f32> = (0..hd).map(|_| 2.0 + rng.next_sym(0.5)).collect();
+        b.add_f32_tensor(format!("{p}.attn_q_norm.weight"), &[hd as u64], &qn);
+        b.add_f32_tensor(format!("{p}.attn_k_norm.weight"), &[hd as u64], &rng.norm_vec(hd));
+    }
+    b.add_f32_tensor("output_norm.weight", &[d as u64], &rng.norm_vec(d));
 
     b.build()
 }

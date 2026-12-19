@@ -590,6 +590,12 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                     );
                 }
             }
+            ModelArch::Glimmer => {
+                let _ = &metrics;
+                anyhow::bail!(
+                    "serving Muse Glimmer is not wired up yet; use `loopy run` or `loopy bench` (CUDA)"
+                );
+            }
             ModelArch::Gemma4 => {
                 let parallel = args
                     .parallel

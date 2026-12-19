@@ -142,6 +142,7 @@ fn main() {
         "inkling2_dspark.cu",
         "inkling2_mega.cu",
         "inkling2_batch.cu",
+        "glimmer.cu",
     ];
     let ink2_fmad = env::var("LOOPY_CUDA_INKLING2_FMAD").is_ok_and(|v| v.trim() == "1");
     let ink2_trig_rt = env::var("LOOPY_CUDA_INKLING2_TRIG_RUNTIME").is_ok_and(|v| v.trim() == "1");
@@ -234,7 +235,7 @@ fn main() {
                             cmd.arg(g);
                         }
                         let no_fmad = match *file {
-                            "qwen4_ref_f64.cu" | "inkling2_attn.cu" => true,
+                            "qwen4_ref_f64.cu" | "inkling2_attn.cu" | "glimmer.cu" => true,
                             "inkling2.cu" => !ink2_fmad,
                             _ => false,
                         };

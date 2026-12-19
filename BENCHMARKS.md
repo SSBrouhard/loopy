@@ -100,6 +100,56 @@ The Base GGUF runs `Inkling-2-Mini-Base-NVFP4.gguf` at `22.9 GB`, with native NV
 
 `loopy:off` matches `llama:none` on `code_refactor` for 128 of 128 tokens and differs on `short_qa` at token 24, `long_context` at token 0, and `story_gen` at token 35. Against `live llama:none`, batch slots match `10/40` at B=8 and `20/80` at B=16 for `loopy`, against `10/40` and `19/80` for `llama.cpp`. Scored against each engine's own single-stream greedy run, `loopy` matches `30/40` and `20/80` slots while `llama.cpp` matches `10/40` and `19/80`.
 
+### Muse Glimmer 1.5 30B on one RTX 5090
+
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="bench/results/loopy_glimmer_5090_eval_light.png">
+  <img src="bench/results/loopy_glimmer_5090_eval.png" alt="Muse Glimmer 1.5 30B on one RTX 5090. Decode with the DFlash-2 drafter is 335 tok/s for loopy and 233 for llama.cpp over 120 prompts. Prefill is 5,363 against 4,766 tok/s. Decode with no drafter is 85 against 89 tok/s.">
+</picture>
+
+The CUDA backend runs `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (15.69 GB, a dense 30B model) with its DFlash-2 drafter `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (1.88 GB), both from [meta-models/Muse-Glimmer-1.5-30B-GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF). All runs are from 2026-12-19 on one RTX 5090 with greedy decoding and 15 draft tokens per step. `llama.cpp` is commit `e922afc` with the same two files.
+
+**Mixed workload.** 120 prompts taken in file order from public sets: all 80 MT-Bench questions, the first 20 CanItEdit code edits and the first 20 CNN/DailyMail articles with a summary request. Each prompt generates up to 1,024 tokens, with one timed run after a warm-up. A rate is all generated tokens over all decode time, so a few fast prompts cannot lead the figure.
+
+| Decode, `tok/s` | `loopy` DFlash-2 | `llama.cpp` DFlash-2 | Ratio | `loopy` plain | `llama.cpp` plain | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| All 120 prompts | **`335.0`** | `233.2` | **`1.44x`** | `85.2` | `88.6` | `0.96x` |
+| MT-Bench, 80 | `290.1` | `209.7` | `1.38x` | `85.4` | `88.8` | `0.96x` |
+| CanItEdit code edits, 20 | `411.0` | `273.2` | `1.50x` | `85.0` | `88.4` | `0.96x` |
+| CNN/DailyMail summaries, 20 | `558.7` | `326.8` | `1.71x` | `84.6` | `88.0` | `0.96x` |
+
+- Per prompt, `loopy` has a median of `351.6 tok/s` with a 10th to 90th percentile range of `221.6` to `587.9`. `llama.cpp` has a median of `246.1` with a range of `158.5` to `364.2`. `loopy` is faster on 118 of 120 prompts.
+- `loopy`'s DFlash-2 output equals its own plain greedy output on 120 of 120 prompts. `llama.cpp`'s DFlash-2 output equals its own plain output on 3 of 120.
+- `loopy`'s plain output equals `llama.cpp`'s plain output token for token on 1 of 120 prompts. `loopy` runs 8-bit activations, as the model's quantization spec describes, and `llama.cpp` keeps activations in float. No perplexity or task evaluation has been run on either engine.
+- About 14% of `loopy`'s generated tokens were accepted from a copy lookup, which verifies text the answer repeats from earlier context in the same pass as the draft. Without a drafter, both engines are bound by reading all 30B weights for each token.
+- Prefill at `pp2048` is `5,363 tok/s` against `4,766 tok/s`, `1.13x`, from the paired three-run rerun of the four-prompt suite.
+
+**One long generation.** The same recipe as the [Qwen4 DFlash2 run](#qwen4-35b-a3b-dflash2-update-on-rtx-5090): the orbital simulator prompt, 3,000 greedy tokens, three timed runs.
+
+| 3,000 greedy tokens | `loopy` | `llama.cpp` |
+| --- | ---: | ---: |
+| DFlash-2 decode, 3-run mean | **`239.6 tok/s`** | `157.9 tok/s` |
+| Plain decode | `84.3 tok/s` | `87.4 tok/s` |
+| Speedup over plain | `2.84x` | `1.81x` |
+| Tokens per verify step | `3.71` | not recorded |
+| DFlash-2 output equals own plain output | 3,000 of 3,000 | no |
+
+Only 19 of the 3,000 tokens came from the copy lookup, so this figure is the drafter and draft trees alone. Muse Glimmer's plain decode is `84.3 tok/s` where Qwen4-35B-A3B's is `303.8 tok/s`, because Qwen4 reads about 3B active parameters for each token and Muse Glimmer reads all 30B.
+
+**Best case.** On the four-prompt suite of [bench/prompts_glimmer.json](bench/prompts_glimmer.json) at 256 tokens per prompt, with the median of 3 runs and `loopy` run before and after `llama.cpp`:
+
+| DFlash-2 decode, 256 tokens | `loopy` | `llama.cpp` | Ratio |
+| --- | ---: | ---: | ---: |
+| `short_qa` | `254.6 tok/s` | `154.0 tok/s` | `1.65x` |
+| `code_refactor` | **`4,180.8 tok/s`** | `807.5 tok/s` | `5.18x` |
+| `long_context` | `760.8 tok/s` | `278.5 tok/s` | `2.73x` |
+| `story_gen` | `262.1 tok/s` | `169.3 tok/s` | `1.55x` |
+| Mean of the four | `1,364.6 tok/s` | `352.3 tok/s` | `3.87x` |
+
+The `code_refactor` answer repeats the prompt's code, and the copy lookup verifies about 127 repeated tokens per pass, so 256 tokens finish in two passes. The copy thresholds were tuned on these four prompts. At 1,024 tokens per prompt the same suite runs at `272.6 tok/s` against `195.5 tok/s` over all tokens. The mixed-workload figure above is the one to expect in ordinary use.
+
+Result files are [glimmer_loopy_5090_eval.json](bench/results/glimmer_loopy_5090_eval.json), [glimmer_llama_5090_eval.json](bench/results/glimmer_llama_5090_eval.json), [glimmer_loopy_5090_orbital.json](bench/results/glimmer_loopy_5090_orbital.json), [glimmer_llama_5090_orbital.json](bench/results/glimmer_llama_5090_orbital.json), [glimmer_loopy_5090_v2.json](bench/results/glimmer_loopy_5090_v2.json) and [glimmer_llama_5090.json](bench/results/glimmer_llama_5090.json). The evaluation files omit generated text, because the summary prompts quote news articles, and keep token IDs. Build the 120 prompts with `bench/build_glimmer_eval_prompts.py`, run `loopy bench --prompts-json <file> --json` and `bench/bench_glimmer_llama.py`, and render the chart with `scripts/render_glimmer_card.py`.
+
 ### Gemma 4
 
 - **Apple M1 Max (26B-A4B Q4_0)** in [bench/results/comparison.md](bench/results/comparison.md), 3 interleaved rounds: `81.07 tok/s` `tg128`, `1.16x`, `84.32 tok/s` `short_qa` decode at `0.55 GB` peak host RSS vs `10.78 GB` for llama.cpp, and prefill at `0.61x` to `0.70x` of llama.cpp. `batch8` aggregate decode is `147.88 tok/s`, `1.58x`, with `24/24` parity. End to end the same batch is slower than llama.cpp, `52.70` against `73.78 tok/s`. The `Q2_K` file in the same report is also slower than llama.cpp, `59.82` against `64.33 tok/s` on `tg128`, `0.93x`.

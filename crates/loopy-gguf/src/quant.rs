@@ -424,6 +424,119 @@ pub fn dequantize_row_q4_k(src: &[u8], dst: &mut [f32]) -> Result<()> {
     Ok(())
 }
 
+/// One Q4_K superblock in "G256" form: the eight sub-block scales are all 1 and the eight
+/// sub-block mins share one value `m`, so all 256 weights are `d * q - dmin * m`.
+///
+/// Checkpoints trained with 4-bit weights and one scale and offset per 256 weights export to
+/// Q4_K this way. Their matmuls can then run in integer arithmetic with one multiply-add per
+/// group instead of one per 32 weights.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Q4kG256Block {
+    /// Weight step, the block's `d` (sub-block scale is 1).
+    pub scale: f32,
+    /// Block `dmin`.
+    pub dmin: f32,
+    /// Shared sub-block min multiplier.
+    pub m: u8,
+}
+
+impl Q4kG256Block {
+    /// The constant subtracted from every weight of the group, `dmin * m` in f32.
+    #[inline]
+    pub fn offset(&self) -> f32 {
+        self.dmin * (self.m as f32)
+    }
+}
+
+/// Reads the G256 parameters of one 144-byte Q4_K superblock, or `None` if its sub-block
+/// scales are not all 1 or its sub-block mins differ.
+pub fn q4_k_g256_block(blk: &[u8]) -> Option<Q4kG256Block> {
+    if blk.len() != 144 {
+        return None;
+    }
+    let scales = &blk[4..16];
+    let (_, m0) = get_scale_min_k4(0, scales);
+    for j in 0..8 {
+        let (sc, m) = get_scale_min_k4(j, scales);
+        if sc != 1 || m != m0 {
+            return None;
+        }
+    }
+    Some(Q4kG256Block {
+        scale: f16::from_le_bytes([blk[0], blk[1]]).to_f32(),
+        dmin: f16::from_le_bytes([blk[2], blk[3]]).to_f32(),
+        m: m0,
+    })
+}
+
+/// `true` if every superblock of a Q4_K buffer is in G256 form.
+pub fn q4_k_is_g256(src: &[u8]) -> bool {
+    src.len().is_multiple_of(144) && src.as_chunks::<144>().0.iter().all(|b| q4_k_g256_block(b).is_some())
+}
+
+/// Reads the 4-bit codes of one Q4_K superblock in element order.
+pub fn q4_k_block_codes(blk: &[u8], out: &mut [u8; 256]) {
+    let qs = &blk[16..144];
+    for g in 0..4 {
+        for l in 0..32 {
+            let byte = qs[g * 32 + l];
+            out[g * 64 + l] = byte & 0x0F;
+            out[g * 64 + 32 + l] = byte >> 4;
+        }
+    }
+}
+
+/// Quantizes to Q4_K in G256 form (see `Q4kG256Block`): one scale and one offset per 256
+/// weights, sub-block scales 1, sub-block mins all `m`. `m` must be in `1..=63`.
+pub fn quantize_row_q4_k_g256(src: &[f32], m: u8) -> Result<Vec<u8>> {
+    if !src.len().is_multiple_of(256) {
+        return Err(GgufError::BufferSizeMismatch(
+            "Q4_K quantize length must be a multiple of 256".into(),
+        ));
+    }
+    if m == 0 || m > 63 {
+        return Err(GgufError::BufferSizeMismatch(
+            "Q4_K G256 min multiplier must be in 1..=63".into(),
+        ));
+    }
+    let nb = src.len() / 256;
+    let mut out = Vec::with_capacity(nb * 144);
+    for b in 0..nb {
+        let blk = &src[b * 256..(b + 1) * 256];
+        let lo = blk.iter().copied().fold(f32::INFINITY, f32::min);
+        let hi = blk.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let d = f16::from_f32(if hi > lo { (hi - lo) / 15.0 } else { 0.0 });
+        let dmin = f16::from_f32(-lo / m as f32);
+        let df = d.to_f32();
+        let off = dmin.to_f32() * m as f32;
+        let inv = if df > 0.0 { 1.0 / df } else { 0.0 };
+
+        let mut scales_packed = [0u8; 12];
+        for j in 0..4 {
+            scales_packed[j] = 1;
+            scales_packed[j + 4] = m & 63;
+        }
+        for j in 4..8 {
+            scales_packed[j + 4] = 1 | ((m & 0x0F) << 4);
+            scales_packed[j] |= (m >> 4) << 6;
+        }
+        out.extend_from_slice(&d.to_le_bytes());
+        out.extend_from_slice(&dmin.to_le_bytes());
+        out.extend_from_slice(&scales_packed);
+
+        let mut qs = [0u8; 128];
+        for g in 0..4 {
+            for l in 0..32 {
+                let q0 = ((blk[g * 64 + l] + off) * inv).round().clamp(0.0, 15.0) as u8;
+                let q1 = ((blk[g * 64 + 32 + l] + off) * inv).round().clamp(0.0, 15.0) as u8;
+                qs[g * 32 + l] = q0 | (q1 << 4);
+            }
+        }
+        out.extend_from_slice(&qs);
+    }
+    Ok(out)
+}
+
 /// Q6_K: 210 bytes / 256 elements = `u8 ql[128]`, `u8 qh[64]`, `i8 scales[16]`, `f16 d`.
 pub fn dequantize_row_q6_k(src: &[u8], dst: &mut [f32]) -> Result<()> {
     let nb = validate_row_buffers(GgmlType::Q6_K, src.len(), dst.len())?;

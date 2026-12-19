@@ -347,6 +347,11 @@ pub fn execute(mut args: ReferenceArgs) -> anyhow::Result<()> {
         ModelArch::Gemma4 => {
             anyhow::bail!("loopy reference supports Qwen4 and Inkling 2 models, not Gemma")
         }
+        ModelArch::Glimmer => {
+            anyhow::bail!(
+                "loopy reference does not cover Muse Glimmer yet; its CPU reference is loopy_core::CpuGlimmerModel"
+            )
+        }
     }
     // Process-wide switch, set only after the arguments have been accepted.
     set_ref_compute(threads, f64_accum);

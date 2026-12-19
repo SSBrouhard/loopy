@@ -785,3 +785,201 @@ fn push_inkling2_outside_text(content: &mut String, outside: &str) {
 pub fn strip_inkling2_thinking(text: &str) -> String {
     split_inkling2_response(text).1
 }
+
+/// Reasoning strength the Muse Glimmer template writes when the caller gives none (`xhigh`).
+pub const GLIMMER_DEFAULT_REASONING_STRENGTH: u32 = 512;
+
+const GLIMMER_SYSTEM_INTRO: &str =
+    "You are an open source large language model trained by Meta Superintelligence Labs";
+const GLIMMER_KNOWLEDGE_CUTOFF: &str = "2026-02-28";
+const GLIMMER_RECIPIENTS: &str = "Use the appropriate recipient for each message:\n\n\
+- \"self\": private reasoning and tool planning.\n\
+- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n\
+- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\
+\n# Valid recipients: \"self\", \"commentary\", \"user\".";
+
+/// Reasoning strength of a Muse Glimmer effort name (`low`, `medium`, `high`, `xhigh`).
+pub fn glimmer_reasoning_strength(name: &str) -> Option<u32> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "low" => Some(8),
+        "medium" => Some(32),
+        "high" => Some(256),
+        "xhigh" => Some(512),
+        _ => None,
+    }
+}
+
+/// The template's `esc` macro: breaks `<|` and the media placeholders so caller text cannot
+/// be tokenized as structure.
+fn glimmer_esc(text: &str) -> String {
+    text.replace("<|", "< |").replace("<image>", "< image>").replace("<video>", "< video>")
+}
+
+/// Muse Glimmer chat formatting with the template defaults: reasoning strength 512 and no
+/// current-date line (the Jinja template adds one from the wall clock). `enable_thinking` is
+/// ignored: the model always starts with a `to=self` message, the strength only bounds it.
+pub fn format_glimmer_chat(messages: &[ChatMessage], opts: ChatFormatOptions) -> String {
+    format_glimmer_chat_with(messages, opts, GLIMMER_DEFAULT_REASONING_STRENGTH, None)
+}
+
+/// Muse Glimmer chat formatting (the text-only path of the GGUF's Jinja template, no tools).
+///
+/// The system block always exists: an intro line, the knowledge cutoff, `current_date` when
+/// given, the first message if it is a system or developer message, the reasoning strength
+/// (unless those instructions already state one) and the recipient list. The generation
+/// prompt is `<|start|>assistant`; the model continues with ` to=self<|message|>...`.
+/// Assistant history is rendered as its user-visible content only.
+pub fn format_glimmer_chat_with(
+    messages: &[ChatMessage],
+    opts: ChatFormatOptions,
+    reasoning_strength: u32,
+    current_date: Option<&str>,
+) -> String {
+    let mut out = String::new();
+    if opts.include_bos_token {
+        out.push_str("<|begin_of_text|>");
+    }
+    let (instructions, rest) = match messages.first() {
+        Some(m) if matches!(m.role, ChatRole::System | ChatRole::Developer) => {
+            let text = glimmer_esc(&m.content)
+                .replace("Reasoning effort", "Reasoning strength")
+                .replace("Reasoning Effort", "Reasoning Strength")
+                .replace("reasoning effort", "reasoning strength")
+                .replace("REASONING EFFORT", "REASONING STRENGTH");
+            (text, &messages[1..])
+        }
+        _ => (String::new(), messages),
+    };
+    let mut parts = vec![
+        GLIMMER_SYSTEM_INTRO.to_string(),
+        format!("Knowledge cutoff: {GLIMMER_KNOWLEDGE_CUTOFF}."),
+    ];
+    if let Some(date) = current_date.filter(|d| !d.is_empty()) {
+        parts.push(format!("Current date: {date}."));
+    }
+    let has_strength = instructions.to_lowercase().contains("reasoning strength:");
+    if !instructions.is_empty() {
+        parts.push(instructions);
+    }
+    if !has_strength {
+        parts.push(format!("Reasoning strength: {reasoning_strength}."));
+    }
+    parts.push(GLIMMER_RECIPIENTS.to_string());
+    out.push_str("<|start|>system<|message|>");
+    out.push_str(&parts.join("\n\n"));
+    out.push_str("<|eot|>");
+
+    for msg in rest {
+        match msg.role {
+            ChatRole::System => {
+                out.push_str("<|start|>system<|message|>");
+                out.push_str(&glimmer_esc(&msg.content));
+            }
+            ChatRole::Developer => {
+                out.push_str("<|start|>developer<|message|>");
+                out.push_str(&glimmer_esc(&msg.content));
+            }
+            ChatRole::User => {
+                out.push_str("<|start|>user<|message|>");
+                out.push_str(&glimmer_esc(&msg.content));
+            }
+            ChatRole::Tool => {
+                out.push_str("<|start|>tool tool<|message|><tool_output name=\"tool\">\n");
+                out.push_str(&glimmer_esc(&msg.content));
+                out.push_str("\n</tool_output>");
+            }
+            ChatRole::Assistant | ChatRole::Model => {
+                out.push_str("<|start|>assistant to=user<|message|>");
+                out.push_str(&glimmer_esc(&split_glimmer_response(&msg.content).1));
+            }
+        }
+        out.push_str("<|eot|>");
+    }
+    if opts.add_generation_prompt {
+        out.push_str("<|start|>assistant");
+    }
+    out
+}
+
+/// Splits raw Muse Glimmer assistant output into `(reasoning, content)`.
+///
+/// After the generation prompt the model writes messages of the form
+/// ` to=RECIPIENT<|message|>body<|eom|>`, each new one opened by `<|start|>assistant`, and ends
+/// the turn with `<|eot|>`. Bodies addressed to `self` are reasoning; `user` and `commentary`
+/// bodies are content. Text without a `<|message|>` marker comes back unchanged as content.
+pub fn split_glimmer_response(raw: &str) -> (String, String) {
+    if !raw.contains("<|message|>") {
+        return (String::new(), raw.to_string());
+    }
+    let mut reasoning = String::new();
+    let mut content = String::new();
+    for segment in raw.split("<|start|>") {
+        let Some((header, body)) = segment.split_once("<|message|>") else {
+            continue;
+        };
+        let body = body.split("<|eom|>").next().unwrap_or("");
+        let body = body.split("<|eot|>").next().unwrap_or("");
+        let recipient = header
+            .split_whitespace()
+            .find_map(|w| w.strip_prefix("to="))
+            .unwrap_or("user");
+        match recipient {
+            "self" => reasoning.push_str(body),
+            "user" | "commentary" => content.push_str(body),
+            _ => {}
+        }
+    }
+    (reasoning, content)
+}
+
+#[cfg(test)]
+mod glimmer_template_tests {
+    use super::*;
+
+    #[test]
+    fn default_prompt_matches_the_jinja_template() {
+        let got = format_glimmer_chat(&[ChatMessage::user("Hi <|eot|> there")], ChatFormatOptions::default());
+        let want = "<|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\n\
+Knowledge cutoff: 2026-02-28.\n\n\
+Reasoning strength: 512.\n\n\
+Use the appropriate recipient for each message:\n\n\
+- \"self\": private reasoning and tool planning.\n\
+- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n\
+- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n\
+# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|>\
+<|start|>user<|message|>Hi < |eot|> there<|eot|><|start|>assistant";
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn system_message_date_strength_and_history() {
+        let msgs = [
+            ChatMessage::system("Be brief. Reasoning effort: 8."),
+            ChatMessage::user("2+2?"),
+            ChatMessage::assistant(" to=self<|message|>easy<|eom|><|start|>assistant to=user<|message|>4<|eot|>"),
+            ChatMessage::user("And 3+3?"),
+        ];
+        let opts = ChatFormatOptions { include_bos_token: true, ..ChatFormatOptions::default() };
+        let got = format_glimmer_chat_with(&msgs, opts, glimmer_reasoning_strength("low").unwrap(), Some("2026-12-18"));
+        assert!(got.starts_with("<|begin_of_text|><|start|>system<|message|>You are"));
+        assert!(got.contains("Knowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-18.\n\nBe brief. Reasoning strength: 8.\n\nUse the appropriate"));
+        // The instructions already state a strength, so the template adds none.
+        assert_eq!(got.matches("Reasoning strength:").count(), 1);
+        assert!(got.ends_with(
+            "<|eot|><|start|>user<|message|>2+2?<|eot|><|start|>assistant to=user<|message|>4<|eot|>\
+<|start|>user<|message|>And 3+3?<|eot|><|start|>assistant"
+        ));
+        let no_gen = format_glimmer_chat(&msgs[..2], ChatFormatOptions { add_generation_prompt: false, ..ChatFormatOptions::default() });
+        assert!(no_gen.ends_with("<|start|>user<|message|>2+2?<|eot|>"));
+        assert_eq!(glimmer_reasoning_strength("XHigh"), Some(512));
+        assert_eq!(glimmer_reasoning_strength("none"), None);
+    }
+
+    #[test]
+    fn response_split() {
+        let raw = " to=self<|message|>think<|eom|><|start|>assistant to=commentary<|message|>working. <|eom|><|start|>assistant to=user<|message|>done<|eot|>";
+        assert_eq!(split_glimmer_response(raw), ("think".to_string(), "working. done".to_string()));
+        assert_eq!(split_glimmer_response(" to=self<|message|>cut off"), ("cut off".to_string(), String::new()));
+        assert_eq!(split_glimmer_response("plain text"), (String::new(), "plain text".to_string()));
+    }
+}

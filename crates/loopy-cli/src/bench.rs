@@ -523,6 +523,12 @@ fn resolve_prompts_path(
             return Some(inkling2_path);
         }
     }
+    if arch == ModelArch::Glimmer {
+        let glimmer_path = PathBuf::from("bench/prompts_glimmer.json");
+        if glimmer_path.exists() {
+            return Some(glimmer_path);
+        }
+    }
     let default_path = PathBuf::from("bench/prompts.json");
     if default_path.exists() {
         Some(default_path)
@@ -2294,6 +2300,9 @@ pub fn execute(mut args: BenchArgs) -> anyhow::Result<()> {
     }
     if arch == ModelArch::Inkling2 {
         return execute_inkling2_bench(args, prompt_entries.as_deref());
+    }
+    if arch == ModelArch::Glimmer {
+        return crate::glimmer::execute_bench(args, prompt_entries.as_deref());
     }
 
     let run_single = !args.skip_synthetic || !args.skip_prompts;

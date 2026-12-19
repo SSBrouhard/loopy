@@ -1,4 +1,5 @@
 pub mod error;
+pub mod glimmer_layout;
 pub mod inkling2_attn;
 pub mod inkling2_layout;
 pub mod inkling2_prefill_host;
@@ -11,6 +12,8 @@ pub mod buffer;
 pub mod device;
 #[cfg(feature = "cuda")]
 pub mod ffi;
+#[cfg(feature = "cuda")]
+pub mod glimmer;
 #[cfg(feature = "cuda")]
 pub mod graph;
 #[cfg(feature = "cuda")]

@@ -105,7 +105,59 @@ pub fn build_report(path: String, gguf: &GgufFile, ctx_len: usize) -> anyhow::Re
         ModelArch::Gemma4 => build_gemma4_report(path, gguf, ctx_len),
         ModelArch::Qwen4 => build_qwen4_report(path, gguf, ctx_len),
         ModelArch::Inkling2 => build_inkling2_report(path, gguf, ctx_len),
+        ModelArch::Glimmer => build_glimmer_report(path, gguf, ctx_len),
     }
+}
+
+/// Muse Glimmer: one dense stack, so every layer tensor and the LM head are read per token.
+fn build_glimmer_report(path: String, gguf: &GgufFile, ctx_len: usize) -> anyhow::Result<InspectReport> {
+    let cfg = loopy_core::GlimmerConfig::from_gguf(gguf)?;
+    let stats = cfg.estimate_params(gguf);
+    let swa_layers = cfg.n_swa_layers();
+    // FP16 K and V per cached position and layer; the engine keeps every position.
+    let kv_cache_bytes = (cfg.n_layers * ctx_len * cfg.kv_dim() * 2 * 2) as u64;
+    let active_weight_bytes = stats.active_bytes_per_token as u64;
+    let ceiling = |gb_s: f64| {
+        if active_weight_bytes > 0 {
+            (gb_s * 1e9) / (active_weight_bytes as f64)
+        } else {
+            0.0
+        }
+    };
+    Ok(InspectReport {
+        path,
+        model_name: cfg.model_name.clone(),
+        architecture: cfg.arch.clone(),
+        gemma_variant: "MuseGlimmer".to_string(),
+        file_size_bytes: gguf.file_len() as u64,
+        n_layers: cfg.n_layers,
+        swa_layers,
+        full_layers: cfg.n_layers - swa_layers,
+        hidden_size: cfg.hidden_size,
+        vocab_size: cfg.vocab_size,
+        context_length: cfg.context_length,
+        n_heads: cfg.n_heads,
+        n_kv_heads_swa: cfg.n_kv_heads,
+        n_kv_heads_full: cfg.n_kv_heads,
+        head_dim_swa: cfg.head_dim,
+        head_dim_full: cfg.head_dim,
+        sliding_window: cfg.sliding_window,
+        n_experts: 0,
+        active_experts: 0,
+        quant_counts: collect_quant_counts(gguf),
+        total_params: stats.total_params,
+        active_params: stats.active_params,
+        total_weight_bytes: stats.total_tensor_bytes as u64,
+        active_weight_bytes,
+        m1_max_bandwidth_gb_s: M1_MAX_BANDWIDTH_GB_S,
+        theoretical_m1_max_tok_s: ceiling(M1_MAX_BANDWIDTH_GB_S),
+        rtx_5090_bandwidth_gb_s: RTX_5090_BANDWIDTH_GB_S,
+        theoretical_rtx_5090_tok_s: ceiling(RTX_5090_BANDWIDTH_GB_S),
+        kv_cache_ctx_len: ctx_len,
+        kv_cache_bytes,
+        estimated_ram_bytes: stats.total_tensor_bytes as u64 + kv_cache_bytes + 256 * 1024 * 1024,
+        inkling2: None,
+    })
 }
 
 fn collect_quant_counts(gguf: &GgufFile) -> Vec<QuantStat> {

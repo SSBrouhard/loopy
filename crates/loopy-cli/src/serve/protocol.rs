@@ -54,6 +54,7 @@ pub fn arch_name(arch: ModelArch) -> &'static str {
         ModelArch::Qwen4 => "qwen4exp",
         ModelArch::Gemma4 => "gemma4",
         ModelArch::Inkling2 => "inkling2",
+        ModelArch::Glimmer => "glimmer",
     }
 }
 
@@ -610,6 +611,23 @@ fn format_for_arch(
                 ReasoningEffort::XHigh => 1.0,
             };
             format_inkling2_chat_with_effort(&simple, effort)
+        }
+        ModelArch::Glimmer => {
+            let simple: Vec<ChatMessage> = messages
+                .iter()
+                .map(|m| ChatMessage::new(m.role, m.content.clone()))
+                .collect();
+            let strength = match opts.reasoning_effort {
+                ReasoningEffort::Off | ReasoningEffort::Low => 8,
+                ReasoningEffort::High => 256,
+                ReasoningEffort::XHigh => 512,
+            };
+            loopy_gguf::format_glimmer_chat_with(
+                &simple,
+                loopy_gguf::ChatFormatOptions::default(),
+                strength,
+                Some(&crate::glimmer::utc_date_today()),
+            )
         }
     }
 }

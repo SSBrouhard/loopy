@@ -1,6 +1,7 @@
 pub mod assistant;
 pub mod batch;
 pub mod gemma4;
+pub mod glimmer;
 pub mod inkling2;
 pub mod inkling2_batch;
 pub mod inkling2_dspark;
@@ -23,6 +24,9 @@ pub use batch::{
     MAX_BATCH_SEQS,
 };
 pub use gemma4::{EngineConfig, ForwardWindowOutput, Gemma4Engine, PrefillOutput, SamplingMode};
+pub use glimmer::{
+    draft_tree as glimmer_draft_tree, lookup_continuation as glimmer_lookup_continuation, CudaGlimmerEngine, GlimmerCudaOptions, GlimmerRunStats,
+};
 pub use inkling2::{CudaInkling2Engine, INKLING2_MAX_WINDOW};
 pub use inkling2_batch::{BatchInkling2Engine, INKLING2_MAX_BATCH_SEQS};
 pub use inkling2_dspark::{
