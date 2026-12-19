@@ -1,0 +1,395 @@
+===== STAGE qwen Fri Dec 18 08:14:35 UTC 2026
+env start 08:14:35: load={ 3.10 2.06 1.34 } swap=0.00M
+llama.cpp: version: 1.1.1-dev (build 13041, commit 56354d960)
+Model:     /Users/admin/.cache/loopy/models/Qwen4-35B-A3B-Uncensored-AD-IQ2_XS.gguf
+Assistant: /Users/admin/.cache/loopy/models/MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf (exists=True)
+  tokenized short_qa: 36 formatted tokens, 26 raw tokens
+  tokenized code_refactor: 571 formatted tokens, 561 raw tokens
+  tokenized long_context: 3029 formatted tokens, 3019 raw tokens
+  tokenized story_gen: 47 formatted tokens, 37 raw tokens
+Running llama-bench (-ngl 99 -fa on -r 5)...
+  pp128 :   266.40 tok/s (  480.69 ms)
+  pp512 :   318.06 tok/s ( 1609.88 ms)
+  pp2048:   427.34 tok/s ( 4792.50 ms)
+  tg128 :    42.67 tok/s ( 3000.14 ms)
+  tg256 :    42.61 tok/s ( 6007.70 ms)
+
+Starting llama-server mode=none...
+  [none n=128] short_qa      : ttft= 448.4ms pp=   82.2 tok/s tg= 42.38 tok/s (gen=128, acc= 0.0%) rss=12.76GB
+  [none n=128] code_refactor : ttft=1810.3ms pp=  316.1 tok/s tg= 42.97 tok/s (gen=128, acc= 0.0%) rss=12.76GB
+  [none n=128] long_context  : ttft=7627.6ms pp=  397.7 tok/s tg= 41.68 tok/s (gen=128, acc= 0.0%) rss=12.76GB
+  [none n=128] story_gen     : ttft= 278.6ms pp=  175.8 tok/s tg= 42.09 tok/s (gen=128, acc= 0.0%) rss=12.86GB
+
+Starting llama-server mode=ngram-simple...
+  [ngram-simple n=128] short_qa      : ttft= 396.0ms pp=   91.8 tok/s tg= 44.34 tok/s (gen=128, acc= 0.0%) rss=12.73GB
+  [ngram-simple n=128] code_refactor : ttft=1410.1ms pp=  406.0 tok/s tg= 36.55 tok/s (gen=128, acc= 7.3%) rss=12.73GB
+  [ngram-simple n=128] long_context  : ttft=6830.3ms pp=  444.2 tok/s tg= 43.57 tok/s (gen=128, acc= 0.0%) rss=13.19GB
+  [ngram-simple n=128] story_gen     : ttft= 238.6ms pp=  204.3 tok/s tg= 44.68 tok/s (gen=128, acc= 0.0%) rss=13.25GB
+
+Starting llama-server mode=draft-mtp...
+  [draft-mtp n=128] short_qa      : ttft= 482.5ms pp=   77.4 tok/s tg= 47.50 tok/s (gen=128, acc=43.9%) rss=13.26GB
+  [draft-mtp n=128] code_refactor : ttft=1532.8ms pp=  373.6 tok/s tg= 52.78 tok/s (gen=128, acc=52.4%) rss=13.26GB
+  [draft-mtp n=128] long_context  : ttft=7438.6ms pp=  407.8 tok/s tg= 48.97 tok/s (gen=128, acc=49.0%) rss=13.62GB
+  [draft-mtp n=128] story_gen     : ttft= 323.4ms pp=  176.0 tok/s tg= 36.59 tok/s (gen=128, acc=26.9%) rss=13.62GB
+
+Wrote bench/results/mac_m6/llama_qwen4_mac_baseline.json
+llama.cpp: version: 1.1.1-dev (build 13041, commit 56354d960)
+Model:     /Users/admin/.cache/loopy/models/Qwen4-35B-A3B-Uncensored-AD-IQ2_XS.gguf
+Assistant: /Users/admin/.cache/loopy/models/MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf (exists=True)
+
+Starting llama-server -np 8 -c 32768 for 3 round(s)...
+  [batch8 r=1] wall=27893.0ms agg_dec=80.54 tok/s agg_e2e_gen=36.71 tok/s sum_stream=96.59 tok/s mean_ttft=16708.7ms rss=13.67GB
+  [batch8 r=2] wall=28085.9ms agg_dec=88.03 tok/s agg_e2e_gen=36.46 tok/s sum_stream=103.20 tok/s mean_ttft=17755.9ms rss=13.88GB
+  [batch8 r=3] wall=26991.1ms agg_dec=60.95 tok/s agg_e2e_gen=37.94 tok/s sum_stream=93.65 tok/s mean_ttft=15202.1ms rss=14.13GB
+
+Wrote bench/results/mac_m6/llama_qwen4_mac_baseline_batch8_ctx4096.json
+llama.cpp: version: 1.1.1-dev (build 13041, commit 56354d960)
+Model:     /Users/admin/.cache/loopy/models/Qwen4-35B-A3B-Uncensored-AD-IQ2_XS.gguf
+Assistant: /Users/admin/.cache/loopy/models/MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf (exists=True)
+
+Starting llama-server -np 16 -c 65536 for 3 round(s)...
+Traceback (most recent call last):
+  File "/Users/admin/loopy/bench/run_llama_baseline.py", line 297, in <module>
+    raise SystemExit(main())
+                     ~~~~^^
+  File "/Users/admin/loopy/bench/run_llama_baseline.py", line 110, in main
+    srv.warmup()
+    ~~~~~~~~~~^^
+  File "/Users/admin/loopy/bench/llama_runner.py", line 404, in warmup
+    self.complete("Hello", max_tokens=4, temp=0.0)
+    ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/admin/loopy/bench/llama_runner.py", line 423, in complete
+    res = self._complete_raw(prompt, max_tokens=max_tokens, temp=temp, seed=seed)
+  File "/Users/admin/loopy/bench/llama_runner.py", line 503, in _complete_raw
+    with self._post_json("/completion", non_stream) as resp2:
+         ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/admin/loopy/bench/llama_runner.py", line 414, in _post_json
+    return urllib.request.urlopen(req, timeout=600.0)
+           ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.15/3.15.0/Frameworks/Python.framework/Versions/3.15/lib/python3.15/urllib/request.py", line 187, in urlopen
+    return opener.open(url, data, timeout)
+           ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.15/3.15.0/Frameworks/Python.framework/Versions/3.15/lib/python3.15/urllib/request.py", line 495, in open
+    response = meth(req, response)
+  File "/opt/homebrew/Cellar/python@3.15/3.15.0/Frameworks/Python.framework/Versions/3.15/lib/python3.15/urllib/request.py", line 604, in http_response
+    response = self.parent.error(
+        'http', request, response, code, msg, hdrs)
+  File "/opt/homebrew/Cellar/python@3.15/3.15.0/Frameworks/Python.framework/Versions/3.15/lib/python3.15/urllib/request.py", line 533, in error
+    return self._call_chain(*args)
+           ~~~~~~~~~~~~~~~~^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.15/3.15.0/Frameworks/Python.framework/Versions/3.15/lib/python3.15/urllib/request.py", line 466, in _call_chain
+    result = func(*args)
+  File "/opt/homebrew/Cellar/python@3.15/3.15.0/Frameworks/Python.framework/Versions/3.15/lib/python3.15/urllib/request.py", line 613, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 500: Internal Server Error
+Traceback (most recent call last):
+  File "/Users/admin/loopy/bench/compare.py", line 1430, in <module>
+    raise SystemExit(main())
+                     ~~~~^^
+  File "/Users/admin/loopy/bench/compare.py", line 1231, in main
+    with open(path_s, "r", encoding="utf-8") as f:
+         ~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+FileNotFoundError: [Errno 2] No such file or directory: 'bench/results/mac_m6/llama_qwen4_mac_baseline_batch16_ctx4096.json'
+qwen compare exit 1
+env end 08:20:15: load={ 1.59 1.85 1.46 } swap=347.25M
+===== STAGE inkling Fri Dec 18 08:20:15 UTC 2026
+env start 08:20:15: load={ 1.62 1.86 1.46 } swap=347.25M
+env start: wired=14336 MiB, load={ 1.62 1.86 1.46 }, swap=total = 2048.00M  used = 331.25M  free = 1716.75M  (encrypted)
+llama.cpp: version: 1.1.1-dev (build 13041, commit 56354d960)
+Model:     /Users/admin/.cache/loopy/models/Inkling-2-Mini-UD-IQ3_XXS.gguf
+Assistant: /Users/admin/.cache/loopy/models/MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf (exists=True)
+  tokenized short_qa: 40 formatted tokens, 76 raw tokens
+  tokenized code_refactor: 736 formatted tokens, 772 raw tokens
+  tokenized long_context: 3055 formatted tokens, 3091 raw tokens
+  tokenized story_gen: 58 formatted tokens, 94 raw tokens
+Running llama-bench (-ngl 99 -fa on -r 5)...
+  pp128 :   209.15 tok/s (  612.05 ms)
+  pp512 :   238.73 tok/s ( 2144.79 ms)
+  pp2048:   211.51 tok/s ( 9682.87 ms)
+  tg128 :    14.06 tok/s ( 9104.78 ms)
+  tg256 :    13.91 tok/s (18413.85 ms)
+
+Starting llama-server mode=none...
+Traceback (most recent call last):
+  File "/Users/admin/loopy/bench/run_llama_baseline.py", line 297, in <module>
+    raise SystemExit(main())
+                     ~~~~^^
+  File "/Users/admin/loopy/bench/run_llama_baseline.py", line 218, in main
+    srv.warmup()
+    ~~~~~~~~~~^^
+  File "/Users/admin/loopy/bench/llama_runner.py", line 404, in warmup
+    self.complete("Hello", max_tokens=4, temp=0.0)
+    ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/admin/loopy/bench/llama_runner.py", line 423, in complete
+    res = self._complete_raw(prompt, max_tokens=max_tokens, temp=temp, seed=seed)
+  File "/Users/admin/loopy/bench/llama_runner.py", line 503, in _complete_raw
+    with self._post_json("/completion", non_stream) as resp2:
+         ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/admin/loopy/bench/llama_runner.py", line 414, in _post_json
+    return urllib.request.urlopen(req, timeout=600.0)
+           ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.15/3.15.0/Frameworks/Python.framework/Versions/3.15/lib/python3.15/urllib/request.py", line 187, in urlopen
+    return opener.open(url, data, timeout)
+           ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.15/3.15.0/Frameworks/Python.framework/Versions/3.15/lib/python3.15/urllib/request.py", line 495, in open
+    response = meth(req, response)
+  File "/opt/homebrew/Cellar/python@3.15/3.15.0/Frameworks/Python.framework/Versions/3.15/lib/python3.15/urllib/request.py", line 604, in http_response
+    response = self.parent.error(
+        'http', request, response, code, msg, hdrs)
+  File "/opt/homebrew/Cellar/python@3.15/3.15.0/Frameworks/Python.framework/Versions/3.15/lib/python3.15/urllib/request.py", line 533, in error
+    return self._call_chain(*args)
+           ~~~~~~~~~~~~~~~~^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.15/3.15.0/Frameworks/Python.framework/Versions/3.15/lib/python3.15/urllib/request.py", line 466, in _call_chain
+    result = func(*args)
+  File "/opt/homebrew/Cellar/python@3.15/3.15.0/Frameworks/Python.framework/Versions/3.15/lib/python3.15/urllib/request.py", line 613, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 500: Internal Server Error
+single_rc=1 load={ 9.17 5.55 3.09 } swap=total = 2048.00M  used = 315.25M  free = 1732.75M  (encrypted)
+llama.cpp: version: 1.1.1-dev (build 13041, commit 56354d960)
+Model:     /Users/admin/.cache/loopy/models/Inkling-2-Mini-UD-IQ3_XXS.gguf
+Assistant: /Users/admin/.cache/loopy/models/MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf (exists=True)
+
+Starting llama-server -np 8 -c 32768 for 3 round(s)...
+Traceback (most recent call last):
+  File "/Users/admin/loopy/bench/run_llama_baseline.py", line 297, in <module>
+    raise SystemExit(main())
+                     ~~~~^^
+  File "/Users/admin/loopy/bench/run_llama_baseline.py", line 110, in main
+    srv.warmup()
+    ~~~~~~~~~~^^
+  File "/Users/admin/loopy/bench/llama_runner.py", line 404, in warmup
+    self.complete("Hello", max_tokens=4, temp=0.0)
+    ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/admin/loopy/bench/llama_runner.py", line 423, in complete
+    res = self._complete_raw(prompt, max_tokens=max_tokens, temp=temp, seed=seed)
+  File "/Users/admin/loopy/bench/llama_runner.py", line 503, in _complete_raw
+    with self._post_json("/completion", non_stream) as resp2:
+         ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/admin/loopy/bench/llama_runner.py", line 414, in _post_json
+    return urllib.request.urlopen(req, timeout=600.0)
+           ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.15/3.15.0/Frameworks/Python.framework/Versions/3.15/lib/python3.15/urllib/request.py", line 187, in urlopen
+    return opener.open(url, data, timeout)
+           ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.15/3.15.0/Frameworks/Python.framework/Versions/3.15/lib/python3.15/urllib/request.py", line 495, in open
+    response = meth(req, response)
+  File "/opt/homebrew/Cellar/python@3.15/3.15.0/Frameworks/Python.framework/Versions/3.15/lib/python3.15/urllib/request.py", line 604, in http_response
+    response = self.parent.error(
+        'http', request, response, code, msg, hdrs)
+  File "/opt/homebrew/Cellar/python@3.15/3.15.0/Frameworks/Python.framework/Versions/3.15/lib/python3.15/urllib/request.py", line 533, in error
+    return self._call_chain(*args)
+           ~~~~~~~~~~~~~~~~^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.15/3.15.0/Frameworks/Python.framework/Versions/3.15/lib/python3.15/urllib/request.py", line 466, in _call_chain
+    result = func(*args)
+  File "/opt/homebrew/Cellar/python@3.15/3.15.0/Frameworks/Python.framework/Versions/3.15/lib/python3.15/urllib/request.py", line 613, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 500: Internal Server Error
+batch8_rc=1 load={ 7.51 5.36 3.07 } swap=total = 2048.00M  used = 315.25M  free = 1732.75M  (encrypted)
+llama.cpp: version: 1.1.1-dev (build 13041, commit 56354d960)
+Model:     /Users/admin/.cache/loopy/models/Inkling-2-Mini-UD-IQ3_XXS.gguf
+Assistant: /Users/admin/.cache/loopy/models/MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf (exists=True)
+
+Starting llama-server -np 16 -c 65536 for 3 round(s)...
+Traceback (most recent call last):
+  File "/Users/admin/loopy/bench/run_llama_baseline.py", line 297, in <module>
+    raise SystemExit(main())
+                     ~~~~^^
+  File "/Users/admin/loopy/bench/run_llama_baseline.py", line 110, in main
+    srv.warmup()
+    ~~~~~~~~~~^^
+  File "/Users/admin/loopy/bench/llama_runner.py", line 404, in warmup
+    self.complete("Hello", max_tokens=4, temp=0.0)
+    ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/admin/loopy/bench/llama_runner.py", line 423, in complete
+    res = self._complete_raw(prompt, max_tokens=max_tokens, temp=temp, seed=seed)
+  File "/Users/admin/loopy/bench/llama_runner.py", line 503, in _complete_raw
+    with self._post_json("/completion", non_stream) as resp2:
+         ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/admin/loopy/bench/llama_runner.py", line 414, in _post_json
+    return urllib.request.urlopen(req, timeout=600.0)
+           ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.15/3.15.0/Frameworks/Python.framework/Versions/3.15/lib/python3.15/urllib/request.py", line 187, in urlopen
+    return opener.open(url, data, timeout)
+           ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.15/3.15.0/Frameworks/Python.framework/Versions/3.15/lib/python3.15/urllib/request.py", line 495, in open
+    response = meth(req, response)
+  File "/opt/homebrew/Cellar/python@3.15/3.15.0/Frameworks/Python.framework/Versions/3.15/lib/python3.15/urllib/request.py", line 604, in http_response
+    response = self.parent.error(
+        'http', request, response, code, msg, hdrs)
+  File "/opt/homebrew/Cellar/python@3.15/3.15.0/Frameworks/Python.framework/Versions/3.15/lib/python3.15/urllib/request.py", line 533, in error
+    return self._call_chain(*args)
+           ~~~~~~~~~~~~~~~~^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.15/3.15.0/Frameworks/Python.framework/Versions/3.15/lib/python3.15/urllib/request.py", line 466, in _call_chain
+    result = func(*args)
+  File "/opt/homebrew/Cellar/python@3.15/3.15.0/Frameworks/Python.framework/Versions/3.15/lib/python3.15/urllib/request.py", line 613, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 500: Internal Server Error
+batch16_rc=1 load={ 5.99 5.13 3.02 } swap=total = 2048.00M  used = 315.25M  free = 1732.75M  (encrypted)
+env end: wired=14336 MiB, load={ 5.99 5.13 3.02 }, swap=total = 2048.00M  used = 315.25M  free = 1732.75M  (encrypted)
+Traceback (most recent call last):
+  File "/Users/admin/loopy/bench/compare.py", line 1430, in <module>
+    raise SystemExit(main())
+                     ~~~~^^
+  File "/Users/admin/loopy/bench/compare.py", line 1226, in main
+    with open(args.llama_stored_json, "r", encoding="utf-8") as f:
+         ~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+FileNotFoundError: [Errno 2] No such file or directory: 'bench/results/mac_m6/llama_inkling2_mac_baseline.json'
+inkling compare exit 1
+Traceback (most recent call last):
+  File "/Users/admin/loopy/bench/compare.py", line 1430, in <module>
+    raise SystemExit(main())
+                     ~~~~^^
+  File "/Users/admin/loopy/bench/compare.py", line 1226, in main
+    with open(args.llama_stored_json, "r", encoding="utf-8") as f:
+         ~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+FileNotFoundError: [Errno 2] No such file or directory: 'bench/results/mac_m6/llama_inkling2_mac_baseline.json'
+inkling b16 exit 1
+env end 08:25:00: load={ 4.96 4.94 2.99 } swap=315.25M
+===== STAGE g26 Fri Dec 18 08:25:00 UTC 2026
+env start 08:25:00: load={ 4.96 4.94 2.99 } swap=315.25M
+env start: wired=14336 MiB, load={ 4.96 4.94 2.99 }, swap=total = 2048.00M  used = 315.25M  free = 1732.75M  (encrypted)
+llama.cpp: version: 1.1.1-dev (build 13041, commit 56354d960)
+Model:     /Users/admin/.cache/loopy/models/gemma-4-26B-A4B-it-UD-IQ3_XXS.gguf
+Assistant: /Users/admin/.cache/loopy/models/MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf (exists=True)
+  tokenized short_qa: 40 formatted tokens, 27 raw tokens
+  tokenized code_refactor: 638 formatted tokens, 625 raw tokens
+  tokenized long_context: 2049 formatted tokens, 2036 raw tokens
+  tokenized story_gen: 51 formatted tokens, 38 raw tokens
+Running llama-bench (-ngl 99 -fa on -r 5)...
+  pp128 :   454.57 tok/s (  281.60 ms)
+  pp512 :   575.92 tok/s (  889.02 ms)
+  pp2048:   546.34 tok/s ( 3748.61 ms)
+  tg128 :    48.29 tok/s ( 2650.92 ms)
+  tg256 :    48.59 tok/s ( 5268.68 ms)
+
+Starting llama-server mode=none...
+  [none n=128] short_qa      : ttft= 376.8ms pp=  106.4 tok/s tg= 47.77 tok/s (gen=128, acc= 0.0%) rss=12.04GB
+  [none n=128] code_refactor : ttft=1281.5ms pp=  498.2 tok/s tg= 45.99 tok/s (gen=128, acc= 0.0%) rss=12.06GB
+  [none n=128] long_context  : ttft=3823.6ms pp=  536.3 tok/s tg= 44.53 tok/s (gen=128, acc= 0.0%) rss=12.06GB
+  [none n=128] story_gen     : ttft= 172.7ms pp=  296.2 tok/s tg= 48.02 tok/s (gen=128, acc= 0.0%) rss=12.06GB
+
+Starting llama-server mode=draft-mtp...
+  [draft-mtp n=128] short_qa      : ttft= 340.6ms pp=  117.6 tok/s tg= 65.21 tok/s (gen=128, acc=69.9%) rss=12.60GB
+  [draft-mtp n=128] code_refactor : ttft=1262.3ms pp=  505.9 tok/s tg= 62.38 tok/s (gen=128, acc=71.7%) rss=12.62GB
+  [draft-mtp n=128] long_context  : ttft=3814.3ms pp=  537.6 tok/s tg= 62.09 tok/s (gen=128, acc=75.9%) rss=12.62GB
+  [draft-mtp n=128] story_gen     : ttft= 172.4ms pp=  296.7 tok/s tg= 50.37 tok/s (gen=128, acc=45.9%) rss=12.62GB
+
+Wrote /Users/admin/loopy/bench/results/mac_m6/llama_gemma4_26b_a4b_mac_baseline.json
+single_rc=0 load={ 1.70 3.74 2.75 } swap=total = 2048.00M  used = 315.25M  free = 1732.75M  (encrypted)
+env end: wired=14336 MiB, load={ 1.70 3.74 2.75 }, swap=total = 2048.00M  used = 315.25M  free = 1732.75M  (encrypted)
+loopy command: ./target/release/loopy
+rounds=3, loopy_specs=['off', 'mtp'], llama_modes=['none', 'draft-mtp'], batch_sizes=[], q2_model=None
+
+=== [Main] Interleaved Round 1/3 ===
+  Running [Main] loopy:off...
+  Running [Main] loopy:mtp...
+
+=== [Main] Interleaved Round 2/3 ===
+Traceback (most recent call last):
+  File "/Users/admin/loopy/bench/compare.py", line 1430, in <module>
+    raise SystemExit(main())
+                     ~~~~^^
+  File "/Users/admin/loopy/bench/compare.py", line 1290, in main
+    main_res = run_single_stream_suite(
+        suite_name="Main",
+    ...<19 lines>...
+        llama_stored=llama_stored,
+    )
+  File "/Users/admin/loopy/bench/compare.py", line 478, in run_single_stream_suite
+    o_res = run_loopy_bench(
+        loopy_cmd=loopy_cmd,
+    ...<11 lines>...
+        draft_shortlist=draft_shortlist,
+    )
+  File "/Users/admin/loopy/bench/compare.py", line 116, in run_loopy_bench
+    raise RuntimeError(
+    ...<2 lines>...
+    )
+RuntimeError: loopy bench failed (rc=1): ./target/release/loopy bench --model /Users/admin/.cache/loopy/models/gemma-4-26B-A4B-it-UD-IQ3_XXS.gguf --prompts-json bench/prompts.json --spec off --max-tokens 128 --json --skip-prompts
+stderr:
+[loopy] residency sets unavailable (Metal residency set creation failed: The operation couldn’t be completed. (__objc2.missingError error 0.)), running without
+Error: metal error: Metal command buffer execution failed (status=5): Caused GPU Timeout Error (00000002:kIOGPUCommandBufferCallbackErrorTimeout)
+
+Caused by:
+    Metal command buffer execution failed (status=5): Caused GPU Timeout Error (00000002:kIOGPUCommandBufferCallbackErrorTimeout)
+
+stdout:
+
+g26 compare exit 1
+env end 08:28:27: load={ 1.56 3.08 2.60 } swap=315.25M
+===== STAGE g31 Fri Dec 18 08:28:27 UTC 2026
+env start 08:28:27: load={ 1.56 3.08 2.60 } swap=315.25M
+env start: wired=14336 MiB, load={ 1.56 3.08 2.60 }, swap=total = 2048.00M  used = 315.25M  free = 1732.75M  (encrypted)
+llama.cpp: version: 1.1.1-dev (build 13041, commit 56354d960)
+Model:     /Users/admin/.cache/loopy/models/gemma-4-31B-it-UD-IQ3_XXS.gguf
+Assistant: /Users/admin/.cache/loopy/models/MTP/mtp-gemma-4-31B-it-Q8_0.gguf (exists=True)
+  tokenized short_qa: 40 formatted tokens, 27 raw tokens
+  tokenized code_refactor: 638 formatted tokens, 625 raw tokens
+  tokenized long_context: 2049 formatted tokens, 2036 raw tokens
+  tokenized story_gen: 51 formatted tokens, 38 raw tokens
+Running llama-bench (-ngl 99 -fa on -r 5)...
+  pp128 :    68.65 tok/s ( 1864.70 ms)
+  pp512 :    71.72 tok/s ( 7138.71 ms)
+  pp2048:    69.53 tok/s (29455.60 ms)
+  tg128 :    11.24 tok/s (11389.04 ms)
+  tg256 :    11.31 tok/s (22630.34 ms)
+
+Starting llama-server mode=none...
+  [none n=128] short_qa      : ttft=1092.2ms pp=   36.6 tok/s tg= 11.27 tok/s (gen=128, acc= 0.0%) rss=13.66GB
+  [none n=128] code_refactor : ttft=9196.5ms pp=   69.4 tok/s tg= 10.58 tok/s (gen=128, acc= 0.0%) rss=13.69GB
+  [none n=128] long_context  : ttft=30289.4ms pp=   67.7 tok/s tg= 10.49 tok/s (gen=128, acc= 0.0%) rss=13.69GB
+  [none n=128] story_gen     : ttft= 888.2ms pp=   57.5 tok/s tg= 11.28 tok/s (gen=128, acc= 0.0%) rss=13.69GB
+
+Starting llama-server mode=draft-mtp...
+  [draft-mtp n=128] short_qa      : ttft=1061.0ms pp=   37.8 tok/s tg= 19.11 tok/s (gen=128, acc=65.1%) rss=14.22GB
+  [draft-mtp n=128] code_refactor : ttft=9192.7ms pp=   69.5 tok/s tg= 18.37 tok/s (gen=128, acc=70.5%) rss=14.22GB
+  [draft-mtp n=128] long_context  : ttft=30338.8ms pp=   67.6 tok/s tg= 18.95 tok/s (gen=128, acc=75.0%) rss=14.22GB
+  [draft-mtp n=128] story_gen     : ttft= 886.7ms pp=   57.6 tok/s tg= 15.66 tok/s (gen=128, acc=47.4%) rss=14.22GB
+
+Wrote /Users/admin/loopy/bench/results/mac_m6/llama_gemma4_31b_mac_baseline.json
+single_rc=0 load={ 1.21 1.44 1.85 } swap=total = 1024.00M  used = 282.25M  free = 741.75M  (encrypted)
+env end: wired=14336 MiB, load={ 1.21 1.44 1.85 }, swap=total = 1024.00M  used = 282.25M  free = 741.75M  (encrypted)
+loopy command: ./target/release/loopy
+rounds=3, loopy_specs=['off', 'mtp'], llama_modes=['none', 'draft-mtp'], batch_sizes=[], q2_model=None
+
+=== [Main] Interleaved Round 1/3 ===
+Traceback (most recent call last):
+  File "/Users/admin/loopy/bench/compare.py", line 1430, in <module>
+    raise SystemExit(main())
+                     ~~~~^^
+  File "/Users/admin/loopy/bench/compare.py", line 1290, in main
+    main_res = run_single_stream_suite(
+        suite_name="Main",
+    ...<19 lines>...
+        llama_stored=llama_stored,
+    )
+  File "/Users/admin/loopy/bench/compare.py", line 478, in run_single_stream_suite
+    o_res = run_loopy_bench(
+        loopy_cmd=loopy_cmd,
+    ...<11 lines>...
+        draft_shortlist=draft_shortlist,
+    )
+  File "/Users/admin/loopy/bench/compare.py", line 116, in run_loopy_bench
+    raise RuntimeError(
+    ...<2 lines>...
+    )
+RuntimeError: loopy bench failed (rc=1): ./target/release/loopy bench --model /Users/admin/.cache/loopy/models/gemma-4-31B-it-UD-IQ3_XXS.gguf --prompts-json bench/prompts.json --spec off --max-tokens 128 --json --skip-prompts
+stderr:
+[loopy] residency sets unavailable (Metal residency set creation failed: The operation couldn’t be completed. (__objc2.missingError error 0.)), running without
+Error: metal error: Metal command buffer execution failed (status=5): Caused GPU Timeout Error (00000002:kIOGPUCommandBufferCallbackErrorTimeout)
+
+Caused by:
+    Metal command buffer execution failed (status=5): Caused GPU Timeout Error (00000002:kIOGPUCommandBufferCallbackErrorTimeout)
+
+stdout:
+
+g31 compare exit 1
+env end 08:38:19: load={ 1.01 1.38 1.82 } swap=282.25M
+===== STAGE mlx Fri Dec 18 08:38:19 UTC 2026
+BUILD DONE 11.833 GB
+kernel tests exit 0
+fast b8 exit 0
+fast b16 exit 0
+dspark exit 0
+MLX_DONE
+M6_ALL_DONE

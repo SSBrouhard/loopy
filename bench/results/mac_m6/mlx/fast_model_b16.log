@@ -1,0 +1,7 @@
+wired idle: 1.13 GiB
+Loaded FastInkling2Model in 5.33s | active=11.278 GB | wired=1.76 GiB
+short         : prefill=  67.5 tok/s  decode=40.59 tok/s  peak_mlx=11.95 GB  wired=11.90 GiB
+pp512_s256    : prefill= 302.7 tok/s  decode=39.43 tok/s  peak_mlx=12.14 GB  wired=11.67 GiB
+pp2048_s256   : prefill= 298.2 tok/s  decode=37.72 tok/s  peak_mlx=12.15 GB  wired=11.67 GiB
+pp2048_s512   : prefill= 271.3 tok/s  decode=33.84 tok/s  peak_mlx=12.43 GB  wired=11.67 GiB
+batch=16 decode:  148.0 agg tok/s ( 9.25 per-user)  peak_mlx=13.20 GB  wired=12.55 GiB

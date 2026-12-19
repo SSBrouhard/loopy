@@ -1,0 +1,179 @@
+[
+  {
+    "model": "Qwen4-35B-A3B IQ2_XS",
+    "metric": "MTP decode, 4-prompt mean",
+    "m4": 73.80916925682244,
+    "m6": null,
+    "vs_llama_m4": null,
+    "vs_llama_m6": null
+  },
+  {
+    "model": "Inkling 2 Mini UD-IQ3_XXS",
+    "metric": "DSpark decode, 4-prompt mean",
+    "m4": 39.75364682973898,
+    "m6": null,
+    "vs_llama_m4": null,
+    "vs_llama_m6": null
+  },
+  {
+    "model": "Gemma 4 26B-A4B UD-IQ3_XXS",
+    "metric": "MTP decode, 4-prompt mean",
+    "m4": 82.7879576330337,
+    "m6": 76.9816256853433,
+    "vs_llama_m4": 1.3624111314450396,
+    "vs_llama_m6": 1.2827826459378329
+  },
+  {
+    "model": "Gemma 4 26B-A4B UD-IQ3_XXS",
+    "metric": "tg128",
+    "m4": 64.65911206675325,
+    "m6": 47.88062834462298,
+    "vs_llama_m4": 1.1568498054610867,
+    "vs_llama_m6": 0.9902942579948041
+  },
+  {
+    "model": "Gemma 4 26B-A4B UD-IQ3_XXS",
+    "metric": "Prefill pp512",
+    "m4": 711.1686051419001,
+    "m6": 648.478313277307,
+    "vs_llama_m4": 1.0559703940195169,
+    "vs_llama_m6": 1.126595159695743
+  },
+  {
+    "model": "Gemma 4 31B UD-IQ3_XXS",
+    "metric": "MTP decode, 4-prompt mean",
+    "m4": 22.895536568141743,
+    "m6": null,
+    "vs_llama_m4": null,
+    "vs_llama_m6": null
+  },
+  {
+    "model": "llama.cpp on the same box (hardware reference)",
+    "metric": "Qwen4-35B-A3B, tg128",
+    "m4": 43.578959,
+    "m6": 42.665177,
+    "vs_llama_m4": null,
+    "vs_llama_m6": null
+  },
+  {
+    "model": "llama.cpp on the same box (hardware reference)",
+    "metric": "Qwen4-35B-A3B, pp512",
+    "m4": 316.014058,
+    "m6": 318.059149,
+    "vs_llama_m4": null,
+    "vs_llama_m6": null
+  },
+  {
+    "model": "llama.cpp on the same box (hardware reference)",
+    "metric": "Gemma 4 26B-A4B, tg128",
+    "m4": 55.881264,
+    "m6": 48.285791,
+    "vs_llama_m4": null,
+    "vs_llama_m6": null
+  },
+  {
+    "model": "llama.cpp on the same box (hardware reference)",
+    "metric": "Gemma 4 26B-A4B, pp512",
+    "m4": 672.995388,
+    "m6": 575.923241,
+    "vs_llama_m4": null,
+    "vs_llama_m6": null
+  },
+  {
+    "model": "llama.cpp on the same box (hardware reference)",
+    "metric": "Gemma 4 31B, tg128",
+    "m4": 10.205013,
+    "m6": 11.239169,
+    "vs_llama_m4": null,
+    "vs_llama_m6": null
+  },
+  {
+    "model": "llama.cpp on the same box (hardware reference)",
+    "metric": "Gemma 4 31B, pp512",
+    "m4": 87.12934,
+    "m6": 71.721664,
+    "vs_llama_m4": null,
+    "vs_llama_m6": null
+  },
+  {
+    "model": "Inkling 2 Mini Base 3-bit MLX",
+    "metric": "Stock mlx_lm decode, short",
+    "m4": 20.55,
+    "m6": 31.17,
+    "vs_llama_m4": null,
+    "vs_llama_m6": null,
+    "baseline": "stock mlx_lm"
+  },
+  {
+    "model": "Inkling 2 Mini Base 3-bit MLX",
+    "metric": "Plain decode, short",
+    "m4": 58.1,
+    "m6": 40.5,
+    "vs_llama_m4": 2.827250608272506,
+    "vs_llama_m6": 1.2993262752646775,
+    "baseline": "stock mlx_lm"
+  },
+  {
+    "model": "Inkling 2 Mini Base 3-bit MLX",
+    "metric": "DSpark, factual",
+    "m4": 66.2,
+    "m6": 48.94,
+    "vs_llama_m4": 3.221411192214112,
+    "vs_llama_m6": 1.5700994546037856,
+    "baseline": "stock mlx_lm"
+  },
+  {
+    "model": "Inkling 2 Mini Base 3-bit MLX",
+    "metric": "DSpark, prose",
+    "m4": 60.2,
+    "m6": 51.52,
+    "vs_llama_m4": 2.929440389294404,
+    "vs_llama_m6": 1.6528713506576838,
+    "baseline": "stock mlx_lm"
+  },
+  {
+    "model": "Inkling 2 Mini Base 3-bit MLX",
+    "metric": "DSpark, Python code",
+    "m4": 75.8,
+    "m6": 55.39,
+    "vs_llama_m4": 3.6885644768856447,
+    "vs_llama_m6": 1.7770291947385306,
+    "baseline": "stock mlx_lm"
+  },
+  {
+    "model": "Inkling 2 Mini Base 3-bit MLX",
+    "metric": "DSpark, RAG copy",
+    "m4": 102.8,
+    "m6": 91.69,
+    "vs_llama_m4": 5.002433090024331,
+    "vs_llama_m6": 2.941610522938723,
+    "baseline": "stock mlx_lm"
+  },
+  {
+    "model": "Inkling 2 Mini Base 3-bit MLX",
+    "metric": "Prefill pp512",
+    "m4": 364.0,
+    "m6": 304.4,
+    "vs_llama_m4": 1.2771929824561403,
+    "vs_llama_m6": 1.1085214857975234,
+    "baseline": "stock mlx_lm"
+  },
+  {
+    "model": "Inkling 2 Mini Base 3-bit MLX",
+    "metric": "8 users, aggregate",
+    "m4": 136.6,
+    "m6": 115.2,
+    "vs_llama_m4": null,
+    "vs_llama_m6": null,
+    "baseline": "stock mlx_lm"
+  },
+  {
+    "model": "Inkling 2 Mini Base 3-bit MLX",
+    "metric": "16 users, aggregate",
+    "m4": 149.1,
+    "m6": 148.0,
+    "vs_llama_m4": null,
+    "vs_llama_m6": null,
+    "baseline": "stock mlx_lm"
+  }
+]

@@ -1,0 +1,326 @@
+=== diag inkling np=1 ctx=8192
+{"index":0,"content":",\n\nI am","tokens":[],"id_slot":0,"stop":true,"model":"/Users/admin/.cache/loopy/models/Inkling-2-Mini-UD-IQ3_XXS.gguf","tokens_predicted":4,"tokens_evaluated":1,"generation_settings":{"seed":4294967295,"temperature":0.0,"dynatemp_range":0.0,"dynatemp_exponent":1.0,"top_k":0,"top_p":1.0,"min_p":0.0,"top_n_sigma":-1.0,"xtc_probability":0.0,"xtc_threshold":0.10000000149011612,"typical_p":1.0,"repeat_last_n":64,"repeat_penalty":1.0,"presence_penalty":0.0,"frequency_penalty":0.0,"dry_multiplier":0.0,"dry_base":1.75,"dry_allowed_length":2,"dry_penalty_last_n":64,"dry_sequence
+=== diag qwen16 np=16 ctx=65536
+{"error":{"code":500,"message":"Compute error.","type":"server_error"}}
+0.00.182.024 W common_fit_params: failed to fit params to free device memory: n_gpu_layers already set by user to 99, abort
+0.24.877.998 E ggml_metal_synchronize: error: command buffer 0 failed with status 5
+0.24.878.012 E error: Caused GPU Timeout Error (00000002:kIOGPUCommandBufferCallbackErrorTimeout)
+0.24.898.557 E ggml_metal_graph_compute: backend is in error state from a previous command buffer failure - recreate the backend to recover
+0.24.898.561 E graph_compute: ggml_backend_sched_graph_compute_async failed with error -1
+0.24.898.619 E process_ubatch: failed to compute graph, compute status: -1
+0.24.898.628 E cmn  common_conte: llama_process() failed: -3
+0.25.734.124 E ggml_metal_graph_compute: backend is in error state from a previous command buffer failure - recreate the backend to recover
+0.25.734.128 E graph_compute: ggml_backend_sched_graph_compute_async failed with error -1
+0.25.734.158 E process_ubatch: failed to compute graph, compute status: -1
+0.25.734.180 E srv        decode: Compute error. off = 0, n_batch = 2048, ret = -3
+0.25.734.188 E srv    send_error: task id = 0, error: Compute error.
+0.25.734.633 E srv  update_slots: decode() failed: Compute error.
+===== REDO qwen Fri Dec 18 09:20:53 UTC 2026
+loopy command: /Users/admin/loopy_retry.sh
+rounds=3, loopy_specs=['off', 'mtp', 'auto'], llama_modes=['none', 'ngram-simple', 'draft-mtp'], batch_sizes=[8, 16], q2_model=None
+
+=== [Main] Interleaved Round 1/3 ===
+Traceback (most recent call last):
+  File "/Users/admin/loopy/bench/compare.py", line 1430, in <module>
+    raise SystemExit(main())
+                     ~~~~^^
+  File "/Users/admin/loopy/bench/compare.py", line 1290, in main
+    main_res = run_single_stream_suite(
+        suite_name="Main",
+    ...<19 lines>...
+        llama_stored=llama_stored,
+    )
+  File "/Users/admin/loopy/bench/compare.py", line 478, in run_single_stream_suite
+    o_res = run_loopy_bench(
+        loopy_cmd=loopy_cmd,
+    ...<11 lines>...
+        draft_shortlist=draft_shortlist,
+    )
+  File "/Users/admin/loopy/bench/compare.py", line 116, in run_loopy_bench
+    raise RuntimeError(
+    ...<2 lines>...
+    )
+RuntimeError: loopy bench failed (rc=1): /Users/admin/loopy_retry.sh bench --model /Users/admin/.cache/loopy/models/Qwen4-35B-A3B-Uncensored-AD-IQ2_XS.gguf --prompts-json bench/prompts_qwen4.json --spec off --max-tokens 128 --json --skip-prompts
+stderr:
+Error: metal error: Metal command buffer execution failed (status=5): Caused GPU Timeout Error (00000002:kIOGPUCommandBufferCallbackErrorTimeout)
+
+Caused by:
+    Metal command buffer execution failed (status=5): Caused GPU Timeout Error (00000002:kIOGPUCommandBufferCallbackErrorTimeout)
+
+stdout:
+
+qwen compare exit 1
+===== REDO inkling Fri Dec 18 09:24:05 UTC 2026
+env start: wired=14336 MiB, load={ 1.49 1.31 1.46 }, swap=total = 1024.00M  used = 218.25M  free = 805.75M  (encrypted)
+llama.cpp: version: 1.1.1-dev (build 13041, commit 56354d960)
+Model:     /Users/admin/.cache/loopy/models/Inkling-2-Mini-UD-IQ3_XXS.gguf
+Assistant: /Users/admin/.cache/loopy/models/MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf (exists=True)
+  tokenized short_qa: 40 formatted tokens, 76 raw tokens
+  tokenized code_refactor: 736 formatted tokens, 772 raw tokens
+  tokenized long_context: 3055 formatted tokens, 3091 raw tokens
+  tokenized story_gen: 58 formatted tokens, 94 raw tokens
+Running llama-bench (-ngl 99 -fa on -r 5)...
+  pp128 :   209.14 tok/s (  612.07 ms)
+  pp512 :   239.34 tok/s ( 2139.28 ms)
+  pp2048:   212.03 tok/s ( 9659.24 ms)
+  tg128 :    13.91 tok/s ( 9213.17 ms)
+  tg256 :    13.77 tok/s (18596.17 ms)
+
+Starting llama-server mode=none...
+Traceback (most recent call last):
+  File "/Users/admin/loopy/bench/run_llama_baseline.py", line 297, in <module>
+    raise SystemExit(main())
+                     ~~~~^^
+  File "/Users/admin/loopy/bench/run_llama_baseline.py", line 218, in main
+    srv.warmup()
+    ~~~~~~~~~~^^
+  File "/Users/admin/loopy/bench/llama_runner.py", line 404, in warmup
+    self.complete("Hello", max_tokens=4, temp=0.0)
+    ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/admin/loopy/bench/llama_runner.py", line 423, in complete
+    res = self._complete_raw(prompt, max_tokens=max_tokens, temp=temp, seed=seed)
+  File "/Users/admin/loopy/bench/llama_runner.py", line 503, in _complete_raw
+    with self._post_json("/completion", non_stream) as resp2:
+         ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/admin/loopy/bench/llama_runner.py", line 414, in _post_json
+    return urllib.request.urlopen(req, timeout=600.0)
+           ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.15/3.15.0/Frameworks/Python.framework/Versions/3.15/lib/python3.15/urllib/request.py", line 187, in urlopen
+    return opener.open(url, data, timeout)
+           ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.15/3.15.0/Frameworks/Python.framework/Versions/3.15/lib/python3.15/urllib/request.py", line 495, in open
+    response = meth(req, response)
+  File "/opt/homebrew/Cellar/python@3.15/3.15.0/Frameworks/Python.framework/Versions/3.15/lib/python3.15/urllib/request.py", line 604, in http_response
+    response = self.parent.error(
+        'http', request, response, code, msg, hdrs)
+  File "/opt/homebrew/Cellar/python@3.15/3.15.0/Frameworks/Python.framework/Versions/3.15/lib/python3.15/urllib/request.py", line 533, in error
+    return self._call_chain(*args)
+           ~~~~~~~~~~~~~~~~^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.15/3.15.0/Frameworks/Python.framework/Versions/3.15/lib/python3.15/urllib/request.py", line 466, in _call_chain
+    result = func(*args)
+  File "/opt/homebrew/Cellar/python@3.15/3.15.0/Frameworks/Python.framework/Versions/3.15/lib/python3.15/urllib/request.py", line 613, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 500: Internal Server Error
+single_rc=1 load={ 7.02 4.98 3.05 } swap=total = 1024.00M  used = 218.25M  free = 805.75M  (encrypted)
+llama.cpp: version: 1.1.1-dev (build 13041, commit 56354d960)
+Model:     /Users/admin/.cache/loopy/models/Inkling-2-Mini-UD-IQ3_XXS.gguf
+Assistant: /Users/admin/.cache/loopy/models/MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf (exists=True)
+
+Starting llama-server -np 8 -c 32768 for 3 round(s)...
+Traceback (most recent call last):
+  File "/Users/admin/loopy/bench/run_llama_baseline.py", line 297, in <module>
+    raise SystemExit(main())
+                     ~~~~^^
+  File "/Users/admin/loopy/bench/run_llama_baseline.py", line 110, in main
+    srv.warmup()
+    ~~~~~~~~~~^^
+  File "/Users/admin/loopy/bench/llama_runner.py", line 404, in warmup
+    self.complete("Hello", max_tokens=4, temp=0.0)
+    ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/admin/loopy/bench/llama_runner.py", line 423, in complete
+    res = self._complete_raw(prompt, max_tokens=max_tokens, temp=temp, seed=seed)
+  File "/Users/admin/loopy/bench/llama_runner.py", line 503, in _complete_raw
+    with self._post_json("/completion", non_stream) as resp2:
+         ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/admin/loopy/bench/llama_runner.py", line 414, in _post_json
+    return urllib.request.urlopen(req, timeout=600.0)
+           ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.15/3.15.0/Frameworks/Python.framework/Versions/3.15/lib/python3.15/urllib/request.py", line 187, in urlopen
+    return opener.open(url, data, timeout)
+           ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.15/3.15.0/Frameworks/Python.framework/Versions/3.15/lib/python3.15/urllib/request.py", line 495, in open
+    response = meth(req, response)
+  File "/opt/homebrew/Cellar/python@3.15/3.15.0/Frameworks/Python.framework/Versions/3.15/lib/python3.15/urllib/request.py", line 604, in http_response
+    response = self.parent.error(
+        'http', request, response, code, msg, hdrs)
+  File "/opt/homebrew/Cellar/python@3.15/3.15.0/Frameworks/Python.framework/Versions/3.15/lib/python3.15/urllib/request.py", line 533, in error
+    return self._call_chain(*args)
+           ~~~~~~~~~~~~~~~~^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.15/3.15.0/Frameworks/Python.framework/Versions/3.15/lib/python3.15/urllib/request.py", line 466, in _call_chain
+    result = func(*args)
+  File "/opt/homebrew/Cellar/python@3.15/3.15.0/Frameworks/Python.framework/Versions/3.15/lib/python3.15/urllib/request.py", line 613, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 500: Internal Server Error
+batch8_rc=1 load={ 5.62 4.77 3.00 } swap=total = 1024.00M  used = 218.25M  free = 805.75M  (encrypted)
+llama.cpp: version: 1.1.1-dev (build 13041, commit 56354d960)
+Model:     /Users/admin/.cache/loopy/models/Inkling-2-Mini-UD-IQ3_XXS.gguf
+Assistant: /Users/admin/.cache/loopy/models/MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf (exists=True)
+
+Starting llama-server -np 16 -c 65536 for 3 round(s)...
+Traceback (most recent call last):
+  File "/Users/admin/loopy/bench/run_llama_baseline.py", line 297, in <module>
+    raise SystemExit(main())
+                     ~~~~^^
+  File "/Users/admin/loopy/bench/run_llama_baseline.py", line 110, in main
+    srv.warmup()
+    ~~~~~~~~~~^^
+  File "/Users/admin/loopy/bench/llama_runner.py", line 404, in warmup
+    self.complete("Hello", max_tokens=4, temp=0.0)
+    ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/admin/loopy/bench/llama_runner.py", line 423, in complete
+    res = self._complete_raw(prompt, max_tokens=max_tokens, temp=temp, seed=seed)
+  File "/Users/admin/loopy/bench/llama_runner.py", line 503, in _complete_raw
+    with self._post_json("/completion", non_stream) as resp2:
+         ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/admin/loopy/bench/llama_runner.py", line 414, in _post_json
+    return urllib.request.urlopen(req, timeout=600.0)
+           ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.15/3.15.0/Frameworks/Python.framework/Versions/3.15/lib/python3.15/urllib/request.py", line 187, in urlopen
+    return opener.open(url, data, timeout)
+           ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.15/3.15.0/Frameworks/Python.framework/Versions/3.15/lib/python3.15/urllib/request.py", line 495, in open
+    response = meth(req, response)
+  File "/opt/homebrew/Cellar/python@3.15/3.15.0/Frameworks/Python.framework/Versions/3.15/lib/python3.15/urllib/request.py", line 604, in http_response
+    response = self.parent.error(
+        'http', request, response, code, msg, hdrs)
+  File "/opt/homebrew/Cellar/python@3.15/3.15.0/Frameworks/Python.framework/Versions/3.15/lib/python3.15/urllib/request.py", line 533, in error
+    return self._call_chain(*args)
+           ~~~~~~~~~~~~~~~~^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.15/3.15.0/Frameworks/Python.framework/Versions/3.15/lib/python3.15/urllib/request.py", line 466, in _call_chain
+    result = func(*args)
+  File "/opt/homebrew/Cellar/python@3.15/3.15.0/Frameworks/Python.framework/Versions/3.15/lib/python3.15/urllib/request.py", line 613, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 500: Internal Server Error
+batch16_rc=1 load={ 4.23 4.51 2.95 } swap=total = 1024.00M  used = 218.25M  free = 805.75M  (encrypted)
+env end: wired=14336 MiB, load={ 4.23 4.51 2.95 }, swap=total = 1024.00M  used = 218.25M  free = 805.75M  (encrypted)
+inkling: no llama.cpp baseline, loopy only
+loopy command: /Users/admin/loopy_retry.sh
+rounds=3, loopy_specs=['off', 'mtp'], llama_modes=[], batch_sizes=[8, 16], q2_model=None
+
+=== [Main] Interleaved Round 1/3 ===
+  Running [Main] loopy:off...
+  Running [Main] loopy:mtp...
+
+=== [Main] Interleaved Round 2/3 ===
+  Running [Main] loopy:off...
+  Running [Main] loopy:mtp...
+
+=== [Main] Interleaved Round 3/3 ===
+  Running [Main] loopy:off...
+  Running [Main] loopy:mtp...
+Traceback (most recent call last):
+  File "/Users/admin/loopy/bench/compare.py", line 1430, in <module>
+    raise SystemExit(main())
+                     ~~~~^^
+  File "/Users/admin/loopy/bench/compare.py", line 1290, in main
+    main_res = run_single_stream_suite(
+        suite_name="Main",
+    ...<19 lines>...
+        llama_stored=llama_stored,
+    )
+  File "/Users/admin/loopy/bench/compare.py", line 540, in run_single_stream_suite
+    o_res = run_loopy_bench(
+        loopy_cmd=loopy_cmd,
+    ...<11 lines>...
+        draft_shortlist=draft_shortlist,
+    )
+  File "/Users/admin/loopy/bench/compare.py", line 116, in run_loopy_bench
+    raise RuntimeError(
+    ...<2 lines>...
+    )
+RuntimeError: loopy bench failed (rc=1): /Users/admin/loopy_retry.sh bench --model /Users/admin/.cache/loopy/models/Inkling-2-Mini-UD-IQ3_XXS.gguf --prompts-json bench/prompts_inkling2.json --spec mtp --max-tokens 128 --json --assistant /Users/admin/.cache/loopy/models/dspark-Inkling-2-Mini-Q8_0.gguf --skip-synthetic
+stderr:
+Error: metal error: Metal command buffer execution failed (status=5): Caused GPU Timeout Error (00000002:kIOGPUCommandBufferCallbackErrorTimeout)
+
+Caused by:
+    Metal command buffer execution failed (status=5): Caused GPU Timeout Error (00000002:kIOGPUCommandBufferCallbackErrorTimeout)
+
+stdout:
+
+inkling compare exit 1
+===== REDO g26 Fri Dec 18 09:41:40 UTC 2026
+loopy command: /Users/admin/loopy_retry.sh
+rounds=3, loopy_specs=['off', 'mtp'], llama_modes=['none', 'draft-mtp'], batch_sizes=[], q2_model=None
+
+=== [Main] Interleaved Round 1/3 ===
+  Running [Main] loopy:off...
+  Running [Main] loopy:mtp...
+
+=== [Main] Interleaved Round 2/3 ===
+  Running [Main] loopy:off...
+  Running [Main] loopy:mtp...
+
+=== [Main] Interleaved Round 3/3 ===
+  Running [Main] loopy:off...
+  Running [Main] loopy:mtp...
+precision reference /Users/admin/loopy/bench/results/qwen4_f32_reference.json is for Qwen4-35B-A3B-Q4_K_M.gguf, not gemma-4-26B-A4B-it-UD-IQ3_XXS.gguf; skipping
+# loopy vs llama.cpp Benchmark Comparison
+
+- Timestamp (UTC): `2026-12-18T09:46:01.346537+00:00`
+- Model: `/Users/admin/.cache/loopy/models/gemma-4-26B-A4B-it-UD-IQ3_XXS.gguf`
+- Assistant MTP model: `/Users/admin/.cache/loopy/models/MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf`
+- Greedy parity reference: `bench/results/mac_m6/llama_gemma4_26b_a4b_mac_baseline.json`
+- Interleaved rounds: `3`
+- Max generated tokens per prompt: `128`
+- Draft length: `native defaults (loopy K_max=6, or 3 for MoE models with IQ-quantized experts; suffix=4; llama.cpp 3)`
+
+## Synthetic Throughput (Median Across Interleaved Rounds)
+
+| Case | llama.cpp tok/s | loopy tok/s | Speedup | llama.cpp ms | loopy ms | loopy GB/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pp128` | 454.24 | 553.47 | 1.22x | 281.79 | 231.27 | 5.3 |
+| `pp512` | 575.61 | 648.48 | 1.13x | 889.49 | 789.54 | 1.7 |
+| `pp2048` | 546.26 | 610.29 | 1.12x | 3749.12 | 3355.77 | 1.1 |
+| `tg128` | 48.35 | 47.88 | 0.99x | 2647.37 | 2673.31 | 127.2 |
+| `tg256` | 48.60 | 47.66 | 0.98x | 5267.41 | 5371.39 | 127.3 |
+
+## End-to-End Prompt Suite (Median Across Interleaved Rounds)
+
+| Prompt | Engine / Spec | Prompt Toks | TTFT (ms) | Prefill (tok/s) | Decode (tok/s) | Mean Accept | Accept Rate | Peak RSS (GB) | Greedy Parity | Ref Parity |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| `short_qa` | `llama:none` | 40 | 376.8 | 106.4 | 47.77 | 1.00 | 0.0% | 12.04 | PASS 128/128 | NO_REF |
+| `short_qa` | `llama:draft-mtp` | 40 | 340.6 | 117.6 | 65.21 | 3.05 | 69.9% | 12.60 | PASS 128/128 | NO_REF |
+| `short_qa` | `loopy:off` | 40 | 120.7 | 331.4 | 47.72 | 1.00 | 0.0% | 0.81 | FAIL 87/128 @74 (13217!=1458) | NO_REF |
+| `short_qa` | `loopy:mtp` | 40 | 120.7 | 331.6 | 82.25 | 2.70 | 74.8% | 1.60 | FAIL 87/128 @74 (13217!=1458) | NO_REF |
+| `code_refactor` | `llama:none` | 638 | 1281.5 | 498.2 | 45.99 | 1.00 | 0.0% | 12.06 | PASS 128/128 | NO_REF |
+| `code_refactor` | `llama:draft-mtp` | 638 | 1262.3 | 505.9 | 62.38 | 3.05 | 71.7% | 12.62 | PASS 128/128 | NO_REF |
+| `code_refactor` | `loopy:off` | 638 | 1025.5 | 622.2 | 45.14 | 1.00 | 0.0% | 0.81 | FAIL 50/128 @50 (4144!=795) | NO_REF |
+| `code_refactor` | `loopy:mtp` | 638 | 1023.4 | 623.5 | 82.36 | 2.82 | 78.1% | 1.60 | FAIL 50/128 @50 (4144!=795) | NO_REF |
+| `long_context` | `llama:none` | 2049 | 3823.6 | 536.3 | 44.53 | 1.00 | 0.0% | 12.06 | PASS 128/128 | NO_REF |
+| `long_context` | `llama:draft-mtp` | 2049 | 3814.3 | 537.6 | 62.09 | 3.20 | 75.9% | 12.62 | PASS 128/128 | NO_REF |
+| `long_context` | `loopy:off` | 2049 | 3391.2 | 604.2 | 43.66 | 1.00 | 0.0% | 0.81 | FAIL 20/128 @18 (49263!=13768) | NO_REF |
+| `long_context` | `loopy:mtp` | 2049 | 3389.4 | 604.5 | 78.20 | 3.02 | 81.7% | 1.60 | FAIL 20/128 @18 (49263!=13768) | NO_REF |
+| `story_gen` | `llama:none` | 51 | 172.7 | 296.2 | 48.02 | 1.00 | 0.0% | 12.06 | PASS 128/128 | NO_REF |
+| `story_gen` | `llama:draft-mtp` | 51 | 172.4 | 296.7 | 50.37 | 2.33 | 45.9% | 12.62 | PASS 128/128 | NO_REF |
+| `story_gen` | `loopy:off` | 51 | 143.4 | 355.7 | 47.65 | 1.00 | 0.0% | 0.81 | FAIL 29/128 @28 (35197!=236743) | NO_REF |
+| `story_gen` | `loopy:mtp` | 51 | 140.6 | 362.7 | 65.12 | 1.95 | 61.4% | 1.60 | FAIL 29/128 @28 (35197!=236743) | NO_REF |
+
+Saved bench/results/mac_m6/comparison_gemma4_26b_a4b_mac.md and bench/results/mac_m6/comparison_gemma4_26b_a4b_mac.json
+g26 compare exit 2
+===== REDO g31 Fri Dec 18 09:46:01 UTC 2026
+loopy command: /Users/admin/loopy_retry.sh
+rounds=3, loopy_specs=['off', 'mtp'], llama_modes=['none', 'draft-mtp'], batch_sizes=[], q2_model=None
+
+=== [Main] Interleaved Round 1/3 ===
+Traceback (most recent call last):
+  File "/Users/admin/loopy/bench/compare.py", line 1430, in <module>
+    raise SystemExit(main())
+                     ~~~~^^
+  File "/Users/admin/loopy/bench/compare.py", line 1290, in main
+    main_res = run_single_stream_suite(
+        suite_name="Main",
+    ...<19 lines>...
+        llama_stored=llama_stored,
+    )
+  File "/Users/admin/loopy/bench/compare.py", line 478, in run_single_stream_suite
+    o_res = run_loopy_bench(
+        loopy_cmd=loopy_cmd,
+    ...<11 lines>...
+        draft_shortlist=draft_shortlist,
+    )
+  File "/Users/admin/loopy/bench/compare.py", line 116, in run_loopy_bench
+    raise RuntimeError(
+    ...<2 lines>...
+    )
+RuntimeError: loopy bench failed (rc=1): /Users/admin/loopy_retry.sh bench --model /Users/admin/.cache/loopy/models/gemma-4-31B-it-UD-IQ3_XXS.gguf --prompts-json bench/prompts.json --spec off --max-tokens 128 --json --skip-prompts
+stderr:
+[loopy] residency sets unavailable (Metal residency set creation failed: The operation couldn’t be completed. (__objc2.missingError error 0.)), running without
+Error: metal error: Metal command buffer execution failed (status=5): Caused GPU Timeout Error (00000002:kIOGPUCommandBufferCallbackErrorTimeout)
+
+Caused by:
+    Metal command buffer execution failed (status=5): Caused GPU Timeout Error (00000002:kIOGPUCommandBufferCallbackErrorTimeout)
+
+stdout:
+
+g31 compare exit 1
+REDO_DONE

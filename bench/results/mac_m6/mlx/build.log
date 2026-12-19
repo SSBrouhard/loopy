@@ -1,0 +1,136 @@
+bits 2 group  64 mse fitted / min-max 0.660
+bits 2 group 128 mse fitted / min-max 0.627
+bits 3 group  64 mse fitted / min-max 0.779
+bits 3 group 128 mse fitted / min-max 0.773
+bits 4 group  64 mse fitted / min-max 0.840
+bits 4 group 128 mse fitted / min-max 0.848
+bits 5 group  64 mse fitted / min-max 0.912
+bits 5 group 128 mse fitted / min-max 0.962
+bits 6 group  64 mse fitted / min-max 0.937
+bits 6 group 128 mse fitted / min-max 0.964
+bits 8 group  64 mse fitted / min-max 1.038
+bits 8 group 128 mse fitted / min-max 1.022
+quant self test ok
+fetched 646 non-expert tensors in 30s
+  gate_up 3b g128 gptq rel loss 0.013497463044484835 61s
+  down    3b g128 rtn rel loss None 66s
+layer  0 written 0.414 GB in 66s
+visit  0 layer  0 pass None fetch   7.3s run  69.0s total     76s
+  gate_up 3b g128 gptq rel loss 0.011527507954161534 62s
+  down    3b g128 rtn rel loss None 66s
+layer  1 written 0.414 GB in 67s
+visit  1 layer  1 pass None fetch   7.0s run  68.8s total    152s
+  gate_up 3b g128 gptq rel loss 0.01175029152906889 61s
+  down    3b g128 rtn rel loss None 66s
+layer  2 written 0.414 GB in 66s
+visit  2 layer  2 pass None fetch   7.1s run  68.3s total    227s
+  gate_up 3b g128 gptq rel loss 0.012728203422617844 62s
+  down    3b g128 rtn rel loss None 67s
+layer  3 written 0.414 GB in 67s
+visit  3 layer  3 pass None fetch   6.3s run  68.9s total    303s
+  gate_up 3b g128 gptq rel loss 0.012680680741129956 64s
+  down    3b g128 rtn rel loss None 69s
+layer  4 written 0.414 GB in 69s
+visit  4 layer  4 pass None fetch   6.3s run  70.8s total    380s
+  gate_up 3b g128 gptq rel loss 0.011598791653242244 61s
+  down    3b g128 rtn rel loss None 65s
+layer  5 written 0.414 GB in 65s
+visit  5 layer  5 pass None fetch   6.9s run  67.7s total    454s
+visit  6 layer  6 pass 0 fetch   6.7s run   2.0s total    463s
+visit  7 layer  7 pass 0 fetch   7.4s run   1.9s total    472s
+visit  8 layer  8 pass 0 fetch   7.0s run   2.0s total    481s
+visit  9 layer  9 pass 0 fetch   7.1s run   2.0s total    490s
+visit 10 layer 10 pass 0 fetch   6.4s run   1.9s total    499s
+visit 11 layer 11 pass 0 fetch   6.8s run   2.3s total    508s
+visit 12 layer 12 pass 0 fetch   6.4s run   2.0s total    516s
+visit 13 layer 13 pass 0 fetch   7.0s run   1.9s total    525s
+visit 14 layer 14 pass 0 fetch   6.6s run   1.9s total    534s
+visit 15 layer 15 pass 0 fetch   6.8s run   1.9s total    542s
+visit 16 layer 16 pass 0 fetch   6.3s run   1.9s total    551s
+visit 17 layer 17 pass 0 fetch   7.4s run   2.3s total    560s
+visit 18 layer  6 pass 1 fetch   6.4s run   2.7s total    570s
+visit 19 layer  7 pass 1 fetch   6.4s run   2.6s total    579s
+visit 20 layer  8 pass 1 fetch   6.3s run   2.7s total    588s
+visit 21 layer  9 pass 1 fetch   6.5s run   2.7s total    597s
+visit 22 layer 10 pass 1 fetch   6.4s run   2.7s total    606s
+visit 23 layer 11 pass 1 fetch   7.4s run   3.0s total    616s
+visit 24 layer 12 pass 1 fetch   6.2s run   2.8s total    625s
+visit 25 layer 13 pass 1 fetch   6.1s run   2.7s total    634s
+visit 26 layer 14 pass 1 fetch   6.3s run   2.7s total    643s
+visit 27 layer 15 pass 1 fetch   6.3s run   2.7s total    652s
+visit 28 layer 16 pass 1 fetch   6.9s run   2.7s total    662s
+visit 29 layer 17 pass 1 fetch   6.3s run   3.0s total    671s
+  gate_up 3b g128 gptq rel loss 0.01156202405444744 61s
+  down    3b g128 rtn rel loss None 66s
+layer  6 written 0.414 GB in 66s
+visit 30 layer  6 pass 2 fetch   6.3s run  68.8s total    746s
+  gate_up 3b g128 gptq rel loss 0.012598576478574387 63s
+  down    3b g128 rtn rel loss None 67s
+layer  7 written 0.414 GB in 68s
+visit 31 layer  7 pass 2 fetch   6.1s run  70.4s total    823s
+  gate_up 3b g128 gptq rel loss 0.012991021276086746 62s
+  down    3b g128 rtn rel loss None 66s
+layer  8 written 0.414 GB in 67s
+visit 32 layer  8 pass 2 fetch   6.3s run  69.6s total    899s
+  gate_up 3b g128 gptq rel loss 0.013398900235807604 63s
+  down    3b g128 rtn rel loss None 68s
+layer  9 written 0.414 GB in 68s
+visit 33 layer  9 pass 2 fetch   6.4s run  71.2s total    976s
+  gate_up 3b g128 gptq rel loss 0.013861795755477914 64s
+  down    3b g128 rtn rel loss None 69s
+layer 10 written 0.414 GB in 69s
+visit 34 layer 10 pass 2 fetch   7.0s run  72.2s total   1055s
+  gate_up 3b g128 gptq rel loss 0.012847175164619066 63s
+  down    3b g128 rtn rel loss None 67s
+layer 11 written 0.414 GB in 67s
+visit 35 layer 11 pass 2 fetch   6.7s run  70.7s total   1133s
+  gate_up 3b g128 gptq rel loss 0.012838166291614937 62s
+  down    3b g128 rtn rel loss None 66s
+layer 12 written 0.414 GB in 67s
+visit 36 layer 12 pass 2 fetch   6.3s run  69.6s total   1209s
+  gate_up 3b g128 gptq rel loss 0.01471117266823693 64s
+  down    3b g128 rtn rel loss None 68s
+layer 13 written 0.414 GB in 68s
+visit 37 layer 13 pass 2 fetch   6.4s run  71.5s total   1287s
+  gate_up 3b g128 gptq rel loss 0.013986461914342656 64s
+  down    3b g128 rtn rel loss None 68s
+layer 14 written 0.414 GB in 68s
+visit 38 layer 14 pass 2 fetch   6.6s run  71.4s total   1365s
+  gate_up 3b g128 gptq rel loss 0.013183395186917133 63s
+  down    3b g128 rtn rel loss None 68s
+layer 15 written 0.414 GB in 68s
+visit 39 layer 15 pass 2 fetch   6.5s run  71.0s total   1442s
+  gate_up 3b g128 gptq rel loss 0.010319112807513478 64s
+  down    3b g128 rtn rel loss None 69s
+layer 16 written 0.414 GB in 69s
+visit 40 layer 16 pass 2 fetch   6.2s run  72.1s total   1520s
+  gate_up 3b g128 gptq rel loss 0.01000778609565359 63s
+  down    3b g128 rtn rel loss None 68s
+layer 17 written 0.414 GB in 68s
+visit 41 layer 17 pass 2 fetch   7.0s run  71.1s total   1598s
+  gate_up 3b g128 gptq rel loss 0.01093054844570867 63s
+  down    3b g128 rtn rel loss None 67s
+layer 18 written 0.414 GB in 68s
+visit 42 layer 18 pass None fetch   7.2s run  69.9s total   1676s
+  gate_up 3b g128 gptq rel loss 0.01145493909023232 64s
+  down    3b g128 rtn rel loss None 69s
+layer 19 written 0.414 GB in 69s
+visit 43 layer 19 pass None fetch   6.3s run  71.4s total   1753s
+  gate_up 3b g128 gptq rel loss 0.012309769181522446 62s
+  down    3b g128 rtn rel loss None 66s
+layer 20 written 0.414 GB in 66s
+visit 44 layer 20 pass None fetch  10.6s run  68.5s total   1832s
+  gate_up 3b g128 gptq rel loss 0.012720950150948629 64s
+  down    3b g128 rtn rel loss None 69s
+layer 21 written 0.414 GB in 69s
+visit 45 layer 21 pass None fetch  10.8s run  71.2s total   1914s
+  gate_up 3b g128 gptq rel loss 0.01137027467460157 64s
+  down    3b g128 rtn rel loss None 69s
+layer 22 written 0.414 GB in 69s
+visit 46 layer 22 pass None fetch  10.9s run  71.5s total   1997s
+  gate_up 3b g128 gptq rel loss 0.009689460198358153 64s
+  down    3b g128 rtn rel loss None 68s
+layer 23 written 0.414 GB in 69s
+visit 47 layer 23 pass None fetch  10.7s run  71.2s total   2079s
+non-expert shard 1.896 GB in 50s
+BUILD DONE 11.833 GB

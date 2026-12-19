@@ -1,0 +1,10 @@
+short_conv_step: PASS
+dyn_short_conv_step: PASS
+fused_message_gate_i8 (G=3): PASS (kernel_err=0.00000, i8_vs_f32_mean=0.00483)
+fused_attn_prep: PASS
+fused_rel_decode_attn (full + SWA wrapped ring): PASS
+fused_swiglu_interleaved & fused_moe_combine: PASS
+fused_qmm_small_m (4/6/8-bit, M=1, 4, 6, 16): PASS
+fused_moe_unique_3bit (M=1, 6, 16, bit-exact M=1==M=6[0]): PASS
+192x fused short_conv_step: 1.22 ms (was 4.20 ms)
+24x3 fused_message_gate_i8: 0.55 ms (was 6.59 ms for 24x4)

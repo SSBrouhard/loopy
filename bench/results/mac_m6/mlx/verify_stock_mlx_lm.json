@@ -1,0 +1,44 @@
+{
+  "wired_idle_gib": 1.13,
+  "load_s": 4.3,
+  "weights_gb": 11.836,
+  "wired_loaded_gib": 1.16,
+  "generate": {
+    "short": {
+      "prompt_tokens": 5,
+      "prefill_step": 256,
+      "prompt_tps": 29.1,
+      "generation_tps": 31.17,
+      "mlx_peak_gb": 11.9,
+      "wired_peak_gib": 11.97
+    },
+    "pp512_step256": {
+      "prompt_tokens": 512,
+      "prefill_step": 256,
+      "prompt_tps": 274.6,
+      "generation_tps": 30.41,
+      "mlx_peak_gb": 12.59,
+      "wired_peak_gib": 12.68
+    },
+    "pp2048_step256": {
+      "prompt_tokens": 2048,
+      "prefill_step": 256,
+      "prompt_tps": 278.1,
+      "generation_tps": 29.91,
+      "mlx_peak_gb": 12.78,
+      "wired_peak_gib": 12.67
+    },
+    "pp2048_step512": {
+      "prompt_tokens": 2048,
+      "prefill_step": 512,
+      "prompt_tps": 251.8,
+      "generation_tps": 29.92,
+      "mlx_peak_gb": 13.29,
+      "wired_peak_gib": 13.02
+    }
+  },
+  "short_text": "Paris. It is the largest city in France and the most populous city in Western Europe. It is the capital of the \u00cele-de-France region and the administrative center of the Paris metropolitan area. It is the most populous city in the European Union. It is the most populous city in the European Union. It is the most populous city in the European Union. It is the most populous city in the European Union. It is the most populous city in the European Union. It is the most populous city in the European Union. It is the most populous city in the European Union. It",
+  "eval_s": 57.9,
+  "wired_peak_eval_gib": 12.66,
+  "disk_gb": 11.859
+}

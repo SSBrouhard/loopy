@@ -1,0 +1,7 @@
+Target loaded in 5.28s | active=11.278 GB | wired=1.75 GiB
+DSpark loaded in 0.71s | active=11.486 GB | wired=2.03 GiB
+Calibrated cost_table (L=1..8 ms): (26.24, 36.06, 42.82, 48.22, 54.58, 57.09, 59.69, 65.67)
+short_fact  : plain=40.39  spec= 48.94 tok/s (1.21x plain, 2.43x vs base) | parity=DIFF@16 | mean_len=3.07 v=29 p=38 suf=17 | draft=144ms ver=2441ms inj=4ms | wired=12.11 GiB
+prose_512   : plain=39.31  spec= 51.52 tok/s (1.31x plain, 2.56x vs base) | parity=DIFF@32 | mean_len=3.80 v=25 p=32 suf=3 | draft=225ms ver=2227ms inj=3ms | wired=11.96 GiB
+python_code : plain=40.57  spec= 55.39 tok/s (1.37x plain, 2.75x vs base) | parity=DIFF@111 | mean_len=4.41 v=22 p=30 suf=1 | draft=197ms ver=2088ms inj=3ms | wired=11.98 GiB
+rag_copy    : plain=40.50  spec= 91.69 tok/s (2.26x plain, 4.55x vs base) | parity=EXACT | mean_len=7.06 v=17 p=7 suf=16 | draft=44ms ver=1329ms inj=2ms | wired=11.92 GiB
