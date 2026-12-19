@@ -2208,8 +2208,8 @@ fn q4q_ilv4_eligible(name: &str, ndims: u32, dims: &[u64; 4]) -> bool {
         "ffn_down.weight",
     ];
     ndims == 2
-        && dims[0] % 256 == 0
-        && dims[1] % 4 == 0
+        && dims[0].is_multiple_of(256)
+        && dims[1].is_multiple_of(4)
         && parse_blk_layer_suffix(name).is_some_and(|(_, suffix)| SUFFIXES.contains(&suffix))
 }
 
