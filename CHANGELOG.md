@@ -4,15 +4,28 @@ All notable changes to loopy live in this file.
 
 ## [Unreleased]
 
-### Fixed
+## [0.2.0] - 2026-12-18
 
-- Qwen4 on Metal can finish the fused projection even when the GPU schedules consumers before producers. This prevents GPU timeouts and reads of unfinished results.
+### Added
+
+- Qwen4-35B-A3B NVFP4 DFlash2 CUDA drafter and `.safetensors` loader, reaching 713.43 tok/s mean over three 3,000-token greedy runs on one RTX 5090 with zero greedy diffs against plain decode, alongside multi-row MoE `down_reduce` kernels, ping-pong verify CUDA graphs, and PDL router GEMV.
+- Positional model arguments for `loopy run`, `loopy serve`, and other subcommands, while keeping `-m` and `--model` flags.
+- Dedicated [BENCHMARKS.md](BENCHMARKS.md), [docs/usage.md](docs/usage.md), and [docs/api.md](docs/api.md) guides plus Python SDK client tests in `scripts/test_api_clients.py`.
+- 4-row interleaved .loopy-pack layout (`Q4qIlv4`) for dense IQ2 and IQ3 matrices on Apple Silicon Metal, plus M6 Mac mini benchmark results and the M6 vs M4 Pro chart script.
 
 ### Changed
 
-- The HTTP API now rejects unknown model IDs, multiple prompts, invalid sampling values and unsupported content. Gemma batch mode reports its greedy decoding limit. See [client migration notes](docs/api.md#upgrading).
+- Inkling 2 Mini and Mini Base CUDA decode optimizations reaching 304.91 tok/s single-user with DSpark and 1,217.16 tok/s across 16 users on one RTX 5090, with paired benchmark tables and charts.
+- Apple Silicon Metal support for paravirtual GPUs without residency sets, capping no-copy weight buffers at 1 GiB, touching large weight buffers at load, running Inkling 2 fused row kernels on 1024 threads, and reading contiguous packed MoE down chunks.
+- Trimmed README to a focused quickstart and simplified the embedded Web UI with model examples and updated styling.
+- The HTTP API now rejects unknown model IDs, multiple prompts, invalid sampling values, and unsupported content. Gemma batch mode reports its greedy decoding limit. See [client migration notes](docs/api.md#upgrading).
 - Streaming text completions send usage in a separate event. Messages streams report input tokens at the start. Interrupted workers return an error.
 - Gemma stops decoding after a disconnect or a matching stop sequence at the next callback. Queue admission now enforces the configured limit across concurrent requests.
+
+### Fixed
+
+- Qwen4 on Metal can finish the fused projection even when the GPU schedules consumers before producers. This prevents GPU timeouts and reads of unfinished results.
+- Release workflow artifact downloads now filter to `macos-arm64` and `linux-cuda`.
 
 ## [0.1.0] - 2026-12-13
 
