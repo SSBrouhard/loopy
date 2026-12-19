@@ -22,6 +22,8 @@ use crate::pipeline::{PipelineCache, PipelineKey, QuantType, ShaderSuite};
 
 /// Token group of the n-token kernels. Weights are read once per group of `Q4Q_NT` tokens.
 pub const Q4Q_NT: u32 = 8;
+/// Maximum readiness polls per helper in the fused split-stream projection.
+pub const Q4Q_HC_MAX_POLLS: u32 = 128;
 /// Max tokens of a decode/verify MoE plan (`moe_plan`, grouped MoE kernels).
 pub const Q4Q_PLAN_MAX_TOK: u32 = 16;
 /// Slots of a decode/verify plan: 256 routed experts + the shared expert.
@@ -1593,13 +1595,11 @@ impl Qwen4QuantKernels {
         Ok(())
     }
 
-    /// `hcs_down` and `hcs_up` as one dispatch: the hcs_up threadgroups wait on a counter in
-    /// `sync` (4 u32 per slot, zero on entry and reset on exit) until every hcs_down threadgroup
-    /// has stored its results. `slot` (< sync.len / 16) separates calls that may overlap on the
-    /// GPU. Same bits as the two-dispatch form. `sync[4 * slot + 2]` becomes nonzero if a wait hit
-    /// `spin_cap` polls. `up_cols` as in `hcs_up`. With `lo` (`[n_tok][n_lr]` f32 scratch), the last
-    /// hcs_down threadgroup to finish computes hc_li and lo once for all hcs_up threadgroups (same
-    /// expressions, same bits).
+    /// Run both projections in one dispatch. The last down group and any ready helpers
+    /// share the up tiles. A zero poll budget leaves all tiles to the last down group.
+    /// Each overlapping call needs its own four-word sync slot, zero on entry and exit.
+    /// Word 2 stays set if the number of tile claims falls outside the valid range.
+    /// With `lo` scratch the last down group computes SiLU once for all up tiles.
     pub fn hcs_fused(
         &self,
         cmd: &CommandBatch<'_>,
@@ -1656,7 +1656,8 @@ impl Qwen4QuantKernels {
         let rows_per_tg = rows_per_half * (8 / ks);
         let n_dn = 1 + shape.n_streams * n_out.div_ceil(rows_per_tg);
         let n_up = shape.d / (HC_UP_COLS_PER_TG * up_cols);
-        let sy: [u32; 5] = [slot, n_dn, n_up, spin_cap, lo.is_some() as u32];
+        // Older callers requested millions of polls. Let the GPU schedule producers promptly.
+        let sy: [u32; 5] = [slot, n_dn, n_up, spin_cap.min(Q4Q_HC_MAX_POLLS), lo.is_some() as u32];
         self.bind_fc27(cmd, "q4q_hcs_fused", w_down.ty, w_down.ty, n_tok_key(n_tok), false, self.par_epi(n_tok))?;
         cmd.set_view(0, &w_down.view);
         cmd.set_view(1, res_hc);

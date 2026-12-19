@@ -3311,14 +3311,10 @@ kernel void q4q_hcs_up(
 #undef Q4Q_HCSU_CALL
 }
 
-// hcs_down and hcs_up in one dispatch. Threadgroups 0 .. n_dn-1 are the hcs_down grid (inverse
-// RMS, stream partials); each one stores its results as device atomics and then bumps
-// sync[4 * slot]. The hcs_up threadgroups (n_dn ..) wait until that count reaches n_dn and read the
-// partials and inv as device atomics. A wait is capped at spin_cap polls (sync[4 * slot + 2] then
-// records the overrun). The last hcs_up threadgroup past the wait resets the slot. Same arithmetic
-// as hcs_down followed by hcs_up, so the same bits. With `fin`, the last hcs_down threadgroup to
-// finish also runs q4q_hcs_fin and bumps the count once more; the hcs_up threadgroups then wait
-// for n_dn + 1 and read lo from lo_buf instead of each computing it from the partials.
+// One dispatch. The first counter counts completed down groups, plus the optional
+// SiLU finalizer. Once it reaches n_dn + fin it issues unique up tiles instead.
+// Early up groups can retire without reading partials. The last down group always
+// joins the up work, so even a GPU that schedules every consumer first makes progress.
 struct Q4qHcsSync {
     uint slot;
     uint n_dn;
@@ -3387,51 +3383,62 @@ kernel void q4q_hcs_fused(
         atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 #endif
-        if (sy.fin == 0u) {
-            if (tid == 0u) atomic_fetch_add_explicit(cnt, 1u, memory_order_relaxed);
-            return;
-        }
         if (tid == 0u) last_dn = atomic_fetch_add_explicit(cnt, 1u, memory_order_relaxed) == sy.n_dn - 1u ? 1u : 0u;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (last_dn == 0u) return;
+        if (sy.fin != 0u) {
 #ifdef LOOPY_COHERENT
-        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+            atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
 #endif
-        q4q_hcs_fin<Q4Q_HCS_AT>(part, inv_buf, hc_li, lo_buf, pu, tid);
-        threadgroup_barrier(mem_flags::mem_device);
+            q4q_hcs_fin<Q4Q_HCS_AT>(part, inv_buf, hc_li, lo_buf, pu, tid);
+            threadgroup_barrier(mem_flags::mem_device);
 #ifdef LOOPY_COHERENT
-        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+            atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
 #endif
-        if (tid == 0u) atomic_fetch_add_explicit(cnt, 1u, memory_order_relaxed);
-        return;
+            if (tid == 0u) atomic_fetch_add_explicit(cnt, 1u, memory_order_relaxed);
+        }
     }
+
+    const uint ready = sy.n_dn + sy.fin;
+    threadgroup uint tile;
     if (tid == 0u) {
-        uint polls = 0u;
-        while (atomic_load_explicit(cnt, memory_order_relaxed) < sy.n_dn + sy.fin) {
-            if (++polls >= sy.spin_cap) {
-                atomic_store_explicit(cnt + 2u, 1u, memory_order_relaxed);
-                break;
-            }
+        bool join = tg < sy.n_dn;
+        for (uint i = 0u; !join && i < sy.spin_cap; ++i) {
+            join = atomic_load_explicit(cnt, memory_order_relaxed) >= ready;
         }
-        uint done = atomic_fetch_add_explicit(cnt + 1u, 1u, memory_order_relaxed);
-        if (done == sy.n_up - 1u) {
-            atomic_store_explicit(cnt, 0u, memory_order_relaxed);
-            atomic_store_explicit(cnt + 1u, 0u, memory_order_relaxed);
-        }
+        tile = join ? atomic_fetch_add_explicit(cnt, 1u, memory_order_relaxed) - ready : sy.n_up;
     }
-    threadgroup_barrier(mem_flags::mem_device);
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    if (tile < sy.n_up) {
 #ifdef LOOPY_COHERENT
-    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
 #endif
-    q4q_load_grid(FC_QUANT_TYPE, grid, tid, 128u);
+        q4q_load_grid(FC_QUANT_TYPE, grid, tid, 128u);
+        do {
 #define Q4Q_HCFU_CALL(Q)                                                                                                \
-    if (FC_N_TOK == 1u) q4q_hcs_up_jh<Q, 1u, Q4Q_HCS_AT>(w_up, res, nw, part, inv_buf, hc_li, cur, pu, tg - sy.n_dn, tid, sgid, lane, grid, lo, inv, lo_buf, sy.fin != 0u); \
-    else if (FC_N_TOK == 2u) q4q_hcs_up_jh<Q, 2u, Q4Q_HCS_AT>(w_up, res, nw, part, inv_buf, hc_li, cur, pu, tg - sy.n_dn, tid, sgid, lane, grid, lo, inv, lo_buf, sy.fin != 0u); \
-    else if (FC_N_TOK == 4u) q4q_hcs_up_jh<Q, 4u, Q4Q_HCS_AT>(w_up, res, nw, part, inv_buf, hc_li, cur, pu, tg - sy.n_dn, tid, sgid, lane, grid, lo, inv, lo_buf, sy.fin != 0u); \
-    else q4q_hcs_up_jh<Q, Q4Q_NT, Q4Q_HCS_AT>(w_up, res, nw, part, inv_buf, hc_li, cur, pu, tg - sy.n_dn, tid, sgid, lane, grid, lo, inv, lo_buf, sy.fin != 0u);
-    Q4Q_SWITCH_QT(FC_QUANT_TYPE, Q4Q_HCFU_CALL)
+    if (FC_N_TOK == 1u) q4q_hcs_up_jh<Q, 1u, Q4Q_HCS_AT>(w_up, res, nw, part, inv_buf, hc_li, cur, pu, tile, tid, sgid, lane, grid, lo, inv, lo_buf, sy.fin != 0u); \
+    else if (FC_N_TOK == 2u) q4q_hcs_up_jh<Q, 2u, Q4Q_HCS_AT>(w_up, res, nw, part, inv_buf, hc_li, cur, pu, tile, tid, sgid, lane, grid, lo, inv, lo_buf, sy.fin != 0u); \
+    else if (FC_N_TOK == 4u) q4q_hcs_up_jh<Q, 4u, Q4Q_HCS_AT>(w_up, res, nw, part, inv_buf, hc_li, cur, pu, tile, tid, sgid, lane, grid, lo, inv, lo_buf, sy.fin != 0u); \
+    else q4q_hcs_up_jh<Q, Q4Q_NT, Q4Q_HCS_AT>(w_up, res, nw, part, inv_buf, hc_li, cur, pu, tile, tid, sgid, lane, grid, lo, inv, lo_buf, sy.fin != 0u);
+            Q4Q_SWITCH_QT(FC_QUANT_TYPE, Q4Q_HCFU_CALL)
 #undef Q4Q_HCFU_CALL
+            // The up body ends with a threadgroup barrier before tile is reused.
+            if (tid == 0u) tile = atomic_fetch_add_explicit(cnt, 1u, memory_order_relaxed) - ready;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        } while (tile < sy.n_up);
+    }
+
+    // Count all n_up helpers, including early exits, and the last producer.
+    if (tid == 0u && atomic_fetch_add_explicit(cnt + 1u, 1u, memory_order_relaxed) == sy.n_up) {
+        // Every joining group claims one extra ticket to discover the end of the queue.
+        // Keep the error flag separate from counters reused by the next token.
+        uint issued = atomic_exchange_explicit(cnt, 0u, memory_order_relaxed) - ready;
+        if (issued <= sy.n_up || issued > 2u * sy.n_up + 1u) {
+            atomic_store_explicit(cnt + 2u, 1u, memory_order_relaxed);
+        }
+        atomic_store_explicit(cnt + 1u, 0u, memory_order_relaxed);
+    }
 }
 
 #undef Q4Q_HCS_COH

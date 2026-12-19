@@ -4,6 +4,10 @@ All notable changes to loopy live in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Qwen4 on Metal can finish the fused projection even when the GPU schedules consumers before producers. This prevents GPU timeouts and reads of unfinished results.
+
 ### Changed
 
 - The HTTP API now rejects unknown model IDs, multiple prompts, invalid sampling values and unsupported content. Gemma batch mode reports its greedy decoding limit. See [client migration notes](docs/api.md#upgrading).

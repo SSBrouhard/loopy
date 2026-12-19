@@ -37,8 +37,8 @@ use loopy_metal::qwen4_ops::{
     Qwen4PleGather, Q4oRouterParams, Q4O_ATTN_SPLIT_KEYS, Q4O_PLE_HIST,
 };
 use loopy_metal::qwen4_quant::{
-    Q4Epilogue, Q4HcShape, Q4Mat, Q4Weight, Qwen4QuantKernels, Q4Q_MOE_SLOTS, Q4Q_PLAN_SLOTS,
-    Q4Q_PLAN_WORDS,
+    Q4Epilogue, Q4HcShape, Q4Mat, Q4Weight, Qwen4QuantKernels, Q4Q_HC_MAX_POLLS, Q4Q_MOE_SLOTS,
+    Q4Q_PLAN_SLOTS, Q4Q_PLAN_WORDS,
 };
 use loopy_metal::{
     BufferView, CommandBatch, MetalBuffer, MetalDevice, PendingCommandBatch, PreparedCommandBatch,
@@ -94,10 +94,8 @@ const DEFAULT_HC_NARROW_MAX: usize = 0;
 /// Largest prefill window where stream-split `hc_down_pf_split` beats `hc_down_prefill` (1024).
 const DEFAULT_HC_PF_SPLIT_MAX: usize = 1024;
 
-/// Counter slots of the split decode HC (one per call, round robin), and the poll cap of one
-/// wait in the one-dispatch form.
+/// Counter slots of the split decode HC, one per call in round-robin order.
 const HC_SYNC_SLOTS: usize = 64;
-const HC_SPIN_CAP: u32 = 1 << 22;
 
 /// Row tile of the narrow prefill hc_down for a window of `n` rows (`LOOPY_QWEN4_HC_NARROW_TM`
 /// overrides it).
@@ -179,7 +177,7 @@ struct Scratch {
     hc_lo: BufferView,
     /// Stream partials of the split-by-stream decode HC, `[16][4][hc_li_stride]`.
     hc_part: BufferView,
-    /// Wait counters of the one-dispatch split HC (`HC_SYNC_SLOTS` slots of 4 u32).
+    /// Work counters of the split HC (`HC_SYNC_SLOTS` slots of 4 u32).
     hc_sync: BufferView,
     cur: BufferView,
     /// Shared scratch arena aliasing disjoint QSA, PLE prefill, MoE and (unless `gdn_chunk`) GDN buffers.
@@ -690,11 +688,10 @@ pub struct MetalQwen4Engine {
     /// dispatches, no wait) instead of the one-dispatch form (`LOOPY_QWEN4_HC_S_TWO`, default 8,
     /// 0 = never). From 8 rows the waiting hcs_up threadgroups slow the hcs_down ones. Same bits.
     hc_s_two: usize,
-    /// The split HC runs as one dispatch whose hcs_up threadgroups wait on the hcs_down ones
+    /// The split HC shares up tiles in one dispatch
     /// (`LOOPY_QWEN4_HC_FUSE`, default on, 0 = two dispatches); same bits either way.
     hc_fuse: bool,
-    /// Poll cap of the one-dispatch split HC wait (`LOOPY_QWEN4_HC_SPIN_CAP`, default
-    /// `HC_SPIN_CAP`). Only for testing the overrun check: a cap of 1 forces overruns.
+    /// Readiness polls per helper. Zero leaves every up tile to the last producer.
     hc_spin_cap: u32,
     hc_slot: Cell<u32>,
     /// Prefill MoE: experts with at most this many pairs take the GEMV class of the v2 plan
@@ -934,7 +931,8 @@ impl MetalQwen4Engine {
             hc_s_fin: env_usize("LOOPY_QWEN4_HC_S_FIN", 0),
             hc_s_two: env_usize("LOOPY_QWEN4_HC_S_TWO", 8),
             hc_fuse: std::env::var("LOOPY_QWEN4_HC_FUSE").map_or(true, |v| v.trim() != "0"),
-            hc_spin_cap: env_usize("LOOPY_QWEN4_HC_SPIN_CAP", HC_SPIN_CAP as usize).max(1) as u32,
+            hc_spin_cap: env_usize("LOOPY_QWEN4_HC_SPIN_CAP", Q4Q_HC_MAX_POLLS as usize)
+                .min(Q4Q_HC_MAX_POLLS as usize) as u32,
             hc_slot: Cell::new(0),
             moe_gv_max: env_usize("LOOPY_QWEN4_MOE_GV", DEFAULT_MOE_GV_MAX as usize) as u32,
             moe_gv_nt: env_usize(
@@ -2319,29 +2317,24 @@ impl MetalQwen4Engine {
     }
 
     fn read_out_tok(&self, n: usize) -> Result<Vec<u32>> {
-        self.check_hc_overrun()?;
+        self.check_hc_sync()?;
         Ok(Self::read_u32(&self.s.out_tok, 0, n))
     }
 
     fn read_logits(&self, row: usize) -> Result<Vec<f32>> {
-        self.check_hc_overrun()?;
+        self.check_hc_sync()?;
         let v = self.cfg().vocab_size;
         let p = unsafe { self.s.logits.buffer.contents_ptr().add(self.s.logits.offset).cast::<f32>() };
         Ok(unsafe { std::slice::from_raw_parts(p.add(row * v), v).to_vec() })
     }
 
-    /// The one-dispatch split HC (`q4q_hcs_fused`) has its up threadgroups wait on a device counter
-    /// for the down threadgroups of the same dispatch. Metal does not promise that those run first,
-    /// so the wait is capped at `HC_SPIN_CAP` polls and a capped wait sets word 2 of its sync slot.
-    /// After a capped wait the up threadgroups may have read unfinished partials, so any output read
-    /// fails instead of returning tokens. The flag is never cleared: one overrun ends the engine.
-    /// `LOOPY_QWEN4_HC_FUSE=0` selects the two-dispatch form, which has no wait.
-    fn check_hc_overrun(&self) -> Result<()> {
-        let words = Self::read_u32(&self.s.hc_sync, 0, 4 * HC_SYNC_SLOTS);
-        if let Some(slot) = words.chunks(4).position(|c| c[2] != 0) {
+    /// The next token can already be using the counters. Only word 2 is a sticky error.
+    fn check_hc_sync(&self) -> Result<()> {
+        let sync = &self.s.hc_sync;
+        let words = unsafe { sync.buffer.contents_ptr().add(sync.offset).cast::<u32>() };
+        if let Some(slot) = (0..HC_SYNC_SLOTS).find(|&i| unsafe { words.add(4 * i + 2).read_volatile() != 0 }) {
             return Err(EngineError::Unsupported(format!(
-                "one-dispatch HC wait overran in sync slot {slot}: this GPU did not run the down threadgroups \
-                 before the waiting up threadgroups, so outputs may be wrong; rerun with LOOPY_QWEN4_HC_FUSE=0"
+                "invalid fused HC tile count in sync slot {slot}. Retry with LOOPY_QWEN4_HC_FUSE=0"
             )));
         }
         Ok(())

@@ -62,12 +62,6 @@ fn read_u32(v: &BufferView, n: usize) -> Vec<u32> {
     v.buffer.read_vec::<u32>(n)
 }
 
-/// Detects macOS paravirtual GPUs (used by VM CI runners) where Metal gives no forward-progress
-/// guarantee between spin-waiting consumer and producer threadgroups inside one dispatch.
-fn is_paravirtual_gpu(dev: &MetalDevice) -> bool {
-    dev.name().contains("Paravirtual") || dev.new_residency_set(1, Some("hcs_probe")).is_err()
-}
-
 struct Rng(u64);
 
 impl Rng {
@@ -533,7 +527,6 @@ fn hc_down_and_up_collapse() {
 #[test]
 fn hc_split_by_stream() {
     let c = ctx();
-    let is_paravirtual = is_paravirtual_gpu(&c.dev);
     let shape = Q4HcShape::qwen4(2048, 4, 256, 1e-6);
     let (d, hc_dim) = (2048usize, 8192usize);
     for (ty, n_out) in [(QuantType::Q5K, 260usize), (QuantType::Q6K, 256), (QuantType::Q4K, 256)] {
@@ -582,32 +575,31 @@ fn hc_split_by_stream() {
                             assert_bits_eq(&li[t * 260..t * 260 + n_out], &li16[t * 260..t * 260 + n_out], &format!("{tag} hc_li"));
                             assert_bits_eq(&cur[t * d..(t + 1) * d], &cur16[t * d..(t + 1) * d], &format!("{tag} cur"));
                         }
-                        // One-dispatch form, three calls on one sync slot (checks the reset); the
-                        // middle one computes lo in a finalizer threadgroup. Skip on paravirtual
-                        // VM GPUs, which cannot guarantee threadgroup scheduling without watchdog
-                        // hangs during the spin wait.
+                        // Reuse one sync slot across calls. Also force every helper to retire
+                        // on a representative shape, with and without the SiLU finalizer.
                         let resv = c.f32s(&res[..n_tok * hc_dim]);
                         let (inv, part, lo) = (c.zeros(n_tok * 16), c.zeros(n_tok * 4 * 260 * 4), c.zeros(n_tok * 256 * 4));
-                        if !is_paravirtual {
-                            let sync = c.zeros(64 * 16);
-                            let outs: Vec<_> = (0..3).map(|_| (c.zeros(n_tok * 260 * 4), c.zeros(n_tok * d * 4))).collect();
-                            c.run(|cmd| {
-                                for (i, (hc_li, cur)) in outs.iter().enumerate() {
-                                    if i > 0 {
-                                        cmd.memory_barrier_buffers();
-                                    }
-                                    k.hcs_fused(cmd, &resv, &nwv, &wd, &wu, &part, &inv, hc_li, cur, d as u32, n_out as u32, &shape, n_tok as u32, r, ks, uc, (i == 1).then_some(&lo), &sync, 5, 1 << 24)
-                                        .unwrap();
-                                }
-                            });
-                            assert_eq!(read_u32(&sync, 64 * 4), vec![0u32; 64 * 4], "hcs_fused sync slot not reset or a wait overran");
+                        let sync = c.zeros(64 * 16);
+                        let force_retirement = kn == "seq" && n_tok == 4 && ks == 2 && r == 2;
+                        let calls = if force_retirement { 5 } else { 3 };
+                        let outs: Vec<_> = (0..calls).map(|_| (c.zeros(n_tok * 260 * 4), c.zeros(n_tok * d * 4))).collect();
+                        c.run(|cmd| {
                             for (i, (hc_li, cur)) in outs.iter().enumerate() {
-                                let (li, cur) = (read_f32(hc_li, n_tok * 260), read_f32(cur, n_tok * d));
-                                for t in 0..n_tok {
-                                    let tag = format!("hcs_fused#{i} {kn} {ty:?} ks{ks} T{n_tok} r{r} t{t}");
-                                    assert_bits_eq(&li[t * 260..t * 260 + n_out], &li16[t * 260..t * 260 + n_out], &format!("{tag} hc_li"));
-                                    assert_bits_eq(&cur[t * d..(t + 1) * d], &cur16[t * d..(t + 1) * d], &format!("{tag} cur"));
+                                if i > 0 {
+                                    cmd.memory_barrier_buffers();
                                 }
+                                let budget = if i < 3 { 1 << 24 } else { 0 };
+                                k.hcs_fused(cmd, &resv, &nwv, &wd, &wu, &part, &inv, hc_li, cur, d as u32, n_out as u32, &shape, n_tok as u32, r, ks, uc, matches!(i, 1 | 3).then_some(&lo), &sync, 5, budget)
+                                    .unwrap();
+                            }
+                        });
+                        assert_eq!(read_u32(&sync, 64 * 4), vec![0u32; 64 * 4], "hcs_fused sync slot not reset");
+                        for (i, (hc_li, cur)) in outs.iter().enumerate() {
+                            let (li, cur) = (read_f32(hc_li, n_tok * 260), read_f32(cur, n_tok * d));
+                            for t in 0..n_tok {
+                                let tag = format!("hcs_fused#{i} {kn} {ty:?} ks{ks} T{n_tok} r{r} t{t}");
+                                assert_bits_eq(&li[t * 260..t * 260 + n_out], &li16[t * 260..t * 260 + n_out], &format!("{tag} hc_li"));
+                                assert_bits_eq(&cur[t * d..(t + 1) * d], &cur16[t * d..(t + 1) * d], &format!("{tag} cur"));
                             }
                         }
                         // Two dispatches without a wait: hcs_down_fin + hcs_up_lo.
@@ -1729,7 +1721,6 @@ fn moe_prefill_matches_decode() {
 #[test]
 fn hc_packed_matches_raw_bitwise() {
     let c = ctx();
-    let is_paravirtual = is_paravirtual_gpu(&c.dev);
     let (d, hc_dim) = (2048usize, 8192usize);
     let shape = Q4HcShape::qwen4(d as u32, 4, 256, 1e-6);
     for (ty, n_out) in [(QuantType::Q5K, 260usize), (QuantType::Q6K, 256), (QuantType::Q4K, 256)] {
@@ -1798,21 +1789,17 @@ fn hc_packed_matches_raw_bitwise() {
                 c.k.hcs_up(cmd, &resv, &nwv, &part_r, &inv_sr, &li_sr, &wu_raw, &cur_sr, d as u32, n_out as u32, &shape, n_tok as u32, 2).unwrap();
                 c.k.hcs_up(cmd, &resv, &nwv, &part_p, &inv_sp, &li_sp, &wu_pk, &cur_sp, d as u32, n_out as u32, &shape, n_tok as u32, 2).unwrap();
                 cmd.memory_barrier_buffers();
-                if !is_paravirtual {
-                    c.k.hcs_fused(cmd, &resv, &nwv, &wd_pk, &wu_pk, &part_p, &inv_sp, &li_f, &cur_f, d as u32, n_out as u32, &shape, n_tok as u32, 2, 2, 2, Some(&lo_f), &sync, 0, 1 << 24).unwrap();
-                    cmd.memory_barrier_buffers();
-                }
+                c.k.hcs_fused(cmd, &resv, &nwv, &wd_pk, &wu_pk, &part_p, &inv_sp, &li_f, &cur_f, d as u32, n_out as u32, &shape, n_tok as u32, 2, 2, 2, Some(&lo_f), &sync, 0, 1 << 24).unwrap();
+                cmd.memory_barrier_buffers();
                 c.k.hcs_down_fin(cmd, &resv, &nwv, &wd_pk, &part_p, &inv_sp, &lo_f, &li_t, n_out as u32, &shape, n_tok as u32, 2, 2, &sync, 1).unwrap();
                 cmd.memory_barrier_buffers();
                 c.k.hcs_up_lo(cmd, &resv, &nwv, &lo_f, &inv_sp, &wu_pk, &cur_t, d as u32, &shape, n_tok as u32, 2).unwrap();
             });
-            assert_eq!(read_u32(&sync, 64 * 4), vec![0u32; 64 * 4], "hcs pack sync slot not reset or overran");
+            assert_eq!(read_u32(&sync, 64 * 4), vec![0u32; 64 * 4], "hcs pack sync slot not reset");
             assert_bits_eq(&read_f32(&li_sp, n_tok * 260), &read_f32(&li_sr, n_tok * 260), &format!("hcs_down pack {ty:?} T{n_tok}"));
             assert_bits_eq(&read_f32(&cur_sp, n_tok * d), &read_f32(&cur_sr, n_tok * d), &format!("hcs_up pack {ty:?} T{n_tok}"));
-            if !is_paravirtual {
-                assert_bits_eq(&read_f32(&li_f, n_tok * 260), &read_f32(&li_sr, n_tok * 260), &format!("hcs_fused pack li {ty:?} T{n_tok}"));
-                assert_bits_eq(&read_f32(&cur_f, n_tok * d), &read_f32(&cur_sr, n_tok * d), &format!("hcs_fused pack cur {ty:?} T{n_tok}"));
-            }
+            assert_bits_eq(&read_f32(&li_f, n_tok * 260), &read_f32(&li_sr, n_tok * 260), &format!("hcs_fused pack li {ty:?} T{n_tok}"));
+            assert_bits_eq(&read_f32(&cur_f, n_tok * d), &read_f32(&cur_sr, n_tok * d), &format!("hcs_fused pack cur {ty:?} T{n_tok}"));
             assert_bits_eq(&read_f32(&li_t, n_tok * 260), &read_f32(&li_sr, n_tok * 260), &format!("hcs_down_fin pack li {ty:?} T{n_tok}"));
             assert_bits_eq(&read_f32(&cur_t, n_tok * d), &read_f32(&cur_sr, n_tok * d), &format!("hcs_up_lo pack cur {ty:?} T{n_tok}"));
         }
