@@ -4,29 +4,7 @@
 
 ## Supported models and benchmark gains
 
-The [Qwen4-35B-A3B DFlash2 update](#qwen4-35b-a3b-dflash2-update-on-rtx-5090) reaches **713.43 tok/s** mean over three 3,000-token greedy runs on one RTX 5090 with zero diffs against plain decode (`2,261.38 GB/s` effective bandwidth). The [latest Inkling 2 CUDA benchmarks](#inkling-2-cuda-update-on-rtx-5090) reach **304.91 tok/s** on Mini with DSpark and **1,217.16 tok/s** across 16 users. The table below keeps the original head-to-head runs with `llama.cpp`.
-
-All throughput values are in `tok/s`. Every GGUF row compares `loopy` with `llama.cpp` on the same file, using speculative decoding where noted. On the RTX 5090 and the M1 Max the two engines ran in interleaved rounds. On the Mac mini M4 Pro, `loopy` ran 5 rounds against one stored `llama.cpp` run made earlier. Full tables, dates, parity checks, and Ollama comparisons live in [Benchmarks](#benchmarks).
-
-| Model | Hardware | Decode, tok/s | vs llama.cpp | Prefill, tok/s | vs llama.cpp | Batch, tok/s | vs llama.cpp |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Qwen4-35B-A3B `Q4_K_M` | RTX 5090, CUDA | 504.6 MTP⁶ | **2.51x** | 14,720 pp2048 | **2.12x** | 1,373 B=16 | **2.72x** |
-| Qwen4-35B-A3B `IQ2_XS` | M4 Pro, Metal | 73.8 MTP | **1.63x** | 566.6 pp512 | **1.80x** | 118.6 B=8 | **1.50x**¹ |
-| Inkling 2 Mini `NVFP4` | RTX 5090, CUDA | 290.5 DSpark | **2.30x**² | 20,026 pp2048 | **3.08x** | 1,182 B=16 | **3.64x**² |
-| Inkling 2 Mini Base `NVFP4` | RTX 5090, CUDA | 177.1 plain | **1.54x** | 17,573 pp2048 | **3.39x** | 1,004 B=16 | **3.29x** |
-| Inkling 2 Mini `UD-IQ3_XXS` | M4 Pro, Metal | 39.8 DSpark | **2.82x** | 350.3 pp512 | **1.35x** | 75.9 B=8 | n/a³ |
-| Inkling 2 Mini Base `3-bit`⁴ | M4 Pro, MLX | 58.1 plain | **2.83x**⁴ | 363.6 pp512 | **1.28x**⁴ | 136.6 B=8 | n/a⁴ |
-| Gemma 4 26B-A4B `Q4_0` | RTX 5090, CUDA | 368.1 tg128 | **1.17x** | 10,322 pp2048 | 0.66x | 1,217 B=16 | **2.05x** |
-| Gemma 4 26B-A4B `Q4_0`⁵ | M1 Max, Metal | 81.1 tg128 | **1.16x** | 506.7 pp2048 | 0.65x | 147.9 B=8 | **1.58x**⁵ |
-| Gemma 4 26B-A4B `UD-IQ3_XXS` | M4 Pro, Metal | 82.8 MTP | **1.36x** | 711.2 pp512 | **1.06x** | n/a | n/a |
-| Gemma 4 31B `UD-IQ3_XXS` | M4 Pro, Metal | 22.9 MTP | **1.22x** | 95.0 pp512 | **1.09x** | n/a | n/a |
-
-1. Qwen4-35B-A3B `IQ2_XS` on the Mac mini M4 Pro also reaches `120.9 tok/s` at B=16, where `llama.cpp` swaps at `3.6 tok/s`.
-2. Inkling 2 Mini `NVFP4` DSpark compares against `llama.cpp` plain decode because `llama.cpp` ran with no drafter; plain `loopy` decode is `220.7 tok/s`, `1.75x`. Separate runs on 2026-12-13 whose raw output is not in the repo reached `257.3 tok/s` with `--repack all`, `2.04x`, `3,223.7 tok/s` at B=64, and `6,405.8 tok/s` at B=128 `synthetic64`, where `llama.cpp` OOMs.
-3. Inkling 2 Mini `UD-IQ3_XXS` reaches `87.3 tok/s` at B=16; `llama.cpp` swaps at B=8, `2.4 tok/s`, and was not run at B=16.
-4. The MLX row compares the custom Metal MLX runner at 6-bit attention against stock `mlx_lm` at 8-bit attention, not `llama.cpp`. DSpark reaches `60.2` to `102.8 tok/s`, `2.96x` to `5.00x` against stock plain decode, and B=16 reaches `149.1 tok/s` with no stock batch run. Fast-runner numbers exist only as text in [scripts/inkling2_base_mlx/README.md](scripts/inkling2_base_mlx/README.md).
-5. Gemma 4 26B-A4B `Q4_0` on Apple M1 Max uses `0.55 GB` peak host RSS vs `10.78 GB` for `llama.cpp`. Its B=8 figure is decode-only; end-to-end B=8 is `52.7` against `73.8 tok/s`, `0.71x`. The `Q2_K` file on M1 Max runs `59.8 tok/s` on `tg128`, `0.93x`.
-6. With the NVFP4 DFlash2 block-diffusion drafter (`--assistant Qwen4-35B-A3B-Dflash2`), sustained 3,000-token single-user decode on RTX 5090 reaches `713.43 tok/s` mean with `0` greedy diffs vs `loopy:off` (see [Qwen4-35B-A3B DFlash2 update](#qwen4-35b-a3b-dflash2-update-on-rtx-5090)).
+The summary table, with the best result for each model and its speedup over `llama.cpp` and Ollama, is on the [front page](README.md#benchmark-gains). The sections below hold the runs behind it. On the RTX 5090 and the M1 Max the two engines ran in interleaved rounds. On the Mac mini M4 Pro, `loopy` ran 5 rounds against one stored `llama.cpp` run made earlier.
 
 `loopy` also supports Gemma 4 Dense, Gemma 4 Edge E2B and E4B, and Gemma 3.
 

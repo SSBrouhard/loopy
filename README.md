@@ -7,7 +7,31 @@
 
 Run GGUF language models locally on Apple Silicon Macs or Linux machines with NVIDIA GPUs. Chat in a terminal or browser, or connect an OpenAI or Anthropic client.
 
-[Quickstart](#quickstart) · [Models](#choose-a-model) · [API](#call-the-api) · [Docker](docs/usage.md#docker) · [Benchmarks](BENCHMARKS.md)
+[Quickstart](#quickstart) · [Models](#choose-a-model) · [API](#call-the-api) · [Docker](docs/usage.md#docker) · [Benchmark gains](#benchmark-gains) · [Full benchmarks](BENCHMARKS.md)
+
+## Benchmark gains
+
+Best measured `loopy` throughput for each supported model, with the speedup over `llama.cpp` and Ollama on the same model file and machine. Throughput is in `tok/s`, and a ratio above `1.00x` means `loopy` is faster. Ollama was run on two of the RTX 5090 rows. Run details, dates and parity checks are in [BENCHMARKS.md](BENCHMARKS.md).
+
+| Model | Hardware | Best decode, tok/s | vs llama.cpp | vs Ollama | Prefill, tok/s | vs llama.cpp | Batch, tok/s | vs llama.cpp |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen4-35B-A3B `Q4_K_M` | RTX 5090, CUDA | 713.4 DFlash2¹ | **3.56x**¹ | **3.49x**¹ | 14,720 pp2048 | **2.12x** | 1,373 B=16 | **2.72x** |
+| Qwen4-35B-A3B `IQ2_XS` | M4 Pro, Metal | 73.8 MTP | **1.63x** | n/a | 566.6 pp512 | **1.80x** | 118.6 B=8 | **1.50x** |
+| Inkling 2 Mini `NVFP4` | RTX 5090, CUDA | 304.9 DSpark² | **2.41x**² | n/a | 20,026 pp2048 | **3.08x** | 1,217 B=16² | **3.75x**² |
+| Inkling 2 Mini Base `NVFP4` | RTX 5090, CUDA | 182.5 plain² | **1.58x**² | n/a | 17,573 pp2048 | **3.39x** | 1,028 B=16² | **3.37x**² |
+| Inkling 2 Mini `UD-IQ3_XXS` | M4 Pro, Metal | 39.8 DSpark | **2.82x** | n/a | 350.3 pp512 | **1.35x** | 75.9 B=8 | n/a³ |
+| Inkling 2 Mini Base `3-bit` | M4 Pro, MLX | 58.1 plain | **2.83x**⁴ | n/a | 363.6 pp512 | **1.28x**⁴ | 136.6 B=8 | n/a |
+| Gemma 4 26B-A4B `Q4_0` | RTX 5090, CUDA | 368.1 tg128 | **1.17x** | **1.27x**⁶ | 10,322 pp2048 | 0.66x | 1,217 B=16 | **2.05x** |
+| Gemma 4 26B-A4B `Q4_0` | M1 Max, Metal | 81.1 tg128 | **1.16x** | n/a | 506.7 pp2048 | 0.65x | 147.9 B=8 | **1.58x**⁵ |
+| Gemma 4 26B-A4B `UD-IQ3_XXS` | M4 Pro, Metal | 82.8 MTP | **1.36x** | n/a | 711.2 pp512 | **1.06x** | n/a | n/a |
+| Gemma 4 31B `UD-IQ3_XXS` | M4 Pro, Metal | 22.9 MTP | **1.22x** | n/a | 95.0 pp512 | **1.09x** | n/a | n/a |
+
+1. `713.43 tok/s` is the mean of three 3,000-token greedy runs of one prompt on 2026-12-16 with the [DFlash2 drafter](BENCHMARKS.md#qwen4-35b-a3b-dflash2-update-on-rtx-5090), with `0` token differences from plain `loopy` decode. `llama.cpp` and Ollama were not run on that prompt. The ratios use their best single-user decode from the earlier 4-prompt, 128-token comparison, `200.64` and `204.63 tok/s`. In that paired comparison `loopy` with MTP reached `504.55 tok/s`, `2.51x` and `2.47x`.
+2. Decode and B=16 figures come from a `loopy`-only run on 2026-12-15. The `llama.cpp` figures come from the paired run on 2026-12-14, where `loopy` measured `290.5 tok/s` DSpark (`2.30x`) and `1,182 tok/s` at B=16 (`3.64x`) on Mini, and `177.1 tok/s` (`1.54x`) and `1,004 tok/s` (`3.29x`) on Mini Base. The Mini DSpark ratio is against `llama.cpp` plain decode, which ran with no drafter.
+3. `llama.cpp` swaps at B=8 on this machine, at `2.4 tok/s`.
+4. The MLX row compares the custom Metal MLX runner with stock `mlx_lm`, not `llama.cpp`.
+5. Decode only. End to end, the same batch runs at `0.71x` of `llama.cpp`.
+6. Against Ollama 0.40.21 at `289.65 tok/s` on `tg128`, from a separate 2-round run in [bench/results/ollama_5090.json](bench/results/ollama_5090.json).
 
 ## Quickstart
 
@@ -80,7 +104,7 @@ By default, only this machine can reach the server. Set `LOOPY_API_KEY` before b
 
 ## Benchmarks
 
-On one RTX 5090, Qwen4-35B-A3B reached **713.43 tok/s** with the DFlash2 drafter, and Inkling 2 Mini reached **304.91 tok/s** with DSpark for one user and **1,217.16 tok/s** in aggregate for 16 users. [Full results and charts](BENCHMARKS.md) include Apple Silicon runs and comparisons with llama.cpp.
+The [summary table](#benchmark-gains) at the top of this page has the best result for each model. [Full results and charts](BENCHMARKS.md) add per-prompt tables, parity checks, Apple Silicon runs and the Ollama comparisons.
 
 ## License
 
