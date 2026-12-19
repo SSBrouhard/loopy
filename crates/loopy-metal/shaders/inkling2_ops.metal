@@ -2183,6 +2183,19 @@ inline float ink2_row_x(
     return sum;
 }
 
+// Threads per threadgroup of `ink2_row_fused` (`ROW_FUSED_TPG` on the host).
+#define RF_TPG 1024u
+#define RF_NSG (RF_TPG / 32u)
+
+inline float ink2_rf_tg_sum(float val, uint sgid, uint lane, threadgroup float* sg_sums) {
+    val = simd_sum(val);
+    if (lane == 0u) sg_sums[sgid] = val;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = simd_sum((lane < RF_NSG) ? sg_sums[lane] : 0.0f);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return total;
+}
+
 kernel void ink2_row_fused(
     device const float* x [[buffer(0)]],
     device const float* wts [[buffer(1)]],
@@ -2201,9 +2214,9 @@ kernel void ink2_row_fused(
     uint sgid [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
 {
-    threadgroup float sg_sums[8];
+    threadgroup float sg_sums[RF_NSG];
     threadgroup float weights[INK2_MIX_MAX_Q * INK2_MIX_MAX_STATES];
-    threadgroup float sg_sums_all[INK2_MIX_MAX_STATES * INK2_MIX_MAX_Q * 8];
+    threadgroup float sg_sums_all[INK2_MIX_MAX_STATES * INK2_MIX_MAX_Q * RF_NSG];
     if (t >= p.n_tok) return;
 
     // ---- phase 1: (combine) + short conv + residual / block push (ink2_short_conv_resid) ----
@@ -2215,7 +2228,7 @@ kernel void ink2_row_fused(
     device float* bt = (device float*)((device uchar*)blocks_arena + p.state_offs[0]) + size_t(t) * p.block_t_stride;
 
     float ss = 0.0f;
-    for (uint c = tid; c < p.dim; c += 256u) {
+    for (uint c = tid; c < p.dim; c += RF_TPG) {
         device const float* wc = conv_w + size_t(c) * p.conv_k;
         float x0 = ink2_row_x(x, wts, p, t, c);
         float sum = x0 * wc[p.conv_k - 1u];
@@ -2244,13 +2257,13 @@ kernel void ink2_row_fused(
     if (p.write_hist != 0u) {
         uint wh = pos % p.hist_rows;
         device float* hdst = my_hist + size_t(wh) * p.hist_stride + p.hist_off;
-        for (uint c = tid; c < p.dim; c += 256u) hdst[c] = ink2_row_x(x, wts, p, t, c);
+        for (uint c = tid; c < p.dim; c += RF_TPG) hdst[c] = ink2_row_x(x, wts, p, t, c);
     }
 
     if (p.mode == 2u) {
-        ss = ink2o_tg_sum_256(ss, sgid, lane, sg_sums);
+        ss = ink2_rf_tg_sum(ss, sgid, lane, sg_sums);
         float inv = rsqrt(ss / float(p.dim) + 1e-6f);
-        for (uint c = tid; c < p.dim; c += 256u) bt[c] = rt[c] * inv;
+        for (uint c = tid; c < p.dim; c += RF_TPG) bt[c] = rt[c] * inv;
     }
 
     if (p.n_queries == 0u) return;
@@ -2262,12 +2275,12 @@ kernel void ink2_row_fused(
     ss = 0.0f;
     {
         device const float4* curt4 = (device const float4*)curt;
-        for (uint i = tid; i < d4; i += 256u) {
+        for (uint i = tid; i < d4; i += RF_TPG) {
             float4 v = curt4[i];
             ss = fma(v.w, v.w, fma(v.z, v.z, fma(v.y, v.y, fma(v.x, v.x, ss))));
         }
     }
-    ss = ink2o_tg_sum_256(ss, sgid, lane, sg_sums);
+    ss = ink2_rf_tg_sum(ss, sgid, lane, sg_sums);
     float inv_cur = rsqrt(ss / float(p.dim) + p.mix_eps);
 
     uint n_states = p.n_blocks + 1u;
@@ -2290,7 +2303,7 @@ kernel void ink2_row_fused(
                 st4[kk] = (device const float4*)st;
                 ksc[kk] = (k < p.n_blocks) ? 1.0f : inv_cur;
             }
-            for (uint i = tid; i < d4b; i += 256u) {
+            for (uint i = tid; i < d4b; i += RF_TPG) {
                 float4 sv[4];
                 for (uint kk = 0u; kk < 4u; ++kk) sv[kk] = st4[kk][i] * ksc[kk];
                 for (uint q = 0u; q < p.n_queries; ++q) {
@@ -2304,7 +2317,7 @@ kernel void ink2_row_fused(
                 if (k >= n_states) break;
                 for (uint q = 0u; q < p.n_queries; ++q) {
                     float sg_tot = simd_sum(qdot[kk][q]);
-                    if (lane == 0u) sg_sums_all[(k * INK2_MIX_MAX_Q + q) * 8u + sgid] = sg_tot;
+                    if (lane == 0u) sg_sums_all[(k * INK2_MIX_MAX_Q + q) * RF_NSG + sgid] = sg_tot;
                 }
             }
         }
@@ -2312,7 +2325,7 @@ kernel void ink2_row_fused(
         if (sgid == 0u) {
             for (uint k = 0u; k < n_states; ++k) {
                 for (uint q = 0u; q < p.n_queries; ++q) {
-                    float total = simd_sum((lane < 8u) ? sg_sums_all[(k * INK2_MIX_MAX_Q + q) * 8u + lane] : 0.0f);
+                    float total = simd_sum((lane < RF_NSG) ? sg_sums_all[(k * INK2_MIX_MAX_Q + q) * RF_NSG + lane] : 0.0f);
                     if (lane == 0u) weights[q * INK2_MIX_MAX_STATES + k] = total * p.mix_scale;
                 }
             }
@@ -2337,7 +2350,7 @@ kernel void ink2_row_fused(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (uint i = tid; i < d4; i += 256u) {
+    for (uint i = tid; i < d4; i += RF_TPG) {
         float4 acc[INK2_MIX_MAX_Q];
         for (uint q = 0u; q < INK2_MIX_MAX_Q; ++q) acc[q] = float4(0.0f);
         for (uint k = 0u; k < n_states; ++k) {
@@ -2363,15 +2376,15 @@ kernel void ink2_row_fused(
     device float* yr = norm_out + size_t(t) * p.norm_out_stride;
     float nss = 0.0f;
     device const float4* xr4 = (device const float4*)xr;
-    for (uint i = tid; i < d4; i += 256u) {
+    for (uint i = tid; i < d4; i += RF_TPG) {
         float4 v = xr4[i];
         nss = fma(v.w, v.w, fma(v.z, v.z, fma(v.y, v.y, fma(v.x, v.x, nss))));
     }
-    nss = ink2o_tg_sum_256(nss, sgid, lane, sg_sums);
+    nss = ink2_rf_tg_sum(nss, sgid, lane, sg_sums);
     float ninv = rsqrt(nss / float(p.dim) + p.norm_eps);
     device float4* yr4 = (device float4*)yr;
     device const float4* w4 = (device const float4*)norm_w;
-    for (uint i = tid; i < d4; i += 256u) {
+    for (uint i = tid; i < d4; i += RF_TPG) {
         float4 y = xr4[i] * ninv;
         y *= w4[i];
         yr4[i] = y;

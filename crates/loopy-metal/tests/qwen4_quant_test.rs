@@ -249,6 +249,7 @@ fn run_gemv(c: &Ctx, mats: &[(QuantType, usize, usize, Vec<u8>)], x: &[f32], x_s
             cols: m.2 as u32,
             out: outs[i].clone(),
             out_stride: m.1 as u32,
+            ilv: false,
         })
         .collect();
     c.run(|cmd| c.k.gemv_multi(cmd, &qm, &xv, x_stride as u32, n_tok as u32, &Q4Epilogue::None).unwrap());
@@ -369,7 +370,7 @@ fn gemv_multi_mixed_types_and_hc_combine() {
         let res0 = Rng::new(79).vec(n_tok * 4 * rows, 1.0);
         let hc_li = Rng::new(80).vec(n_tok * 260, 2.0);
         let (wv, xv, resv, hv) = (c.bytes(&w), c.f32s(&x), c.f32s(&res0), c.f32s(&hc_li));
-        let mat = Q4Mat { w: wv, ty, rows: rows as u32, cols: cols as u32, out: resv.clone(), out_stride: 0 };
+        let mat = Q4Mat { w: wv, ty, rows: rows as u32, cols: cols as u32, out: resv.clone(), out_stride: 0, ilv: false };
         // CommandBatch holds unretained references: keep `mat` (and its buffers) alive past commit.
         let mats = [mat];
         c.run(|cmd| {
@@ -1261,7 +1262,7 @@ fn gemm_prefill_all_types() {
             let wd = dequant(ty, &w, rows, cols);
             let x = Rng::new(71).vec(n_tok * cols, 1.0);
             let (wv, xv, out) = (c.bytes(&w), c.f32s(&x), c.zeros(n_tok * rows * 4));
-            let mat = Q4Mat { w: wv, ty, rows: rows as u32, cols: cols as u32, out: out.clone(), out_stride: rows as u32 };
+            let mat = Q4Mat { w: wv, ty, rows: rows as u32, cols: cols as u32, out: out.clone(), out_stride: rows as u32, ilv: false };
             c.run(|cmd| c.k.gemm_prefill(cmd, &mat, &xv, cols as u32, n_tok as u32, &Q4Epilogue::None).unwrap());
             let got = read_f32(&out, n_tok * rows);
             for t in 0..n_tok {
@@ -1372,7 +1373,7 @@ fn gemm_prefill_tiles_bitwise() {
                 let mut outs = Vec::new();
                 for tile in [0u32, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11] {
                     let out = c.f32s(&Rng::new(303).vec(n_out, 1.0));
-                    let mat = Q4Mat { w: wv.clone(), ty, rows: rows as u32, cols: cols as u32, out: out.clone(), out_stride: stride as u32 };
+                    let mat = Q4Mat { w: wv.clone(), ty, rows: rows as u32, cols: cols as u32, out: out.clone(), out_stride: stride as u32, ilv: false };
                     let epi = if hc { Q4Epilogue::HcCombine { hc_li: hc_li.clone(), shape } } else { Q4Epilogue::None };
                     c.run(|cmd| c.k.gemm_prefill_tiled(cmd, &mat, &xv, cols as u32, n_tok as u32, &epi, tile).unwrap());
                     outs.push(read_f32(&out, n_out));
@@ -1407,7 +1408,7 @@ fn gemv_wide_all_types() {
             let x = Rng::new(951).vec(cols, 1.0);
             let (wv, xv, out) = (c.bytes(&w), c.f32s(&x), c.zeros(rows * 4));
             // The weight view must outlive the command buffer, so the matrix holds a clone.
-            let mat = Q4Mat { w: wv.clone(), ty, rows: rows as u32, cols: cols as u32, out: out.clone(), out_stride: rows as u32 };
+            let mat = Q4Mat { w: wv.clone(), ty, rows: rows as u32, cols: cols as u32, out: out.clone(), out_stride: rows as u32, ilv: false };
             for rph in [4u32, 8, 16] {
                 c.run(|cmd| c.k.gemv_wide(cmd, std::slice::from_ref(&mat), &xv, cols as u32, rph).unwrap());
                 let got = read_f32(&out, rows);
@@ -1439,7 +1440,7 @@ fn mmh_q8_0_odd_columns() {
         let mut base: Vec<f32> = Vec::new();
         for (rg, ks) in [(1u32, 4u32), (2, 4)] {
             let out = c.zeros(n_tok * rows * 4);
-            let mat = Q4Mat { w: wv.clone(), ty, rows: rows as u32, cols: cols as u32, out: out.clone(), out_stride: rows as u32 };
+            let mat = Q4Mat { w: wv.clone(), ty, rows: rows as u32, cols: cols as u32, out: out.clone(), out_stride: rows as u32, ilv: false };
             c.run(|cmd| c.k.mmh_multi(cmd, std::slice::from_ref(&mat), &xh, cols as u32, n_tok as u32, rg, ks, 1, None).unwrap());
             let got = read_f32(&out, n_tok * rows);
             for t in 0..n_tok {
@@ -1455,7 +1456,7 @@ fn mmh_q8_0_odd_columns() {
             }
         }
         let out = c.zeros(n_tok * rows * 4);
-        let mat = Q4Mat { w: wv.clone(), ty, rows: rows as u32, cols: cols as u32, out, out_stride: rows as u32 };
+        let mat = Q4Mat { w: wv.clone(), ty, rows: rows as u32, cols: cols as u32, out, out_stride: rows as u32, ilv: false };
         let cmd = CommandBatch::begin_concurrent(&c.dev, None, Some("q4q_test")).unwrap();
         assert!(c.k.mmh_multi(&cmd, std::slice::from_ref(&mat), &xh, cols as u32, n_tok as u32, 1, 8, 2, None).is_err());
         cmd.commit_and_wait().unwrap();
@@ -1486,7 +1487,7 @@ fn mmh_all_types() {
             for (rg, ks, tt) in [(2u32, 4u32, 1u32), (1, 4, 1), (1, 8, 1), (1, 8, 2)] {
                 let out = c.zeros(n_tok * rows * 4 + 64);
                 let out2 = c.zeros(n_tok * rows * 4);
-                let mat = Q4Mat { w: wv.clone(), ty, rows: rows as u32, cols: cols as u32, out: out.clone(), out_stride: rows as u32 };
+                let mat = Q4Mat { w: wv.clone(), ty, rows: rows as u32, cols: cols as u32, out: out.clone(), out_stride: rows as u32, ilv: false };
                 let mat2 = Q4Mat { out: out2.clone(), ..mat.clone() };
                 c.run(|cmd| c.k.mmh_multi(cmd, &[mat.clone(), mat2], &xh, cols as u32, n_tok as u32, rg, ks, tt, None).unwrap());
                 let got = read_f32(&out, n_tok * rows + 16);
@@ -1514,7 +1515,7 @@ fn mmh_all_types() {
             for nk in [2u32, 4] {
                 let stride = rows + 4;
                 let out = c.zeros(n_tok * stride * 4);
-                let mat = Q4Mat { w: wv.clone(), ty, rows: rows as u32, cols: cols as u32, out: out.clone(), out_stride: stride as u32 };
+                let mat = Q4Mat { w: wv.clone(), ty, rows: rows as u32, cols: cols as u32, out: out.clone(), out_stride: stride as u32, ilv: false };
                 if !Qwen4QuantKernels::mmh_can_split(&mat, nk) {
                     continue;
                 }
@@ -1566,7 +1567,7 @@ fn mma_all_types() {
             let (wv, xv) = (c.bytes(&w), c.f32s(&x));
             let run = |n: usize, nr: u32, rt: u32, nsg: u32| -> Vec<f32> {
                 let out = c.zeros(n * rows * 4);
-                let mat = Q4Mat { w: wv.clone(), ty, rows: rows as u32, cols: cols as u32, out: out.clone(), out_stride: rows as u32 };
+                let mat = Q4Mat { w: wv.clone(), ty, rows: rows as u32, cols: cols as u32, out: out.clone(), out_stride: rows as u32, ilv: false };
                 c.run(|cmd| c.k.mma_multi_tiled(cmd, &[mat], &xv, cols as u32, n as u32, nr, rt, nsg, false).unwrap());
                 read_f32(&out, n * rows)
             };
@@ -1597,7 +1598,7 @@ fn mma_all_types() {
         let (wv, xv) = (c.bytes(&w), c.f32s(&x));
         for (nr, rt) in [(4u32, 1u32), (2, 8)] {
             let out = c.zeros(n_tok * rows * 4);
-            let mat = Q4Mat { w: wv.clone(), ty, rows: rows as u32, cols: cols as u32, out: out.clone(), out_stride: rows as u32 };
+            let mat = Q4Mat { w: wv.clone(), ty, rows: rows as u32, cols: cols as u32, out: out.clone(), out_stride: rows as u32, ilv: false };
             c.run(|cmd| c.k.mma_multi_tiled(cmd, &[mat], &xv, cols as u32, n_tok as u32, nr, rt, 2, true).unwrap());
             let got = read_f32(&out, n_tok * rows);
             for t in 0..n_tok {
@@ -1619,7 +1620,7 @@ fn mma_all_types() {
         .iter()
         .zip(&ws)
         .zip(&outs)
-        .map(|(((ty, rows), w), o)| Q4Mat { w: c.bytes(w), ty: *ty, rows: *rows as u32, cols: cols as u32, out: o.clone(), out_stride: *rows as u32 })
+        .map(|(((ty, rows), w), o)| Q4Mat { w: c.bytes(w), ty: *ty, rows: *rows as u32, cols: cols as u32, out: o.clone(), out_stride: *rows as u32, ilv: false })
         .collect();
     c.run(|cmd| c.k.mma_multi_tiled(cmd, &mats, &xv, cols as u32, n_tok as u32, 2, 1, 2, false).unwrap());
     for (((ty, rows), w), o) in specs.iter().zip(&ws).zip(&outs) {
@@ -1650,14 +1651,14 @@ fn gemm_batch_tiles_match_gemv() {
                 let stride = if hc { 4 * rows } else { rows };
                 let out_ref = if hc { c.f32s(&res0) } else { c.zeros(n_out * 4) };
                 let epi_ref = if hc { Q4Epilogue::HcCombine { hc_li: hc_li.clone(), shape } } else { Q4Epilogue::None };
-                let mat_ref = Q4Mat { w: wv.clone(), ty, rows: rows as u32, cols: cols as u32, out: out_ref.clone(), out_stride: stride as u32 };
+                let mat_ref = Q4Mat { w: wv.clone(), ty, rows: rows as u32, cols: cols as u32, out: out_ref.clone(), out_stride: stride as u32, ilv: false };
                 c.run(|cmd| c.k.gemv_multi(cmd, &[mat_ref], &xv, cols as u32, n_tok as u32, &epi_ref).unwrap());
                 let g_ref = read_f32(&out_ref, n_out);
 
                 for tile in [8u32, 9, 10, 11] {
                     let out = if hc { c.f32s(&res0) } else { c.zeros(n_out * 4) };
                     let epi = if hc { Q4Epilogue::HcCombine { hc_li: hc_li.clone(), shape } } else { Q4Epilogue::None };
-                    let mat = Q4Mat { w: wv.clone(), ty, rows: rows as u32, cols: cols as u32, out: out.clone(), out_stride: stride as u32 };
+                    let mat = Q4Mat { w: wv.clone(), ty, rows: rows as u32, cols: cols as u32, out: out.clone(), out_stride: stride as u32, ilv: false };
                     c.run(|cmd| c.k.gemm_prefill_tiled(cmd, &mat, &xv, cols as u32, n_tok as u32, &epi, tile).unwrap());
                     let g = read_f32(&out, n_out);
                     let scale = g_ref.iter().fold(1e-6f32, |m, v| m.max(v.abs()));
@@ -1666,7 +1667,7 @@ fn gemm_batch_tiles_match_gemv() {
                 }
                 let out_b = if hc { c.f32s(&res0) } else { c.zeros(n_out * 4) };
                 let epi_b = if hc { Q4Epilogue::HcCombine { hc_li: hc_li.clone(), shape } } else { Q4Epilogue::None };
-                let mat_b = Q4Mat { w: wv.clone(), ty, rows: rows as u32, cols: cols as u32, out: out_b.clone(), out_stride: stride as u32 };
+                let mat_b = Q4Mat { w: wv.clone(), ty, rows: rows as u32, cols: cols as u32, out: out_b.clone(), out_stride: stride as u32, ilv: false };
                 c.run(|cmd| c.k.gemm_batch(cmd, &mat_b, &xv, cols as u32, n_tok as u32, &epi_b).unwrap());
                 let gb = read_f32(&out_b, n_out);
                 let scale = g_ref.iter().fold(1e-6f32, |m, v| m.max(v.abs()));
@@ -2109,7 +2110,7 @@ fn bench() {
             let qm: Vec<Q4Mat> = mats
                 .iter()
                 .zip(&outs)
-                .map(|(m, o)| Q4Mat { w: m.0.clone(), ty: m.2, rows: m.3 as u32, cols: m.4 as u32, out: o.clone(), out_stride: m.3 as u32 })
+                .map(|(m, o)| Q4Mat { w: m.0.clone(), ty: m.2, rows: m.3 as u32, cols: m.4 as u32, out: o.clone(), out_stride: m.3 as u32, ilv: false })
                 .collect();
             let cols = mats[0].4 as u32;
             let ms = bench_time(&c, iters, &|cmd| c.k.gemv_multi(cmd, &qm, &x, cols, n_tok, &Q4Epilogue::None).unwrap());
@@ -2189,7 +2190,7 @@ fn bench() {
         let n_tok = 512u32;
         let xs = c.f32s(&Rng::new(2).vec(n_tok as usize * cols, 1.0));
         let out = c.zeros(n_tok as usize * rows * 4);
-        let mat = Q4Mat { w: wv, ty, rows: rows as u32, cols: cols as u32, out, out_stride: rows as u32 };
+        let mat = Q4Mat { w: wv, ty, rows: rows as u32, cols: cols as u32, out, out_stride: rows as u32, ilv: false };
         let ms = bench_time(&c, 3, &|cmd| c.k.gemm_prefill(cmd, &mat, &xs, cols as u32, n_tok, &Q4Epilogue::None).unwrap());
         let flops = 2.0 * rows as f64 * cols as f64 * n_tok as f64;
         eprintln!("BENCH gemm_prefill {ty:?} {rows}x{cols} T{n_tok}: {:.2} ms, {:.0} GFLOP/s", ms, flops / (ms * 1e-3) / 1e9);
@@ -2269,7 +2270,7 @@ fn bench_prefill() {
         for (i, (name, ty, rows, cols, uses)) in dense.iter().enumerate() {
             let hc = name.ends_with("+hc");
             let o = if hc { res.clone() } else { out.clone() };
-            let mat = Q4Mat { w: wd[i].clone(), ty: *ty, rows: *rows as u32, cols: *cols as u32, out: o, out_stride: if hc { 8192 } else { *rows as u32 } };
+            let mat = Q4Mat { w: wd[i].clone(), ty: *ty, rows: *rows as u32, cols: *cols as u32, out: o, out_stride: if hc { 8192 } else { *rows as u32 }, ilv: false };
             let epi = if hc { Q4Epilogue::HcCombine { hc_li: hc_li.clone(), shape } } else { Q4Epilogue::None };
             let tiles: Vec<u32> = std::env::var("LOOPY_PF_TILES").unwrap_or("0".into()).split(',').map(|x| x.parse().unwrap()).collect();
             for (ti, &tile) in tiles.iter().enumerate() {
@@ -2417,7 +2418,7 @@ fn bench_gemma31() {
         let qm: Vec<Q4Mat> = mats
             .iter()
             .zip(&outs)
-            .map(|(m, o)| Q4Mat { w: m.0.clone(), ty: m.2, rows: m.3 as u32, cols: m.4 as u32, out: o.clone(), out_stride: m.3 as u32 })
+            .map(|(m, o)| Q4Mat { w: m.0.clone(), ty: m.2, rows: m.3 as u32, cols: m.4 as u32, out: o.clone(), out_stride: m.3 as u32, ilv: false })
             .collect();
         for (ti, &n_tok) in t_dec.iter().enumerate() {
             let ms = bench_time(&c, 5, &|cmd| c.k.gemv_multi(cmd, &qm, &x, cols, n_tok, &Q4Epilogue::None).unwrap());
@@ -2538,7 +2539,7 @@ fn bench_gemma_26b_dense() {
         }
         if Qwen4QuantKernels::supports(ty) && cols % 256 == 0 {
             for rph in [2u32, 4, 8] {
-                let m = [Q4Mat { w: w.clone(), ty, rows: rows as u32, cols: cols as u32, out: y.clone(), out_stride: rows as u32 }];
+                let m = [Q4Mat { w: w.clone(), ty, rows: rows as u32, cols: cols as u32, out: y.clone(), out_stride: rows as u32, ilv: false }];
                 let ms = bench_time(&c, iters, &|cmd| {
                     if rph == 2 {
                         c.k.gemv_multi(cmd, &m, &x, cols as u32, 1, &Q4Epilogue::None).unwrap();
@@ -2573,11 +2574,11 @@ fn bench_gemma_26b_dense() {
         });
         report(&format!("gemma qkv {name} fused"), bytes, ms);
         let mut m = vec![
-            Q4Mat { w: wq.clone(), ty, rows: q_rows as u32, cols: d as u32, out: yq.clone(), out_stride: q_rows as u32 },
-            Q4Mat { w: wk.clone(), ty, rows: kv_rows as u32, cols: d as u32, out: yk.clone(), out_stride: kv_rows as u32 },
+            Q4Mat { w: wq.clone(), ty, rows: q_rows as u32, cols: d as u32, out: yq.clone(), out_stride: q_rows as u32, ilv: false },
+            Q4Mat { w: wk.clone(), ty, rows: kv_rows as u32, cols: d as u32, out: yk.clone(), out_stride: kv_rows as u32, ilv: false },
         ];
         if !k_eq_v {
-            m.push(Q4Mat { w: wv.clone(), ty, rows: kv_rows as u32, cols: d as u32, out: yv.clone(), out_stride: kv_rows as u32 });
+            m.push(Q4Mat { w: wv.clone(), ty, rows: kv_rows as u32, cols: d as u32, out: yv.clone(), out_stride: kv_rows as u32, ilv: false });
         }
         for rph in [2u32, 4] {
             let ms = bench_time(&c, iters, &|cmd| {
@@ -2601,8 +2602,8 @@ fn bench_gemma_26b_dense() {
         });
         report("gemma mlp gate+up fused", bytes, ms);
         let m = [
-            Q4Mat { w: wg.clone(), ty, rows: ff as u32, cols: d as u32, out: yg.clone(), out_stride: ff as u32 },
-            Q4Mat { w: wu.clone(), ty, rows: ff as u32, cols: d as u32, out: yu.clone(), out_stride: ff as u32 },
+            Q4Mat { w: wg.clone(), ty, rows: ff as u32, cols: d as u32, out: yg.clone(), out_stride: ff as u32, ilv: false },
+            Q4Mat { w: wu.clone(), ty, rows: ff as u32, cols: d as u32, out: yu.clone(), out_stride: ff as u32, ilv: false },
         ];
         for rph in [2u32, 4] {
             let ms = bench_time(&c, iters, &|cmd| {
@@ -2661,7 +2662,7 @@ fn bench_gemma_26b_windows() {
             });
             show("gemma", ms);
             if Qwen4QuantKernels::supports(ty) && cols % 256 == 0 {
-                let m = [Q4Mat { w: w.clone(), ty, rows: rows as u32, cols: cols as u32, out: y.clone(), out_stride: rows as u32 }];
+                let m = [Q4Mat { w: w.clone(), ty, rows: rows as u32, cols: cols as u32, out: y.clone(), out_stride: rows as u32, ilv: false }];
                 let ms = bench_time(&c, iters, &|cmd| {
                     if n_tok <= 2 {
                         c.k.gemv_multi(cmd, &m, &x, cols as u32, n_tok, &Q4Epilogue::None).unwrap();
@@ -2852,7 +2853,7 @@ fn bench_gemma_26b_verify() {
             let mut add = |tag: &str, ms: f64| line.push_str(&format!(" {tag} {:.1}", ms * 1000.0));
             add("generic", bench_time(&c, 10, &|cmd| gk.linear_forward(cmd, ty, &w, &x, &y, ru, cu, n_tok).unwrap()));
             if Qwen4QuantKernels::supports(ty) && cols % 256 == 0 {
-                let m = [Q4Mat { w: w.clone(), ty, rows: ru, cols: cu, out: y.clone(), out_stride: ru }];
+                let m = [Q4Mat { w: w.clone(), ty, rows: ru, cols: cu, out: y.clone(), out_stride: ru, ilv: false }];
                 if n_tok == 1 {
                     add("gemv_wide4", bench_time(&c, 10, &|cmd| c.k.gemv_wide(cmd, &m, &x, cu, 4).unwrap()));
                 }
@@ -2868,4 +2869,170 @@ fn bench_gemma_26b_verify() {
             eprintln!("{line}");
         }
     }
+}
+
+/// Gemma 4 31B dense decode GEMVs at real shapes (`LOOPY_Q4Q_BENCH_GEMMA=1`).
+#[test]
+fn bench_gemma_dense() {
+    if std::env::var("LOOPY_Q4Q_BENCH_GEMMA").is_err() {
+        eprintln!("set LOOPY_Q4Q_BENCH_GEMMA=1 to run");
+        return;
+    }
+    let c = ctx();
+    let iters = 10;
+    let x = c.f32s(&Rng::new(1).vec(4 * 21504, 1.0));
+    /// (type, rows, cols) of each matrix in a group.
+    type Mats = Vec<(QuantType, usize, usize)>;
+    let groups: [(&str, Mats); 7] = [
+        ("ref Q4_K 21504x5376", vec![(QuantType::Q4K, 21504, 5376)]),
+        ("ref Q6_K 21504x5376", vec![(QuantType::Q6K, 21504, 5376)]),
+        ("ref IQ4_XS 21504x5376", vec![(QuantType::IQ4XS, 21504, 5376)]),
+        ("ffn gate+up IQ3_XXS 2x21504x5376", vec![(QuantType::IQ3XXS, 21504, 5376), (QuantType::IQ3XXS, 21504, 5376)]),
+        ("ffn down IQ3_XXS 5376x21504", vec![(QuantType::IQ3XXS, 5376, 21504)]),
+        ("attn_output IQ3_S 5376x8192", vec![(QuantType::IQ3S, 5376, 8192)]),
+        ("q+k IQ2_S + v IQ3_XXS", vec![(QuantType::IQ2S, 8192, 5376), (QuantType::IQ2S, 4096, 5376), (QuantType::IQ3XXS, 4096, 5376)]),
+    ];
+    let rphs: Vec<u32> = std::env::var("LOOPY_Q4Q_BENCH_RPH")
+        .ok()
+        .map(|v| v.split(',').filter_map(|s| s.trim().parse().ok()).collect())
+        .unwrap_or_else(|| vec![4]);
+    for (name, specs) in groups.iter() {
+        let mats: Vec<(BufferView, usize, QuantType, usize, usize)> = specs
+            .iter()
+            .enumerate()
+            .map(|(i, &(ty, r, cc))| {
+                let w = rand_weights(ty, r, cc, 10 + i as u64);
+                (c.bytes(&w), w.len(), ty, r, cc)
+            })
+            .collect();
+        let bytes: f64 = mats.iter().map(|m| m.1 as f64).sum();
+        let outs: Vec<BufferView> = mats.iter().map(|m| c.zeros(m.3 * 4)).collect();
+        let qm: Vec<Q4Mat> = mats
+            .iter()
+            .zip(&outs)
+            .map(|(m, o)| Q4Mat { w: m.0.clone(), ty: m.2, rows: m.3 as u32, cols: m.4 as u32, out: o.clone(), out_stride: m.3 as u32, ilv: false })
+            .collect();
+        let cols = mats[0].4 as u32;
+        for &rph in &rphs {
+            let ms = bench_time(&c, iters, &|cmd| c.k.gemv_wide(cmd, &qm, &x, cols, rph).unwrap());
+            report(&format!("{name} rph{rph}"), bytes, ms);
+        }
+        if specs.iter().all(|s| ilv_words(s.0).is_some()) {
+            let qi: Vec<Q4Mat> = specs
+                .iter()
+                .enumerate()
+                .zip(&outs)
+                .map(|((i, &(ty, r, cc)), o)| {
+                    let w = rand_weights(ty, r, cc, 10 + i as u64);
+                    Q4Mat { w: c.bytes(&ilv_pack(ty, &w, r, cc)), ty, rows: r as u32, cols: cc as u32, out: o.clone(), out_stride: r as u32, ilv: true }
+                })
+                .collect();
+            for &rph in &rphs {
+                let ms = bench_time(&c, iters, &|cmd| c.k.gemv_wide(cmd, &qi, &x, cols, rph).unwrap());
+                report(&format!("{name} ilv rph{rph}"), bytes, ms);
+            }
+        }
+    }
+}
+
+/// GGUF rows in the 4-row interleaved .loopy-pack layout (`FC_ILV`).
+fn ilv_pack(ty: QuantType, w: &[u8], rows: usize, cols: usize) -> Vec<u8> {
+    let words = ilv_words(ty).expect("interleaved type") as usize;
+    let n_blocks = cols / 256;
+    let block_bytes = ty.row_bytes(256);
+    let mut out = vec![0u8; rows / 4 * n_blocks * words * 16];
+    loopy_gguf::pack_q4q_ilv4_groups(w, block_bytes, n_blocks, words, rows / 4, &mut out);
+    out
+}
+
+/// The dense kernels give the same bits on the interleaved layout as on GGUF rows.
+#[test]
+fn ilv_layout_matches_raw() {
+    let c = ctx();
+    let types = [QuantType::IQ2XS, QuantType::IQ2S, QuantType::IQ3XXS, QuantType::IQ3S];
+    for ty in types {
+        for (rows, cols) in [(36usize, 256usize), (132, 1024), (700, 5376)] {
+            let w = rand_weights(ty, rows, cols, 1700 + rows as u64 + ty as u64);
+            let wi = ilv_pack(ty, &w, rows, cols);
+            let (wv, wiv) = (c.bytes(&w), c.bytes(&wi));
+            let mat = |ilv: bool, out: &BufferView| Q4Mat {
+                w: if ilv { wiv.clone() } else { wv.clone() },
+                ty,
+                rows: rows as u32,
+                cols: cols as u32,
+                out: out.clone(),
+                out_stride: rows as u32,
+                ilv,
+            };
+            let what = format!("{ty:?} {rows}x{cols}");
+            // One-token GEMV.
+            let x = Rng::new(1701).vec(130 * cols, 1.0);
+            let xv = c.f32s(&x);
+            for rph in [4u32, 8, 16] {
+                let (a, b) = (c.zeros(rows * 4), c.zeros(rows * 4));
+                c.run(|cmd| c.k.gemv_wide(cmd, &[mat(false, &a)], &xv, cols as u32, rph).unwrap());
+                c.run(|cmd| c.k.gemv_wide(cmd, &[mat(true, &b)], &xv, cols as u32, rph).unwrap());
+                assert_bits_eq(&read_f32(&b, rows), &read_f32(&a, rows), &format!("gemv_wide rph{rph} {what}"));
+            }
+            for n_tok in [1u32, 2] {
+                let n = rows * n_tok as usize;
+                let (a, b) = (c.zeros(n * 4), c.zeros(n * 4));
+                c.run(|cmd| c.k.gemv_multi(cmd, &[mat(false, &a)], &xv, cols as u32, n_tok, &Q4Epilogue::None).unwrap());
+                c.run(|cmd| c.k.gemv_multi(cmd, &[mat(true, &b)], &xv, cols as u32, n_tok, &Q4Epilogue::None).unwrap());
+                assert_bits_eq(&read_f32(&b, n), &read_f32(&a, n), &format!("gemv_multi T{n_tok} {what}"));
+            }
+            // MMA windows.
+            for (n_tok, nr, rt, half) in [(3u32, 4u32, 1u32, false), (20, 4, 2, false), (70, 2, 8, false), (9, 4, 2, true)] {
+                let n = rows * n_tok as usize;
+                let (a, b) = (c.zeros(n * 4), c.zeros(n * 4));
+                c.run(|cmd| c.k.mma_multi_tiled(cmd, &[mat(false, &a)], &xv, cols as u32, n_tok, nr, rt, 4, half).unwrap());
+                c.run(|cmd| c.k.mma_multi_tiled(cmd, &[mat(true, &b)], &xv, cols as u32, n_tok, nr, rt, 4, half).unwrap());
+                assert_bits_eq(&read_f32(&b, n), &read_f32(&a, n), &format!("mma T{n_tok} nr{nr} rt{rt} half{half} {what}"));
+            }
+            // Half-staged GEMM, with and without column chunks.
+            for n_tok in [70u32, 129] {
+                let n = rows * n_tok as usize;
+                let xh = c.zeros(Qwen4QuantKernels::mmh_halves(cols as u32, n_tok) * 2);
+                c.run(|cmd| c.k.to_half(cmd, &xv, &xh, cols as u32, n_tok).unwrap());
+                for (rg, ks, tt) in [(2u32, 4u32, 1u32), (1, 8, 2)] {
+                    if !Qwen4QuantKernels::mmh_cols_ok(ty, cols as u32, ks) {
+                        continue;
+                    }
+                    let (a, b) = (c.zeros(n * 4), c.zeros(n * 4));
+                    c.run(|cmd| c.k.mmh_multi(cmd, &[mat(false, &a)], &xh, cols as u32, n_tok, rg, ks, tt, None).unwrap());
+                    c.run(|cmd| c.k.mmh_multi(cmd, &[mat(true, &b)], &xh, cols as u32, n_tok, rg, ks, tt, None).unwrap());
+                    assert_bits_eq(&read_f32(&b, n), &read_f32(&a, n), &format!("mmh T{n_tok} rg{rg} ks{ks} tt{tt} {what}"));
+                }
+                let nk = 2u32;
+                if Qwen4QuantKernels::mmh_can_split(&mat(false, &xh), nk) {
+                    let parts = c.zeros(Qwen4QuantKernels::mmh_split_bytes(rows as u32, n_tok, nk));
+                    let (a, b) = (c.zeros(n * 4), c.zeros(n * 4));
+                    c.run(|cmd| c.k.mmh_multi(cmd, &[mat(false, &a)], &xh, cols as u32, n_tok, 1, 4, 1, Some((&parts, nk))).unwrap());
+                    c.run(|cmd| c.k.mmh_multi(cmd, &[mat(true, &b)], &xh, cols as u32, n_tok, 1, 4, 1, Some((&parts, nk))).unwrap());
+                    assert_bits_eq(&read_f32(&b, n), &read_f32(&a, n), &format!("mmh split{nk} T{n_tok} {what}"));
+                }
+            }
+        }
+    }
+    // Two interleaved types in one call (Gemma 4 31B q/k IQ2_S + v IQ3_XXS).
+    let (rows, cols) = (132usize, 1024usize);
+    let x = Rng::new(1702).vec(cols, 1.0);
+    let xv = c.f32s(&x);
+    let mut raw = Vec::new();
+    let mut ilv = Vec::new();
+    for (i, ty) in [QuantType::IQ2S, QuantType::IQ2S, QuantType::IQ3XXS].into_iter().enumerate() {
+        let w = rand_weights(ty, rows, cols, 1710 + i as u64);
+        let wi = ilv_pack(ty, &w, rows, cols);
+        let (a, b) = (c.zeros(rows * 4), c.zeros(rows * 4));
+        raw.push(Q4Mat { w: c.bytes(&w), ty, rows: rows as u32, cols: cols as u32, out: a, out_stride: rows as u32, ilv: false });
+        ilv.push(Q4Mat { w: c.bytes(&wi), ty, rows: rows as u32, cols: cols as u32, out: b, out_stride: rows as u32, ilv: true });
+    }
+    c.run(|cmd| c.k.gemv_wide(cmd, &raw, &xv, cols as u32, 4).unwrap());
+    c.run(|cmd| c.k.gemv_wide(cmd, &ilv, &xv, cols as u32, 4).unwrap());
+    for (a, b) in raw.iter().zip(&ilv) {
+        assert_bits_eq(&read_f32(&b.out, rows), &read_f32(&a.out, rows), "gemv_wide mixed group");
+    }
+    // Raw and interleaved matrices do not share a call.
+    let mixed = [raw[0].clone(), ilv[1].clone()];
+    assert!(c.k.gemv_wide(&CommandBatch::begin_concurrent(&c.dev, None, Some("ilv_mix")).unwrap(), &mixed, &xv, cols as u32, 4).is_err());
 }

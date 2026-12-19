@@ -153,6 +153,8 @@ pub struct PipelineKey {
     pub separate_gu: bool,
     pub use_softcap: bool,
     pub indirect_pos: bool,
+    /// Function constant 9 (`FC_ILV`): dense Qwen4 quant weights in the 4-row interleaved layout.
+    pub ilv: bool,
 }
 
 impl Default for PipelineKey {
@@ -169,6 +171,7 @@ impl Default for PipelineKey {
             separate_gu: false,
             use_softcap: false,
             indirect_pos: false,
+            ilv: false,
         }
     }
 }
@@ -420,6 +423,7 @@ impl PipelineCache {
         let sep_gu = key.separate_gu;
         let softcap = key.use_softcap;
         let indirect_pos = key.indirect_pos;
+        let ilv = key.ilv;
 
         unsafe {
             fc.setConstantValue_type_atIndex(
@@ -467,6 +471,11 @@ impl PipelineCache {
                 MTLDataType::Bool,
                 8,
             );
+            fc.setConstantValue_type_atIndex(
+                NonNull::from(&ilv).cast::<c_void>(),
+                MTLDataType::Bool,
+                9,
+            );
         }
 
         let ns_name = NSString::from_str(key.fn_name);
@@ -483,7 +492,7 @@ impl PipelineCache {
             .newComputePipelineStateWithFunction_error(&func)
             .map_err(|e| MetalError::PipelineCreation {
                 name: key.fn_name.to_string(),
-                message: e.localizedDescription().to_string(),
+                message: format!("{} {:?}", e.localizedDescription(), e.userInfo()),
             })?;
 
         let mut guard = self.pipelines.lock().unwrap();

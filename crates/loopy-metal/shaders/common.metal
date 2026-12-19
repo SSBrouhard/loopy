@@ -12,6 +12,8 @@ constant uint FC_QUANT_TYPE_2 [[function_constant(5)]];
 constant bool FC_SEPARATE_GU  [[function_constant(6)]];
 constant bool FC_USE_SOFTCAP  [[function_constant(7)]];
 constant bool FC_INDIRECT_POS [[function_constant(8)]];
+// Qwen4 quant suite: dense weights in the 4-row interleaved .loopy-pack layout (q4q_rowp).
+constant bool FC_ILV          [[function_constant(9)]];
 
 // GGML quant type IDs (must match GGUF / QuantType in Rust).
 constant uint GGML_TYPE_F32  = 0u;

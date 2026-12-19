@@ -702,6 +702,9 @@ fn router_and_moe_decode_and_prefill() {
         MoeCase { name: "packed_iq2xs_iq4nl", gu_ty: QuantType::IQ2XS, dn_ty: QuantType::IQ4NL, packed: true, d: 256, ff: 1152 },
         MoeCase { name: "packed_iq2s_iq4nl", gu_ty: QuantType::IQ2S, dn_ty: QuantType::IQ4NL, packed: true, d: 256, ff: 64 },
         MoeCase { name: "packed_iq3xxs_nvfp4", gu_ty: QuantType::IQ3XXS, dn_ty: QuantType::NVFP4, packed: true, d: 256, ff: 64 },
+        // Inkling 2 Mini shapes: d = 2304 makes the down kernel's K split 1.
+        MoeCase { name: "packed_iq2xxs_nvfp4_ks1", gu_ty: QuantType::IQ2XXS, dn_ty: QuantType::NVFP4, packed: true, d: 2304, ff: 1152 },
+        MoeCase { name: "packed_iq2xs_iq4nl_ks1", gu_ty: QuantType::IQ2XS, dn_ty: QuantType::IQ4NL, packed: true, d: 2304, ff: 1152 },
     ];
     let ne = 6usize;
     let tk = 2usize;

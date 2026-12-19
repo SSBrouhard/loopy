@@ -7,7 +7,7 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLAllocation, MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice, MTLResidencySet,
+    MTLAllocation, MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice, MTLResidencySet,
     MTLResidencySetDescriptor, MTLResourceOptions,
 };
 
@@ -90,6 +90,25 @@ impl MetalDevice {
         self.page_size
     }
 
+    /// Whether the device can create `MTLResidencySet`s. The paravirtual GPU of a macOS VM cannot.
+    pub fn supports_residency_sets(&self) -> bool {
+        static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *HAS.get_or_init(|| self.new_residency_set(1, Some("loopy_probe")).is_ok_and(|s| s.raw().is_some()))
+    }
+
+    /// Largest no-copy weight buffer to map: `LOOPY_METAL_MAX_CHUNK_MB` when set, else `default`, or
+    /// 1 GiB when the device has no residency sets. Without them the GPU makes each buffer resident
+    /// when a command buffer first uses it, and on the macOS VM GPU an 8 GiB file-backed buffer can
+    /// take past the 10 s progress timeout (kIOGPUCommandBufferCallbackErrorTimeout).
+    pub fn max_weight_buffer(&self, default: usize) -> usize {
+        static MB: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        match *MB.get_or_init(|| std::env::var("LOOPY_METAL_MAX_CHUNK_MB").ok().and_then(|v| v.parse().ok())) {
+            Some(mb) if mb > 0 => (mb << 20).min(default),
+            _ if !self.supports_residency_sets() => default.min(1 << 30),
+            _ => default,
+        }
+    }
+
     pub fn alloc_shared(&self, size: usize, label: Option<&str>) -> Result<Arc<MetalBuffer>, MetalError> {
         let alloc_size = size.max(16);
         let opts = MTLResourceOptions::StorageModeShared;
@@ -100,6 +119,9 @@ impl MetalDevice {
         let buf = Arc::new(MetalBuffer::new(raw, size, true, None));
         if let Some(l) = label {
             buf.set_label(l);
+        }
+        if warm_log() && alloc_size >= (1 << 20) {
+            self.warm(&buf, label, alloc_size)?;
         }
         Ok(buf)
     }
@@ -145,6 +167,9 @@ impl MetalDevice {
         if let Some(l) = label {
             buf.set_label(l);
         }
+        if warm_log() && alloc_size >= (1 << 20) {
+            self.warm(&buf, label, alloc_size)?;
+        }
         Ok(buf)
     }
 
@@ -181,7 +206,58 @@ impl MetalDevice {
         if let Some(l) = label {
             buf.set_label(l);
         }
+        // Without residency sets the GPU pages a file-backed buffer in on first use, inside the
+        // first command buffer that binds it. With 10+ GiB of weights that first forward pass can
+        // pass the 10 s GPU timeout on the macOS VM GPU, so touch each large buffer up front.
+        // `LOOPY_METAL_WARM=0` turns this off.
+        if warm_log() || (mapped_len >= (64 << 20) && warm_default() && !self.supports_residency_sets()) {
+            self.warm(&buf, label, mapped_len)?;
+        }
         Ok(buf)
+    }
+
+    /// Makes `buf` resident with `touch_resident`, retrying up to 4 times when the touch fails.
+    fn warm(&self, buf: &MetalBuffer, label: Option<&str>, len: usize) -> Result<(), MetalError> {
+        let mut last = None;
+        for attempt in 1..=4 {
+            match self.touch_resident(buf) {
+                Ok(ms) => {
+                    if warm_log() && (ms >= 100.0 || attempt > 1) {
+                        eprintln!(
+                            "[loopy] made resident {} ({:.2} GiB) in {ms:.0} ms (attempt {attempt})",
+                            label.unwrap_or("?"),
+                            len as f64 / (1u64 << 30) as f64
+                        );
+                    }
+                    return Ok(());
+                }
+                Err(e) => {
+                    eprintln!("[loopy] touch {} failed (attempt {attempt}): {e}", label.unwrap_or("?"));
+                    last = Some(e);
+                }
+            }
+        }
+        Err(last.unwrap())
+    }
+
+    /// Commits a command buffer that copies 16 bytes out of `buf` and waits for it. Binding the buffer
+    /// makes the whole allocation GPU resident. Returns the wall time in ms.
+    pub fn touch_resident(&self, buf: &MetalBuffer) -> Result<f64, MetalError> {
+        let t0 = std::time::Instant::now();
+        let dst = self.alloc_shared(16, None)?;
+        let cb = self.queue.commandBuffer().ok_or(MetalError::CommandBufferCreation)?;
+        let blit = cb.blitCommandEncoder().ok_or(MetalError::CommandBufferCreation)?;
+        unsafe {
+            blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(buf.raw(), 0, dst.raw(), 0, 16);
+        }
+        blit.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        if cb.status() != objc2_metal::MTLCommandBufferStatus::Completed {
+            let msg = cb.error().map(|e| e.localizedDescription().to_string()).unwrap_or_default();
+            return Err(MetalError::CommandExecution { status: cb.status().0, message: format!("touch_resident: {msg}") });
+        }
+        Ok(t0.elapsed().as_secs_f64() * 1e3)
     }
 
     pub fn new_residency_set(
@@ -300,3 +376,18 @@ impl ResidencySet {
         self.raw.as_ref().map_or(0, |raw| raw.allocationCount())
     }
 }
+
+/// `LOOPY_METAL_WARM=0` stops the up-front touch of no-copy weight buffers on devices without
+/// residency sets.
+fn warm_default() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LOOPY_METAL_WARM").map_or(true, |v| v != "0"))
+}
+
+/// `LOOPY_METAL_WARM_LOG=1`: also touch owned buffers of 1 MiB or more, and log touches of
+/// 100 ms or more.
+fn warm_log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LOOPY_METAL_WARM_LOG").is_ok_and(|v| v == "1"))
+}
+

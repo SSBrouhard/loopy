@@ -354,6 +354,9 @@ impl<'a> CommandBatch<'a> {
                 .error()
                 .map(|e| e.localizedDescription().to_string())
                 .unwrap_or_else(|| "unknown Metal command buffer error".to_string());
+            let label = cb.label().map(|l| l.to_string()).unwrap_or_default();
+            let gpu_ms = (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3;
+            let msg = format!("{msg} [command buffer '{label}', gpu {gpu_ms:.0} ms]");
             return Err(MetalError::CommandExecution {
                 status: st.0,
                 message: msg,

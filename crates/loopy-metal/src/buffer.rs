@@ -244,7 +244,7 @@ impl MmapWeightBacking {
         label: Option<&str>,
     ) -> Result<Self, MetalError> {
         let page = device.page_size();
-        let max_buf_len = align_down(device.max_buffer_length().min(MAX_NOCOPY_CHUNK), page).saturating_sub(page);
+        let max_buf_len = align_down(device.max_buffer_length().min(device.max_weight_buffer(MAX_NOCOPY_CHUNK)), page).saturating_sub(page);
         Self::new_with_max_buf(device, base_ptr, total_len, max_buf_len, owner, label)
     }
 
@@ -368,7 +368,8 @@ impl MmapWeightBacking {
 
         let start_page = align_down(abs_offset, self.page_size);
         let needed_len = align_up(end - start_page, self.page_size);
-        if needed_len > self.max_buf_len {
+        // A tensor bigger than the chunk cap gets a buffer of its own size, up to the device limit.
+        if needed_len > self.max_buf_len.max(align_down(self.device.max_buffer_length(), self.page_size)) {
             return Err(MetalError::RangeOutOfBounds {
                 offset: abs_offset,
                 end,
@@ -378,7 +379,7 @@ impl MmapWeightBacking {
         }
 
         let remaining_aligned = align_up(self.total_len - start_page, self.page_size);
-        let chunk_len = remaining_aligned.min(self.max_buf_len);
+        let chunk_len = remaining_aligned.min(self.max_buf_len.max(needed_len));
         let ptr = unsafe { self.base_ptr.as_ptr().add(start_page) };
         let label = format!("loopy_mmap_chunk_{start_page}");
         let buf = unsafe {

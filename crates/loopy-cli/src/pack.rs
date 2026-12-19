@@ -66,6 +66,7 @@ fn layout_kind_name(layout: &PackedLayout) -> &'static str {
         PackedLayout::Inkling2MoeGateUpPair { .. } => "Inkling2MoeGateUpPair",
         PackedLayout::Inkling2MoeDownNvfp4 { .. } => "Inkling2MoeDownNvfp4",
         PackedLayout::Inkling2MoeDownIq4Nl { .. } => "Inkling2MoeDownIq4Nl",
+        PackedLayout::Q4qIlv4 { .. } => "Q4qIlv4",
         PackedLayout::Raw { .. } => "Raw",
     }
 }

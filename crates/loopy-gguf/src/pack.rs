@@ -201,6 +201,19 @@ pub enum PackedLayout {
         expert_stride: usize,
         base_offset: usize,
     },
+    /// Dense IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S matrix in 4-row groups for the Qwen4 quant kernels
+    /// (`FC_ILV`). Group `g` (rows `4 g .. 4 g + 3`) and 256-column block `b` hold `words` 32-bit
+    /// words per row at `offset + ((g * n_blocks + b) * words + w) * 16 + 4 r`: word 0 is the
+    /// block's f16 d (upper half zero) and word `1 + j` is bytes `2 + 4 j .. 5 + 4 j` of the
+    /// GGUF block of row `4 g + r`.
+    Q4qIlv4 {
+        ggml_type: GgmlType,
+        n_rows: usize,
+        n_cols: usize,
+        words: usize,
+        offset: usize,
+        byte_size: usize,
+    },
     /// Packed Inkling 2 routed IQ4_NL down expert slabs (`blk.{layer_idx}.moe_down_packed`).
     Inkling2MoeDownIq4Nl {
         layer_idx: usize,
@@ -263,6 +276,7 @@ impl PackedLayout {
             | Self::Qwen4HcUpColMajor { byte_size, .. }
             | Self::RouterF16 { byte_size, .. }
             | Self::Inkling2Bf16Mat { byte_size, .. }
+            | Self::Q4qIlv4 { byte_size, .. }
             | Self::Raw { byte_size, .. } => byte_size,
         }
     }
@@ -281,6 +295,7 @@ impl PackedLayout {
             | Self::Qwen4HcUpColMajor { offset, .. }
             | Self::RouterF16 { offset, .. }
             | Self::Inkling2Bf16Mat { offset, .. }
+            | Self::Q4qIlv4 { offset, .. }
             | Self::Raw { offset, .. } => offset,
         }
     }
@@ -698,6 +713,25 @@ impl LoopyPack {
             } => {
                 let mut out = vec![0.0f32; n_rows * n_cols];
                 crate::quant::dequantize_row_f16(&data[offset..offset + byte_size], &mut out)?;
+                Ok(out)
+            }
+            PackedLayout::Q4qIlv4 {
+                ggml_type,
+                n_rows,
+                n_cols,
+                words,
+                offset,
+                byte_size,
+            } => {
+                let block_bytes = q4q_ilv4_block_bytes(ggml_type);
+                let n_blocks = n_cols / 256;
+                let packed = &data[offset..offset + byte_size];
+                let mut raw = vec![0u8; n_blocks * block_bytes];
+                let mut out = Vec::with_capacity(n_rows * n_cols);
+                for row in 0..n_rows {
+                    unpack_q4q_ilv4_row(packed, block_bytes, n_blocks, words, row, &mut raw);
+                    out.extend(crate::quant::dequantize_tensor_to_f32(ggml_type, &raw, n_cols)?);
+                }
                 Ok(out)
             }
             PackedLayout::Raw {
@@ -1162,6 +1196,14 @@ enum JobKind {
         src_offset: usize,
         byte_size: usize,
     },
+    Q4qIlv4Chunk {
+        src_offset: usize,
+        block_bytes: usize,
+        n_blocks: usize,
+        words: usize,
+        group_start: usize,
+        group_count: usize,
+    },
     RouterF16 {
         src_offset: usize,
         n_elems: usize,
@@ -1498,6 +1540,48 @@ fn build_plan(gguf: &GgufFile) -> Result<PackPlan> {
             continue;
         }
 
+        // Dense IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S layer matrices -> Q4qIlv4
+        if let Some(words) = q4q_ilv4_words(t.ggml_type).filter(|_| q4q_ilv4_eligible(&t.name, t.ndims, &t.dims)) {
+            let n_cols = t.dims[0] as usize;
+            let n_rows = t.dims[1] as usize;
+            let n_blocks = n_cols / 256;
+            let n_groups = n_rows / 4;
+            let group_bytes = n_blocks * words * 16;
+            let offset = cur_off;
+            let byte_size = n_groups * group_bytes;
+            let chunk_groups = 1024usize;
+            let mut gs = 0usize;
+            while gs < n_groups {
+                let gc = (n_groups - gs).min(chunk_groups);
+                jobs.push(PlannedJob {
+                    range_start: offset + gs * group_bytes,
+                    range_end: offset + (gs + gc) * group_bytes,
+                    kind: JobKind::Q4qIlv4Chunk {
+                        src_offset: t.byte_offset as usize,
+                        block_bytes: q4q_ilv4_block_bytes(t.ggml_type),
+                        n_blocks,
+                        words,
+                        group_start: gs,
+                        group_count: gc,
+                    },
+                });
+                gs += gc;
+            }
+            entries.push(PackedEntry {
+                name: t.name.clone(),
+                layout: PackedLayout::Q4qIlv4 {
+                    ggml_type: t.ggml_type,
+                    n_rows,
+                    n_cols,
+                    words,
+                    offset,
+                    byte_size,
+                },
+            });
+            cur_off = offset + byte_size;
+            continue;
+        }
+
         // Q6_K -> LoopyQ6_K (4-row split planes)
         if t.ggml_type == GgmlType::Q6_K && t.ndims == 2 {
             let n_cols = t.dims[0] as usize;
@@ -1789,6 +1873,18 @@ fn run_job(gguf_data: &[u8], kind: &JobKind, dst: &mut [u8]) {
                 pack_q4_0_scales_range(src, n_rows, n_blocks, tile_start, tile_count, dst);
             }
         }
+        JobKind::Q4qIlv4Chunk {
+            src_offset,
+            block_bytes,
+            n_blocks,
+            words,
+            group_start,
+            group_count,
+        } => {
+            let row_bytes = n_blocks * block_bytes;
+            let src = &gguf_data[src_offset + group_start * 4 * row_bytes..src_offset + (group_start + group_count) * 4 * row_bytes];
+            pack_q4q_ilv4_groups(src, block_bytes, n_blocks, words, group_count, dst);
+        }
         JobKind::Q6kPlaneChunk {
             src_offset,
             n_rows,
@@ -2073,6 +2169,83 @@ fn run_job(gguf_data: &[u8], kind: &JobKind, dst: &mut [u8]) {
                     slab,
                 );
             }
+        }
+    }
+}
+
+/// 32-bit words per row and 256-column block of `PackedLayout::Q4qIlv4` (1 + GGUF block bytes
+/// after d / 4), for the types the Qwen4 quant kernels read through `FC_ILV`.
+pub const fn q4q_ilv4_words(ggml_type: GgmlType) -> Option<usize> {
+    match ggml_type {
+        GgmlType::IQ2_XS => Some(19),
+        GgmlType::IQ2_S => Some(21),
+        GgmlType::IQ3_XXS => Some(25),
+        GgmlType::IQ3_S => Some(28),
+        _ => None,
+    }
+}
+
+const fn q4q_ilv4_block_bytes(ggml_type: GgmlType) -> usize {
+    match ggml_type {
+        GgmlType::IQ2_XS => 74,
+        GgmlType::IQ2_S => 82,
+        GgmlType::IQ3_XXS => 98,
+        GgmlType::IQ3_S => 110,
+        _ => 0,
+    }
+}
+
+/// Gemma 4 dense layer matrices (attention and MLP, not the experts or the embedding), with
+/// whole 4-row groups and 256-column blocks.
+fn q4q_ilv4_eligible(name: &str, ndims: u32, dims: &[u64; 4]) -> bool {
+    const SUFFIXES: [&str; 7] = [
+        "attn_q.weight",
+        "attn_k.weight",
+        "attn_v.weight",
+        "attn_output.weight",
+        "ffn_gate.weight",
+        "ffn_up.weight",
+        "ffn_down.weight",
+    ];
+    ndims == 2
+        && dims[0] % 256 == 0
+        && dims[1] % 4 == 0
+        && parse_blk_layer_suffix(name).is_some_and(|(_, suffix)| SUFFIXES.contains(&suffix))
+}
+
+/// Packs `group_count` 4-row groups of GGUF rows (`src`, `n_blocks` blocks of `block_bytes` each
+/// per row) into `PackedLayout::Q4qIlv4` order.
+pub fn pack_q4q_ilv4_groups(src: &[u8], block_bytes: usize, n_blocks: usize, words: usize, group_count: usize, dst: &mut [u8]) {
+    let row_bytes = n_blocks * block_bytes;
+    debug_assert_eq!(words, 1 + (block_bytes - 2) / 4);
+    debug_assert!(dst.len() >= group_count * n_blocks * words * 16);
+    for g in 0..group_count {
+        for b in 0..n_blocks {
+            let gb = (g * n_blocks + b) * words * 16;
+            for r in 0..4 {
+                let blk = &src[(g * 4 + r) * row_bytes + b * block_bytes..][..block_bytes];
+                let o = gb + 4 * r;
+                dst[o..o + 2].copy_from_slice(&blk[0..2]);
+                dst[o + 2..o + 4].fill(0);
+                for w in 1..words {
+                    let o = gb + w * 16 + 4 * r;
+                    dst[o..o + 4].copy_from_slice(&blk[2 + 4 * (w - 1)..6 + 4 * (w - 1)]);
+                }
+            }
+        }
+    }
+}
+
+/// Inverse of `pack_q4q_ilv4_groups`: the GGUF bytes of row `row` of a `Q4qIlv4` matrix.
+pub fn unpack_q4q_ilv4_row(packed: &[u8], block_bytes: usize, n_blocks: usize, words: usize, row: usize, dst: &mut [u8]) {
+    let (g, r) = (row / 4, row % 4);
+    for b in 0..n_blocks {
+        let gb = (g * n_blocks + b) * words * 16;
+        let blk = &mut dst[b * block_bytes..][..block_bytes];
+        blk[0..2].copy_from_slice(&packed[gb + 4 * r..gb + 4 * r + 2]);
+        for w in 1..words {
+            let o = gb + w * 16 + 4 * r;
+            blk[2 + 4 * (w - 1)..6 + 4 * (w - 1)].copy_from_slice(&packed[o..o + 4]);
         }
     }
 }

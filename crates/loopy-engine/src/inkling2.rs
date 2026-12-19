@@ -1511,6 +1511,8 @@ impl MetalInkling2Engine {
 
             let mut attn_mix_done = false;
             let mut attn_norm_done = false;
+            // The fused tail's dispatch, still to be counted by the `attn_mix` step.
+            let mut tail_mix_pending = false;
             if let Some(pt) = pending_tail.take() {
                 let sg = &segs[0];
                 let sq = &self.seqs[sg.seq];
@@ -1535,8 +1537,11 @@ impl MetalInkling2Engine {
                     scale: cfg.conv_out_scale(false),
                     mode: ConvMode::AddResid,
                 };
+                // DSpark tap layers take the fused mix too: the separate `mix` and `rms_norm`
+                // kernels reduce in a different order, so verify windows would stop matching
+                // one-token decode bit for bit.
                 match lw.attn_res_query.as_ref() {
-                    Some(res_q) if !is_loop_reset_visit && !taps_here => {
+                    Some(res_q) if !is_loop_reset_visit => {
                         stage_gate(cmd, "ffn_tail_mix");
                         let boffs = self.block_offs(&block_slots, 0);
                         let n0v = self.s.normed.slice(0, n_tok * d * 4);
@@ -1558,6 +1563,12 @@ impl MetalInkling2Engine {
                         self.o.row_fused(cmd, &conv, Some(&mix), n_tok as u32, d as u32)?;
                         attn_mix_done = true;
                         attn_norm_done = with_norm;
+                        if taps_here {
+                            // The tap copy below reads the conv output this kernel writes.
+                            self.step(cmd, 1, "ffn_tail_mix")?;
+                        } else {
+                            tail_mix_pending = true;
+                        }
                     }
                     _ => {
                         stage_gate(cmd, "ffn_tail");
@@ -1591,7 +1602,7 @@ impl MetalInkling2Engine {
 
             stage_gate(cmd, "attn_mix");
             // 1. Attention residual mix (+ loop messages when v.has_messages).
-            let mut mix_disp = u32::from(attn_mix_done);
+            let mut mix_disp = u32::from(tail_mix_pending);
             if let Some(res_q) = lw.attn_res_query.as_ref().filter(|_| !attn_mix_done) {
                 let boffs = self.block_offs(&block_slots, 0);
                 let nq = cfg.attn_res_queries(v.phys) as u32;

@@ -231,6 +231,9 @@ pub struct Q4Mat {
     pub cols: u32,
     pub out: BufferView,
     pub out_stride: u32,
+    /// `w` holds the 4-row interleaved layout of .loopy-pack (`ilv_words`). Only the dense GEMV,
+    /// MMA and half-staged kernels read it, and every matrix of one call must agree.
+    pub ilv: bool,
 }
 
 /// Hyper-connection geometry: `res_hc [T][n_streams][d]`, `hc_li [T][hc_li_stride]` with
@@ -382,6 +385,41 @@ fn hgrid_bytes(ty: QuantType) -> usize {
 
 fn row_bytes(ty: QuantType, cols: u32) -> u32 {
     ty.row_bytes(cols as usize) as u32
+}
+
+/// 32-bit words per 256-column block and row of the 4-row interleaved layout (`FC_ILV`): word 0
+/// holds d and the rest the GGUF block after d. `None` for types without the layout.
+pub fn ilv_words(ty: QuantType) -> Option<u32> {
+    match ty {
+        QuantType::IQ2XS => Some(19),
+        QuantType::IQ2S => Some(21),
+        QuantType::IQ3XXS => Some(25),
+        QuantType::IQ3S => Some(28),
+        _ => None,
+    }
+}
+
+/// Row stride the kernels see: in the interleaved layout a 4-row group spans 4 times this.
+fn mat_row_bytes(m: &Q4Mat) -> u32 {
+    match (m.ilv, ilv_words(m.ty)) {
+        (true, Some(w)) => (m.cols / 256) * 4 * w,
+        _ => row_bytes(m.ty, m.cols),
+    }
+}
+
+/// Layout of a call's matrices: all raw or all interleaved (types with `ilv_words`, rows a
+/// multiple of 4).
+fn mats_ilv(op: &str, mats: &[Q4Mat]) -> Result<bool, MetalError> {
+    let ilv = mats.first().is_some_and(|m| m.ilv);
+    for m in mats {
+        if m.ilv != ilv {
+            return Err(invalid(format!("{op}: interleaved and raw matrices in one call")));
+        }
+        if m.ilv && (ilv_words(m.ty).is_none() || !m.rows.is_multiple_of(4)) {
+            return Err(invalid(format!("{op}: no interleaved layout for {:?} with {} rows", m.ty, m.rows)));
+        }
+    }
+    Ok(ilv)
 }
 
 fn invalid(msg: String) -> MetalError {
@@ -778,6 +816,7 @@ impl Qwen4QuantKernels {
                 return Err(invalid(format!("gemv_multi: x_stride {x_stride} < cols {}", m.cols)));
             }
         }
+        let ilv = mats_ilv("gemv_multi", mats)?;
         let mut p = Q4qGemvParams { n_mats: mats.len() as u32, n_tok, x_stride, ..Default::default() };
         let mut tg = 0u32;
         for (i, m) in mats.iter().enumerate() {
@@ -789,7 +828,7 @@ impl Qwen4QuantKernels {
                 cols: m.cols,
                 ty: ggml_id(m.ty),
                 ks,
-                row_bytes: row_bytes(m.ty, m.cols),
+                row_bytes: mat_row_bytes(m),
                 out_stride: m.out_stride,
                 tg_begin: tg,
                 tg_count: count,
@@ -812,7 +851,12 @@ impl Qwen4QuantKernels {
         // The per-lane epilogue pays off for the HcCombine epilogue only (plain stores are cheap).
         let pe = self.par_epi(n_tok) && matches!(epi, Q4Epilogue::HcCombine { .. });
         let key = if wide { rph } else { n_tok_key(n_tok) };
-        self.bind_fc27(cmd, "q4q_gemv_multi", qt, qt2, key, wide, pe)?;
+        let mut pk = self.key("q4q_gemv_multi", qt, qt2, key);
+        pk.fp16_acc = wide;
+        pk.use_softcap = pe;
+        pk.ilv = ilv;
+        let pso = self.cache.get_pipeline(pk)?;
+        cmd.set_pipeline(&pso);
         for i in 0..4 {
             let m = mats.get(i).unwrap_or(&mats[0]);
             cmd.set_view(i, &m.w);
@@ -894,14 +938,18 @@ impl Qwen4QuantKernels {
                 cols: m.cols,
                 ty: ggml_id(m.ty),
                 ks: nsg,
-                row_bytes: row_bytes(m.ty, m.cols),
+                row_bytes: mat_row_bytes(m),
                 out_stride: m.out_stride,
                 tg_begin: tg,
                 tg_count: count,
             };
             tg += count;
         }
-        self.bind_fc2_packed(cmd, "q4q_mma", qt, qt2, nr + 16 * rt, half, false)?;
+        let mut pk = self.key("q4q_mma", qt, qt2, nr + 16 * rt);
+        pk.fp16_acc = half;
+        pk.ilv = mats_ilv("mma_multi", mats)?;
+        let pso = self.cache.get_pipeline(pk)?;
+        cmd.set_pipeline(&pso);
         for i in 0..4 {
             let m = mats.get(i).unwrap_or(&mats[0]);
             cmd.set_view(i, &m.w);
@@ -1040,14 +1088,17 @@ impl Qwen4QuantKernels {
                 cols: m.cols,
                 ty: ggml_id(m.ty),
                 ks: 0,
-                row_bytes: row_bytes(m.ty, m.cols),
+                row_bytes: mat_row_bytes(m),
                 out_stride: m.out_stride,
                 tg_begin: tg,
                 tg_count: count,
             };
             tg += count;
         }
-        self.bind(cmd, "q4q_mmh", qt, qt2, rg + 16 * ks + 256 * (tt - 1))?;
+        let mut pk = self.key("q4q_mmh", qt, qt2, rg + 16 * ks + 256 * (tt - 1));
+        pk.ilv = mats_ilv("mmh_multi", mats)?;
+        let pso = self.cache.get_pipeline(pk)?;
+        cmd.set_pipeline(&pso);
         for i in 0..4 {
             let m = mats.get(i).unwrap_or(&mats[0]);
             cmd.set_view(i, &m.w);
@@ -1886,6 +1937,7 @@ impl Qwen4QuantKernels {
                 cols: d,
                 out: logits_scratch.clone(),
                 out_stride: n_exp,
+                ilv: false,
             },
             cur,
             cur_stride,
@@ -2393,6 +2445,7 @@ impl Qwen4QuantKernels {
                 cols,
                 out: logits.clone(),
                 out_stride: vocab,
+                ilv: false,
             },
             cur,
             cur_stride,

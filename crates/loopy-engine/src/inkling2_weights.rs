@@ -334,7 +334,7 @@ impl Inkling2Weights {
         label_prefix: &str,
     ) -> Result<(Vec<Chunk>, usize)> {
         let page = device.page_size().max(16384);
-        let max_len = align_down(device.max_buffer_length().min(MAX_CHUNK), page) - page;
+        let max_len = align_down(device.max_buffer_length().min(device.max_weight_buffer(MAX_CHUNK)), page) - page;
         spans.sort_by_key(|&(s, _)| s);
         let mut ranges: Vec<(usize, usize)> = Vec::new();
         let mut gpu_bytes = 0usize;

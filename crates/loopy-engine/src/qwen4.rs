@@ -1185,7 +1185,7 @@ impl MetalQwen4Engine {
     }
 
     fn mat(t: &Qwen4Tensor, out: &BufferView, out_stride: usize) -> Q4Mat {
-        Q4Mat { w: t.view.clone(), ty: t.ty, rows: t.rows(), cols: t.cols(), out: out.clone(), out_stride: out_stride as u32 }
+        Q4Mat { w: t.view.clone(), ty: t.ty, rows: t.rows(), cols: t.cols(), out: out.clone(), out_stride: out_stride as u32, ilv: false }
     }
 
     fn cfg(&self) -> &Qwen4Config {
@@ -1829,7 +1829,7 @@ impl MetalQwen4Engine {
                 }
             }
             Mode::Prefill => {
-                let rm = Q4Mat { w: mw.router.clone(), ty: QuantType::F32, rows: n_exp as u32, cols: d as u32, out: logits.clone(), out_stride: n_exp as u32 };
+                let rm = Q4Mat { w: mw.router.clone(), ty: QuantType::F32, rows: n_exp as u32, cols: d as u32, out: logits.clone(), out_stride: n_exp as u32, ilv: false };
                 self.q.gemm_prefill(cmd, &rm, &cur, d as u32, nt, &Q4Epilogue::None)?;
                 self.step(cmd, 1, "router")?;
                 self.o.router_topk(

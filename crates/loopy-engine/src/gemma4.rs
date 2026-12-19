@@ -1032,6 +1032,7 @@ pub(crate) fn encode_lm_head_greedy(
                 cols: d as u32,
                 out: logits.view(0, n_tok * vocab * 4),
                 out_stride: vocab as u32,
+                ilv: false,
             };
             encode_q4q_linear(kernels, cmd, &[mat], h_final_view, d as u32, n_tok as u32, None)?;
             cmd.memory_barrier_buffers();
@@ -3300,6 +3301,7 @@ fn q4q_mat(w: &QuantWeight, out: &BufferView, rows: u32, cols: u32) -> Q4Mat {
         cols,
         out: out.clone(),
         out_stride: rows,
+        ilv: w.ilv,
     }
 }
 

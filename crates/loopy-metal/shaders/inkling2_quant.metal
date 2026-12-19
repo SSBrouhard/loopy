@@ -2768,40 +2768,54 @@ kernel void ink2_moe_gate_up(
 // 7. MoE Down (raw & packed Inkling2MoeDownNvfp4 / Inkling2MoeDownIq4Nl) + Combine
 // ============================================================================
 
+// Packed down cores: each lane reads one aligned 8-byte quant chunk per
+// 256-column step (NVFP4: one 16-value sub-block; IQ4_NL: half a 32-value block), so a half
+// streams 128 contiguous bytes of the row per step instead of 2-byte (NVFP4) or 1-byte (IQ4_NL)
+// pieces per block. Steps past the last block (ff % 256 != 0) contribute zero.
 template <uint NT>
 inline void ink2_moe_dn_nvfp4_packed_core(
     device const uchar* w_exp, uint row0, uint rows_limit, uint ff, uint kidx, uint ks,
-    device const float* inter, thread const uint* slot_off, uint cnt_chunk, uint sub,
+    device const float* inter, thread const uint* slot_off, uint sub,
     uint d_off_slab, thread float* acc)
 {
-    (void)cnt_chunk;
     for (uint i = 0u; i < 2u * NT; ++i) acc[i] = 0.0f;
     uint nblk = ff >> 6;
-    uint s = sub >> 2, sg = sub & 3u, j0 = sg * 2u;
-    uint off0 = s * 16u + j0, off1 = s * 16u + 8u + j0;
+    uint nst = (nblk + 3u) >> 2;
     uint qs_rb = nblk * 32u;
     uint d_rb = nblk * 4u;
     uint r0 = min(row0, rows_limit - 1u);
     uint r1 = min(row0 + 1u, rows_limit - 1u);
-
-    for (uint b = kidx; b < nblk; b += ks) {
-        device const uchar* qrow0 = w_exp + size_t(r0) * qs_rb + b * 32u + s * 8u + j0;
-        device const uchar* qrow1 = w_exp + size_t(r1) * qs_rb + b * 32u + s * 8u + j0;
-        float d0 = ink2_ue4m3_to_f32(w_exp[d_off_slab + size_t(r0) * d_rb + b * 4u + s]);
-        float d1 = ink2_ue4m3_to_f32(w_exp[d_off_slab + size_t(r1) * d_rb + b * 4u + s]);
-        ushort qb0 = *(device const ushort*)qrow0;
-        ushort qb1 = *(device const ushort*)qrow1;
-        float2 w00 = float2(float(ink2_kvalues_mxfp4[qb0 & 0x0Fu]), float(ink2_kvalues_mxfp4[(qb0 >> 8) & 0x0Fu]));
-        float2 w01 = float2(float(ink2_kvalues_mxfp4[(qb0 >> 4) & 0x0Fu]), float(ink2_kvalues_mxfp4[qb0 >> 12]));
-        float2 w10 = float2(float(ink2_kvalues_mxfp4[qb1 & 0x0Fu]), float(ink2_kvalues_mxfp4[(qb1 >> 8) & 0x0Fu]));
-        float2 w11 = float2(float(ink2_kvalues_mxfp4[(qb1 >> 4) & 0x0Fu]), float(ink2_kvalues_mxfp4[qb1 >> 12]));
-        uint kb = b << 6;
+    device const uchar* q0 = w_exp + size_t(r0) * qs_rb;
+    device const uchar* q1 = w_exp + size_t(r1) * qs_rb;
+    device const uchar* d0p = w_exp + d_off_slab + size_t(r0) * d_rb;
+    device const uchar* d1p = w_exp + d_off_slab + size_t(r1) * d_rb;
+    for (uint st = kidx; st < nst; st += ks) {
+        uint sb = 16u * st + sub;           // global 16-value sub-block index
+        if ((sb >> 2) >= nblk) continue;
+        uint2 a = *(device const uint2*)(q0 + 8u * sb);
+        uint2 c = *(device const uint2*)(q1 + 8u * sb);
+        float d0 = ink2_ue4m3_to_f32(d0p[sb]);
+        float d1 = ink2_ue4m3_to_f32(d1p[sb]);
+        uint kb = sb << 4;
         for (uint pt = 0u; pt < NT; ++pt) {
-            device const float* xt = inter + slot_off[pt] + kb;
-            float2 x0 = *(device const float2*)(xt + off0);
-            float2 x1 = *(device const float2*)(xt + off1);
-            acc[pt]      = fma(d0, fma(w01.y, x1.y, fma(w01.x, x1.x, fma(w00.y, x0.y, w00.x * x0.x))), acc[pt]);
-            acc[NT + pt] = fma(d1, fma(w11.y, x1.y, fma(w11.x, x1.x, fma(w10.y, x0.y, w10.x * x0.x))), acc[NT + pt]);
+            device const float4* xt = (device const float4*)(inter + slot_off[pt] + kb);
+            float4 xl0 = xt[0], xl1 = xt[1], xh0 = xt[2], xh1 = xt[3];
+            float s0 = 0.0f, s1 = 0.0f;
+            for (uint h = 0u; h < 2u; ++h) {
+                uint wa = h == 0u ? a.x : a.y;
+                uint wc = h == 0u ? c.x : c.y;
+                float4 xl = h == 0u ? xl0 : xl1;
+                float4 xh = h == 0u ? xh0 : xh1;
+                for (uint j = 0u; j < 4u; ++j) {
+                    uint ba = (wa >> (8u * j)) & 0xFFu, bc = (wc >> (8u * j)) & 0xFFu;
+                    s0 = fma(float(ink2_kvalues_mxfp4[ba & 0x0Fu]), xl[j], s0);
+                    s0 = fma(float(ink2_kvalues_mxfp4[ba >> 4]), xh[j], s0);
+                    s1 = fma(float(ink2_kvalues_mxfp4[bc & 0x0Fu]), xl[j], s1);
+                    s1 = fma(float(ink2_kvalues_mxfp4[bc >> 4]), xh[j], s1);
+                }
+            }
+            acc[pt] = fma(d0, s0, acc[pt]);
+            acc[NT + pt] = fma(d1, s1, acc[NT + pt]);
         }
     }
 }
@@ -2809,30 +2823,49 @@ inline void ink2_moe_dn_nvfp4_packed_core(
 template <uint NT>
 inline void ink2_moe_dn_iq4nl_packed_core(
     device const uchar* w_exp, uint row0, uint rows_limit, uint ff, uint kidx, uint ks,
-    device const float* inter, thread const uint* slot_off, uint cnt_chunk, uint sub,
+    device const float* inter, thread const uint* slot_off, uint sub,
     uint d_off_slab, thread float* acc)
 {
-    (void)cnt_chunk;
     for (uint i = 0u; i < 2u * NT; ++i) acc[i] = 0.0f;
     uint nblk = ff >> 5;
+    uint nst = (nblk + 7u) >> 3;
     uint qs_rb = nblk * 16u;
     uint d_rb = nblk * 2u;
     uint r0 = min(row0, rows_limit - 1u);
     uint r1 = min(row0 + 1u, rows_limit - 1u);
-
-    for (uint b = kidx; b < nblk; b += ks) {
-        uchar qb0 = w_exp[size_t(r0) * qs_rb + b * 16u + sub];
-        uchar qb1 = w_exp[size_t(r1) * qs_rb + b * 16u + sub];
-        float d0 = ink2_f16(w_exp + d_off_slab + size_t(r0) * d_rb + b * 2u);
-        float d1 = ink2_f16(w_exp + d_off_slab + size_t(r1) * d_rb + b * 2u);
-        float w0lo = float(ink2_kvalues_iq4nl[qb0 & 0x0Fu]), w0hi = float(ink2_kvalues_iq4nl[qb0 >> 4]);
-        float w1lo = float(ink2_kvalues_iq4nl[qb1 & 0x0Fu]), w1hi = float(ink2_kvalues_iq4nl[qb1 >> 4]);
-        uint kb = b << 5;
+    device const uchar* q0 = w_exp + size_t(r0) * qs_rb;
+    device const uchar* q1 = w_exp + size_t(r1) * qs_rb;
+    device const uchar* d0p = w_exp + d_off_slab + size_t(r0) * d_rb;
+    device const uchar* d1p = w_exp + d_off_slab + size_t(r1) * d_rb;
+    for (uint st = kidx; st < nst; st += ks) {
+        uint hb = 16u * st + sub;           // global half-block index (8 bytes, 16 values)
+        uint b = hb >> 1;
+        if (b >= nblk) continue;
+        uint2 a = *(device const uint2*)(q0 + 8u * hb);
+        uint2 c = *(device const uint2*)(q1 + 8u * hb);
+        float d0 = ink2_f16(d0p + 2u * b);
+        float d1 = ink2_f16(d1p + 2u * b);
+        uint kb = (b << 5) + 8u * (hb & 1u);
         for (uint pt = 0u; pt < NT; ++pt) {
             device const float* xt = inter + slot_off[pt] + kb;
-            float x0 = xt[sub], x1 = xt[sub + 16u];
-            acc[pt]      = fma(d0, fma(w0hi, x1, w0lo * x0), acc[pt]);
-            acc[NT + pt] = fma(d1, fma(w1hi, x1, w1lo * x0), acc[NT + pt]);
+            float4 xl0 = *(device const float4*)(xt + 0u), xl1 = *(device const float4*)(xt + 4u);
+            float4 xh0 = *(device const float4*)(xt + 16u), xh1 = *(device const float4*)(xt + 20u);
+            float s0 = 0.0f, s1 = 0.0f;
+            for (uint h = 0u; h < 2u; ++h) {
+                uint wa = h == 0u ? a.x : a.y;
+                uint wc = h == 0u ? c.x : c.y;
+                float4 xl = h == 0u ? xl0 : xl1;
+                float4 xh = h == 0u ? xh0 : xh1;
+                for (uint j = 0u; j < 4u; ++j) {
+                    uint ba = (wa >> (8u * j)) & 0xFFu, bc = (wc >> (8u * j)) & 0xFFu;
+                    s0 = fma(float(ink2_kvalues_iq4nl[ba & 0x0Fu]), xl[j], s0);
+                    s0 = fma(float(ink2_kvalues_iq4nl[ba >> 4]), xh[j], s0);
+                    s1 = fma(float(ink2_kvalues_iq4nl[bc & 0x0Fu]), xl[j], s1);
+                    s1 = fma(float(ink2_kvalues_iq4nl[bc >> 4]), xh[j], s1);
+                }
+            }
+            acc[pt] = fma(d0, s0, acc[pt]);
+            acc[NT + pt] = fma(d1, s1, acc[NT + pt]);
         }
     }
 }
@@ -2885,11 +2918,11 @@ inline void ink2_moe_down_body(
         float acc[2u * NT];
         if (INK2_MOE_PACKED && QT == INK2_QT_NVFP4) {
             ink2_moe_dn_nvfp4_packed_core<NT>(
-                w_exp, row0, p.d, p.ff, kidx, ks, moe_inter, slot_off, chunk, sub,
+                w_exp, row0, p.d, p.ff, kidx, ks, moe_inter, slot_off, sub,
                 p.d_plane_stride, acc);
         } else if (INK2_MOE_PACKED && QT == INK2_QT_IQ4NL) {
             ink2_moe_dn_iq4nl_packed_core<NT>(
-                w_exp, row0, p.d, p.ff, kidx, ks, moe_inter, slot_off, chunk, sub,
+                w_exp, row0, p.d, p.ff, kidx, ks, moe_inter, slot_off, sub,
                 p.d_plane_stride, acc);
         } else {
             device const uchar* rp[2];
@@ -3471,10 +3504,10 @@ inline void ink2_moe_pf_dn_gv_body(
         float acc[8];
         if (INK2_MOE_PACKED && QT == INK2_QT_NVFP4) {
             ink2_moe_dn_nvfp4_packed_core<4u>(
-                w_exp, row0, p.d, p.ff, kidx, ks, moe_inter, slot_off, chunk, sub, p.d_plane_stride, acc);
+                w_exp, row0, p.d, p.ff, kidx, ks, moe_inter, slot_off, sub, p.d_plane_stride, acc);
         } else if (INK2_MOE_PACKED && QT == INK2_QT_IQ4NL) {
             ink2_moe_dn_iq4nl_packed_core<4u>(
-                w_exp, row0, p.d, p.ff, kidx, ks, moe_inter, slot_off, chunk, sub, p.d_plane_stride, acc);
+                w_exp, row0, p.d, p.ff, kidx, ks, moe_inter, slot_off, sub, p.d_plane_stride, acc);
         } else {
             device const uchar* rp[2];
             rp[0] = w_exp + size_t(row0) * p.row_bytes;

@@ -58,13 +58,24 @@ impl WeightBacking {
         let page_size = device.page_size();
         if addr.is_multiple_of(page_size) && !slice.is_empty() {
             let owner: Arc<dyn Any + Send + Sync> = pack.clone();
-            let mmap = MmapWeightBacking::new(
+            let mut mmap = MmapWeightBacking::new(
                 device.clone(),
                 slice.as_ptr(),
                 slice.len(),
                 owner,
                 Some(label),
             )?;
+            // Same as the GGUF path: chunks that do not overlap. Overlapping no-copy buffers
+            // trip an assertion in the paravirtual Metal driver.
+            let spans: Vec<(usize, usize)> = pack
+                .entries()
+                .iter()
+                .map(|e| {
+                    let s = e.layout.base_offset();
+                    (s, s + e.layout.total_bytes())
+                })
+                .collect();
+            mmap.map_spans(&spans)?;
             Ok(Self::Mmap(mmap))
         } else {
             let buf = device.alloc_shared_init(slice, Some(label))?;
@@ -310,6 +321,9 @@ pub struct QuantWeight {
     pub packed_q4: Option<PackedQ4_0Parts>,
     /// Which windows of this matrix run on the Qwen4 quant kernels.
     pub q4q: Q4qRoute,
+    /// `view` holds the 4-row interleaved .loopy-pack layout (`PackedLayout::Q4qIlv4`), which
+    /// only the Qwen4 quant GEMV, MMA and half-staged kernels read.
+    pub ilv: bool,
 }
 
 impl QuantWeight {
@@ -1172,6 +1186,7 @@ impl ModelWeights {
                         byte_size: gu_bytes,
                         packed_q4: None,
                         q4q: Q4qRoute::Never,
+                        ilv: false,
                     };
                     let down_placeholder = QuantWeight {
                         view: stub_view,
@@ -1182,6 +1197,7 @@ impl ModelWeights {
                         byte_size: down_bytes,
                         packed_q4: None,
                         q4q: Q4qRoute::Never,
+                        ilv: false,
                     };
                     Some(MoeLayerWeights {
                         gate_inp_scale,
@@ -1968,6 +1984,19 @@ fn should_use_pack(gguf: &GgufFile, config: &GemmaConfig) -> bool {
         || gguf
             .tensor("blk.0.ffn_gate.weight")
             .is_some_and(|t| t.ggml_type == GgmlType::Q4_0)
+        || ilv_pack_wanted(gguf, config)
+}
+
+/// Dense models whose MLP weights the Qwen4 quant kernels read from the 4-row interleaved pack
+/// (`PackedLayout::Q4qIlv4`). With 1-byte loads of 98-byte blocks a lane's IQ3_XXS row reads ran
+/// at 110 GB/s on the M6 VM (152 GB/s peak); the interleaved rows read at 139 GB/s.
+/// `LOOPY_GEMMA4_ILV=0` keeps them raw.
+fn ilv_pack_wanted(gguf: &GgufFile, config: &GemmaConfig) -> bool {
+    if config.is_moe() || std::env::var("LOOPY_GEMMA4_ILV").is_ok_and(|v| v.trim() == "0") {
+        return false;
+    }
+    gguf.tensor("blk.0.ffn_gate.weight")
+        .is_some_and(|t| loopy_gguf::q4q_ilv4_words(t.ggml_type).is_some())
 }
 
 fn load_gguf_raw_slice_weight(
@@ -1996,6 +2025,7 @@ fn load_gguf_raw_slice_weight(
         byte_size: info.byte_size,
         packed_q4: None,
         q4q: Q4qRoute::of(qtype),
+        ilv: false,
     })
 }
 
@@ -2129,6 +2159,7 @@ fn load_pack_quant_weight(
                         byte_size,
                     }),
                     q4q: Q4qRoute::Never,
+                    ilv: false,
                 });
             }
             PackedLayout::RouterF16 {
@@ -2147,6 +2178,7 @@ fn load_pack_quant_weight(
                     byte_size,
                     packed_q4: None,
                     q4q: Q4qRoute::Never,
+                    ilv: false,
                 });
             }
             PackedLayout::Raw {
@@ -2167,6 +2199,29 @@ fn load_pack_quant_weight(
                     byte_size,
                     packed_q4: None,
                     q4q: Q4qRoute::of(qtype),
+                    ilv: false,
+                });
+            }
+            PackedLayout::Q4qIlv4 {
+                ggml_type,
+                n_rows,
+                n_cols,
+                offset,
+                byte_size,
+                ..
+            } => {
+                let qtype = QuantType::try_from(ggml_type)?;
+                let view = pack_backing.view_range(offset, byte_size)?;
+                return Ok(QuantWeight {
+                    view,
+                    qtype,
+                    ne0: n_cols,
+                    ne1: n_rows,
+                    ne2: 1,
+                    byte_size,
+                    packed_q4: None,
+                    q4q: Q4qRoute::Always,
+                    ilv: true,
                 });
             }
             PackedLayout::LoopyQ6_K { .. }
@@ -2228,6 +2283,7 @@ fn load_quant_weight(
         byte_size: info.byte_size,
         packed_q4: None,
         q4q: Q4qRoute::of(qtype),
+        ilv: false,
     })
 }
 

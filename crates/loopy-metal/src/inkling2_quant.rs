@@ -302,11 +302,13 @@ const INK2_DOWN_X4_ROWS: u32 = 32;
 /// and 16 it was 6% and 11% slower than `ink2_moe_down` on the M4 Pro.
 const INK2_DOWN_X4_MAX_TOK: u32 = 4;
 
-/// Decode MoE down uses `ink2_moe_down_x4` (4 lanes per row, bit-identical to `ink2_moe_down`
-/// when the k-split is 1) for packed NVFP4 / IQ4_NL. `LOOPY_INKLING2_DOWN_X4=0` turns it off.
+/// `LOOPY_INKLING2_DOWN_X4=1`: decode MoE down on `ink2_moe_down_x4` (4 lanes per row, 32 bytes
+/// of a row per lane group) for packed NVFP4 / IQ4_NL. Off by default: `ink2_moe_down`'s packed
+/// cores read 128 contiguous bytes of a row per half and decode Inkling 2 Mini 2.5% faster on
+/// the M6.
 fn moe_down_x4(d: u32, ff: u32, ty: QuantType, top_k: u32, packed: bool, n_tok: u32) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let on = *ON.get_or_init(|| std::env::var("LOOPY_INKLING2_DOWN_X4").map_or(true, |v| v != "0"));
+    let on = *ON.get_or_init(|| std::env::var("LOOPY_INKLING2_DOWN_X4").is_ok_and(|v| v == "1"));
     on && packed
         && n_tok <= INK2_DOWN_X4_MAX_TOK
         && matches!(ty, QuantType::NVFP4 | QuantType::IQ4NL)

@@ -26,6 +26,11 @@ const TPG_64: [u32; 3] = [64, 1, 1];
 const TPG_128: [u32; 3] = [128, 1, 1];
 const TPG_256: [u32; 3] = [256, 1, 1];
 
+/// Threads per threadgroup of `ink2_row_fused` (`RF_TPG` in the shader). A one-token window runs
+/// on a single threadgroup, so 1024 threads instead of 256 shorten each serial phase: Inkling 2
+/// Mini decode went from 35.1 to 36.6 tok/s on the M6.
+const ROW_FUSED_TPG: [u32; 3] = [1024, 1, 1];
+
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConvMode {
@@ -861,7 +866,7 @@ impl Inkling2OpsKernels {
             ],
             &p,
             [n_tok, 1, 1],
-            TPG_256,
+            ROW_FUSED_TPG,
         );
         Ok(())
     }

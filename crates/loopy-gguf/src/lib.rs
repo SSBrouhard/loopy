@@ -19,10 +19,10 @@ pub use pack::{
     f32_slice_is_lossless_bf16, inkling2_moe_body_block_bytes, inkling2_moe_down_iq4nl_layout,
     inkling2_moe_down_nvfp4_layout, inkling2_moe_gate_up_layout, pack_inkling2_bf16_mat,
     pack_inkling2_moe_down_iq4nl_expert, pack_inkling2_moe_down_nvfp4_expert,
-    pack_inkling2_moe_gate_up_expert, pack_qwen4_hc_down_stream, pack_qwen4_hc_up_col_major,
+    pack_inkling2_moe_gate_up_expert, pack_q4q_ilv4_groups, pack_qwen4_hc_down_stream, pack_qwen4_hc_up_col_major,
     pack_qwen4_moe_down_expert, pack_qwen4_moe_gate_up_expert, qwen4_moe_body_block_bytes,
     qwen4_moe_down_packed_layout_params, qwen4_moe_gu_packed_layout_params,
-    qwen4_packed_moe_supported, LoopyPack, PackedEntry, PackedLayout, LOOPY_PACK_MAGIC,
+    q4q_ilv4_words, qwen4_packed_moe_supported, unpack_q4q_ilv4_row, LoopyPack, PackedEntry, PackedLayout, LOOPY_PACK_MAGIC,
     LOOPY_PACK_PAGE_ALIGN, LOOPY_PACK_TENSOR_ALIGN, LOOPY_PACK_VERSION,
 };
 pub use safetensors::{
