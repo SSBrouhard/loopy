@@ -94,6 +94,7 @@ button {
   grid-template-rows: auto minmax(0, 1fr);
   width: 100%;
   height: 100vh;
+  height: 100dvh;
   overflow-x: hidden;
 }
 
@@ -232,24 +233,27 @@ button {
 }
 
 /* Chat view layout */
+[hidden] {
+  display: none !important;
+}
+
 .chat-layout {
-  display: grid;
-  grid-template-columns: 250px minmax(0, 1fr) 290px;
+  display: flex;
   width: 100%;
-  height: 100%;
   min-height: 0;
 }
 
-.chat-layout.hide-sidebar {
-  grid-template-columns: 0 minmax(0, 1fr) 290px;
+.sidebar {
+  flex: 0 0 250px;
 }
 
-.chat-layout.hide-params {
-  grid-template-columns: 250px minmax(0, 1fr) 0;
+.params-panel {
+  flex: 0 0 290px;
 }
 
-.chat-layout.hide-sidebar.hide-params {
-  grid-template-columns: 0 minmax(0, 1fr) 0;
+#model-pill-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .sidebar, .params-panel {
@@ -314,6 +318,13 @@ button {
   gap: 4px;
 }
 
+.thread-list:empty::before {
+  content: "Your chats will appear here.";
+  color: var(--text-muted);
+  padding: 8px;
+  font-size: 13px;
+}
+
 .thread-item {
   display: flex;
   align-items: center;
@@ -341,6 +352,11 @@ button {
 }
 
 .thread-title {
+  text-align: left;
+  color: inherit;
+  padding: 0;
+  background: none;
+  border: none;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -383,6 +399,14 @@ button {
   display: flex;
   flex-direction: column;
   gap: 18px;
+}
+
+.messages-scroll:has(.empty-state) {
+  display: flex;
+}
+
+.messages-inner:has(.empty-state) {
+  margin: auto;
 }
 
 .empty-state {
@@ -576,7 +600,7 @@ button {
   align-items: center;
   justify-content: space-between;
   font-size: 12px;
-  color: var(--text-dim);
+  color: var(--text-muted);
 }
 
 .composer-controls {
@@ -834,14 +858,11 @@ input[type="range"] {
 }
 
 @media (max-width: 1040px) {
-  .chat-layout {
-    grid-template-columns: 0 minmax(0, 1fr) 0;
+  .sidebar, .params-panel {
+    flex-basis: 100%;
   }
-  .chat-layout.show-sidebar-mobile {
-    grid-template-columns: 240px minmax(0, 1fr) 0;
-  }
-  .chat-layout.show-params-mobile {
-    grid-template-columns: 0 minmax(0, 1fr) 270px;
+  .chat-layout:has(aside:not([hidden])) .chat-main {
+    display: none;
   }
 }
 
@@ -851,8 +872,25 @@ input[type="range"] {
     gap: 6px;
     flex-wrap: wrap;
   }
-  .model-pill {
+  .brand {
+    flex: 1;
+  }
+  .brand-name {
     display: none;
+  }
+  .model-pill {
+    padding: 3px 6px;
+    font-size: 11px;
+  }
+  .page-scroll {
+    padding: 12px;
+  }
+  .card {
+    padding: 12px;
+    overflow-wrap: anywhere;
+  }
+  .row-between {
+    flex-wrap: wrap;
   }
   .nav-tabs {
     order: 3;

@@ -32,7 +32,7 @@ pub const BUILTIN_MODELS: &[ModelSpec] = &[
         env_url_override: Some("LOOPY_QWEN4_URL"),
         expected_bytes: Some(37_308_182_816),
         expected_sha256: Some("e460b427a02773d2efb8f7c267460763333991ef46fb7e6db632894f7a2da3e7"),
-        description: "Qwen4-35B-A3B Q4_K_M MoE (CUDA RTX 5090, MTP + continuous batching)",
+        description: "Qwen4 35B Q4_K_M",
     },
     ModelSpec {
         name: "gemma4-26b",
@@ -42,7 +42,7 @@ pub const BUILTIN_MODELS: &[ModelSpec] = &[
         env_url_override: None,
         expected_bytes: Some(14_439_363_584),
         expected_sha256: Some("3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d"),
-        description: "Gemma 4 26B-A4B MoE QAT Q4_0 (Apple Silicon Metal + CUDA)",
+        description: "Gemma 4 26B Q4_0",
     },
     ModelSpec {
         name: "gemma4-26b-q2k",
@@ -52,7 +52,7 @@ pub const BUILTIN_MODELS: &[ModelSpec] = &[
         env_url_override: None,
         expected_bytes: Some(10_951_927_936),
         expected_sha256: Some("c9247d1f76eef1abd14aea173df4229bb7c298bece7d13e0cf4acd893dd754e4"),
-        description: "Gemma 4 26B-A4B MoE Q2_K compact build",
+        description: "Gemma 4 26B Q2_K",
     },
     ModelSpec {
         name: "gemma4-26b-mtp",
@@ -62,7 +62,7 @@ pub const BUILTIN_MODELS: &[ModelSpec] = &[
         env_url_override: None,
         expected_bytes: Some(461_766_816),
         expected_sha256: Some("6326fb9f5e487aa8dcdd313a091e3c67724cb2a666ec3b7d2895b5b26d93ed1b"),
-        description: "Gemma 4 26B-A4B MTP draft head (Q8_0)",
+        description: "Gemma 4 MTP assistant",
     },
     ModelSpec {
         name: "inkling2-mini",
@@ -72,7 +72,7 @@ pub const BUILTIN_MODELS: &[ModelSpec] = &[
         env_url_override: Some("LOOPY_INKLING2_URL"),
         expected_bytes: Some(17_627_963_488),
         expected_sha256: Some("d4fcaf47c7f3efbbe057bcf2e516076b7a517017308284b2032c92851edfbd37"),
-        description: "Inkling 2 Mini NVFP4 looped MoE (CUDA RTX 5090 + Metal)",
+        description: "Inkling 2 Mini NVFP4",
     },
     ModelSpec {
         name: "inkling2-mini-base",
@@ -82,7 +82,7 @@ pub const BUILTIN_MODELS: &[ModelSpec] = &[
         env_url_override: Some("LOOPY_INKLING2_BASE_URL"),
         expected_bytes: Some(18_313_042_240),
         expected_sha256: Some("342abda78d22e9b68591403a27b30648ec77959c737d8281be6e226a5b0f188b"),
-        description: "Inkling 2 Mini Base Q4_K_M pretrained looped MoE (CUDA RTX 5090)",
+        description: "Inkling 2 Mini Base Q4_K_M",
     },
     ModelSpec {
         name: "inkling2-mini-dspark",
@@ -92,7 +92,7 @@ pub const BUILTIN_MODELS: &[ModelSpec] = &[
         env_url_override: Some("LOOPY_INKLING2_DSPARK_URL"),
         expected_bytes: Some(503_889_952),
         expected_sha256: Some("3da00cf7c31bbe5662b3c0d373ecf782d74d32ef43990acc158ce60c2add72e0"),
-        description: "Inkling 2 Mini DSpark speculative drafter (Q8_0)",
+        description: "Mini DSpark assistant",
     },
 ];
 
@@ -119,6 +119,37 @@ pub fn lookup_builtin_spec(name: &str) -> Option<&'static ModelSpec> {
             || spec.aliases.iter().any(|a| *a == key)
             || spec.filename.eq_ignore_ascii_case(&key)
     })
+}
+
+/// Accept both positional names and the original -m/--model form.
+#[derive(Debug, Args)]
+#[group(required = true, multiple = false)]
+pub struct ModelInput {
+    /// Built-in name, cached filename or local GGUF path.
+    #[arg(value_name = "MODEL")]
+    model_pos: Option<PathBuf>,
+
+    /// Provide the model as a flag instead.
+    #[arg(short = 'm', long = "model", value_name = "MODEL")]
+    model_flag: Option<PathBuf>,
+}
+
+impl ModelInput {
+    pub fn raw(&self) -> &Path {
+        self.model_pos
+            .as_deref()
+            .or(self.model_flag.as_deref())
+            .expect("clap requires a model")
+    }
+}
+
+pub fn resolve_assistant(assistant: Option<&Path>) -> anyhow::Result<Option<PathBuf>> {
+    assistant
+        .map(|path| {
+            resolve_model_arg(path)
+                .with_context(|| format!("Cannot load assistant '{}'", path.display()))
+        })
+        .transpose()
 }
 
 /// Resolves a CLI `--model` argument that may be a path, a built-in alias, or a filename inside `default_models_dir()`.
@@ -829,40 +860,28 @@ pub fn execute_models(args: ModelsArgs) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    println!("Models directory: {}", report.models_dir);
-    println!();
-    if report.local_models.is_empty() {
-        println!("No downloaded GGUF files found yet.");
-    } else {
+    println!("Model cache: {}\n", report.models_dir);
+    println!("{:<22} {:>10}   {:<10} Model", "Name", "Download", "Status");
+    for (spec, entry) in BUILTIN_MODELS.iter().zip(&report.catalog) {
         println!(
-            "Downloaded models:\n  {:<34} {:<10} {:<10} Path",
-            "Filename", "Size", "Arch"
-        );
-        for item in &report.local_models {
-            println!(
-                "  {:<34} {:<10} {:<10} {}",
-                item.name,
-                item.size_human,
-                item.architecture.as_deref().unwrap_or(&item.format),
-                item.path
-            );
-        }
-    }
-
-    println!("\nBuilt-in catalog (`loopy pull <name>`):");
-    println!(
-        "  {:<18} {:<11} {:<32} Description",
-        "Name", "Status", "Filename"
-    );
-    for entry in &report.catalog {
-        println!(
-            "  {:<18} {:<11} {:<32} {}",
+            "{:<22} {:>10}   {:<10} {}",
             entry.name,
-            if entry.downloaded { "ready" } else { "available" },
-            entry.filename,
+            spec.expected_bytes.map(format_bytes).unwrap_or_default(),
+            if entry.downloaded { "cached" } else { "available" },
             entry.description
         );
     }
+    for item in report.local_models.iter().filter(|m| m.builtin_alias.is_none()) {
+        println!(
+            "{:<22} {:>10}   cached     {}",
+            item.name,
+            item.size_human,
+            item.architecture.as_deref().unwrap_or(&item.format)
+        );
+    }
+    println!("\nDownload with `loopy pull <name>`. Use `loopy models --json` for paths and aliases.");
+    #[cfg(target_os = "macos")]
+    println!("On macOS, use Gemma for `loopy serve`. Qwen4 and Inkling 2 support terminal use.");
     Ok(())
 }
 
@@ -999,6 +1018,9 @@ mod tests {
 
         let direct = resolve_model_arg(&file).unwrap();
         assert_eq!(direct, file);
+        assert_eq!(resolve_assistant(None).unwrap(), None);
+        assert_eq!(resolve_assistant(Some(&file)).unwrap().as_ref(), Some(&file));
+        assert!(resolve_assistant(Some(&dir.join("missing.gguf"))).is_err());
 
         let report = collect_models_report(&dir);
         assert_eq!(report.local_models.len(), 1);

@@ -16,7 +16,7 @@ Run local checks before submitting a pull request:
 ```sh
 cargo test --workspace -- --test-threads=1
 cargo clippy --workspace --all-targets -- -D warnings
-node --check crates/loopy-cli/web/markdown.js crates/loopy-cli/web/app.js
+for file in crates/loopy-cli/web/*.js; do node --check "$file" || exit 1; done
 node --test scripts/test_web_ui.mjs
 ```
 
@@ -27,6 +27,12 @@ Changes under `crates/loopy-cuda/kernels/` and `crates/loopy-engine/src/cuda/` m
 1. Check generated SASS with `python3 scripts/pdl_sass_scan.py target/release/build/loopy-cuda-*/out --arch sm_120 --suspects`. The script needs the object directory as its first argument. Every PDL kernel must read prior kernel outputs through `loopy_ld_act` after `griddepcontrol.wait`.
 2. Verify multi-step parity against `loopy:off` and run `cargo test --release -p loopy-engine --test qwen4_cuda_tests` on GPU hardware before merging kernel edits.
 3. Measure both single-user MTP decode speed and prefill throughput on Qwen4 to confirm there is no regression.
+
+Run the Inkling 2 CUDA tests after changing those kernels.
+
+```sh
+cargo test --release -p loopy-engine --test inkling2_cuda_tests --test inkling2_attn_cuda_tests --test inkling2_prefill_cuda_tests --test inkling2_dspark_cuda_tests --test inkling2_batch_cuda_tests -- --test-threads=1
+```
 
 ## Pull request guidelines
 

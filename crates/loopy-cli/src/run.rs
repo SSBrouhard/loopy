@@ -1,5 +1,5 @@
 use std::io::{self, BufRead, IsTerminal, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::Args;
 use loopy_core::{ModelArch, SamplingParams};
@@ -27,15 +27,14 @@ use crate::SpecArg;
 /// Run single-shot or interactive multi-turn chat inference.
 #[derive(Debug, Args)]
 pub struct RunArgs {
-    /// Path to the main GGUF model file.
-    #[arg(short = 'm', long)]
-    pub model: PathBuf,
+    #[command(flatten)]
+    pub model: crate::models::ModelInput,
 
-    /// Optional path to the MTP assistant GGUF model.
+    /// Gemma MTP, Inkling 2 DSpark, or Qwen4 DFlash2 assistant name or path.
     #[arg(long)]
     pub assistant: Option<PathBuf>,
 
-    /// Input prompt text.
+    /// Run one prompt. Reads stdin when no prompt or chat mode is specified.
     #[arg(short = 'p', long, conflicts_with = "prompt_file")]
     pub prompt: Option<String>,
 
@@ -47,8 +46,8 @@ pub struct RunArgs {
     #[arg(long)]
     pub chat_template: bool,
 
-    /// Start interactive multi-turn chat with KV cache reuse across turns.
-    #[arg(long)]
+    /// Start terminal chat. Use /reset to clear it and /exit to quit.
+    #[arg(long, conflicts_with_all = ["prompt", "prompt_file"])]
     pub chat: bool,
 
     /// Optional system prompt used with --chat or --chat-template.
@@ -104,7 +103,7 @@ pub struct RunArgs {
     #[arg(long)]
     pub ctx_size: Option<usize>,
 
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "Runtime tuning")]
     pub runtime_opts: RuntimeOpts,
 }
 
@@ -218,6 +217,7 @@ fn run_single_turn(
 fn run_interactive_chat(
     rt: &mut LoadedRuntime,
     args: &RunArgs,
+    model: &Path,
     spec_mode: loopy_engine::SpecMode,
     draft_len: usize,
 ) -> anyhow::Result<()> {
@@ -230,7 +230,7 @@ fn run_interactive_chat(
 
     eprintln!(
         "Interactive chat ready (model={}, spec={}, /reset to clear KV, /exit to quit).",
-        args.model.display(),
+        model.display(),
         spec_mode.name()
     );
 
@@ -291,14 +291,14 @@ fn run_interactive_chat(
     Ok(())
 }
 
-fn execute_qwen4(args: RunArgs, raw_prompt: Option<String>) -> anyhow::Result<()> {
+fn execute_qwen4(args: RunArgs, model: &Path, raw_prompt: Option<String>) -> anyhow::Result<()> {
     let assistant_for_load = if args.spec == SpecArg::Off {
         None
     } else {
         args.assistant.as_deref()
     };
     let mut rt = LoadedQwen4Runtime::load(
-        &args.model,
+        model,
         assistant_for_load,
         args.fp16_acc,
         args.profile,
@@ -369,7 +369,7 @@ fn execute_qwen4(args: RunArgs, raw_prompt: Option<String>) -> anyhow::Result<()
         }
         eprintln!(
             "Interactive Qwen4 chat ready (model={}, spec={}, mtp={}, /reset to clear, /exit to quit).",
-            args.model.display(),
+            model.display(),
             spec_mode.name(),
             rt.engine.has_mtp(),
         );
@@ -454,7 +454,7 @@ fn execute_qwen4(args: RunArgs, raw_prompt: Option<String>) -> anyhow::Result<()
             }
         }
         let dump = TokenDump {
-            model: args.model.display().to_string(),
+            model: model.display().to_string(),
             spec_mode: spec_mode.name().to_string(),
             prompt_tokens,
             generated_tokens: out.token_ids.clone(),
@@ -474,7 +474,7 @@ fn execute_qwen4(args: RunArgs, raw_prompt: Option<String>) -> anyhow::Result<()
 }
 
 #[cfg(target_os = "macos")]
-fn execute_inkling2(args: RunArgs, raw_prompt: Option<String>) -> anyhow::Result<()> {
+fn execute_inkling2(args: RunArgs, model: &Path, raw_prompt: Option<String>) -> anyhow::Result<()> {
     let (spec_mode, draft_len) = resolve_spec_mode_for_arch(
         ModelArch::Inkling2,
         args.spec,
@@ -487,7 +487,7 @@ fn execute_inkling2(args: RunArgs, raw_prompt: Option<String>) -> anyhow::Result
         args.assistant.as_deref()
     };
     let mut rt = LoadedInkling2Runtime::load(
-        &args.model,
+        model,
         assistant_for_load,
         args.fp16_acc,
         args.profile,
@@ -531,7 +531,7 @@ fn execute_inkling2(args: RunArgs, raw_prompt: Option<String>) -> anyhow::Result
         }
         eprintln!(
             "Interactive Inkling 2 chat ready (model={}, packed={}, spec={}, dspark={}, /reset to clear, /exit to quit).",
-            args.model.display(),
+            model.display(),
             rt.engine.weights().is_packed(),
             spec_mode.name(),
             rt.engine.has_dspark(),
@@ -622,7 +622,7 @@ fn execute_inkling2(args: RunArgs, raw_prompt: Option<String>) -> anyhow::Result
             }
         }
         let dump = TokenDump {
-            model: args.model.display().to_string(),
+            model: model.display().to_string(),
             spec_mode: spec_mode.name().to_string(),
             prompt_tokens,
             generated_tokens: out.token_ids.clone(),
@@ -644,12 +644,12 @@ fn execute_inkling2(args: RunArgs, raw_prompt: Option<String>) -> anyhow::Result
 /// Inkling 2 single-shot and interactive chat on the CUDA engine. Every turn prefills the whole
 /// conversation again (no prefix reuse yet).
 #[cfg(not(target_os = "macos"))]
-fn execute_inkling2(args: RunArgs, raw_prompt: Option<String>) -> anyhow::Result<()> {
+fn execute_inkling2(args: RunArgs, model: &Path, raw_prompt: Option<String>) -> anyhow::Result<()> {
     // Resolve the spec mode before the load so a bad flag fails in milliseconds.
     let (spec_mode, draft_len) =
         resolve_spec_mode_for_arch(ModelArch::Inkling2, args.spec, args.draft_len, args.assistant.is_some())?;
     let mut rt = LoadedInkling2Runtime::load(
-        &args.model,
+        model,
         args.assistant.as_deref(),
         args.fp16_acc,
         args.profile,
@@ -711,7 +711,7 @@ fn execute_inkling2(args: RunArgs, raw_prompt: Option<String>) -> anyhow::Result
         }
         eprintln!(
             "Interactive Inkling 2 chat ready (model={}, spec={}, /reset to clear, /exit to quit).",
-            args.model.display(),
+            model.display(),
             spec_mode.name(),
         );
         let stdin = io::stdin();
@@ -802,7 +802,7 @@ fn execute_inkling2(args: RunArgs, raw_prompt: Option<String>) -> anyhow::Result
             }
         }
         let dump = TokenDump {
-            model: args.model.display().to_string(),
+            model: model.display().to_string(),
             spec_mode: spec_mode.name().to_string(),
             prompt_tokens,
             generated_tokens: out.token_ids.clone(),
@@ -822,12 +822,8 @@ fn execute_inkling2(args: RunArgs, raw_prompt: Option<String>) -> anyhow::Result
 }
 
 pub fn execute(mut args: RunArgs) -> anyhow::Result<()> {
-    args.model = crate::models::resolve_model_arg(&args.model)?;
-    if let Some(ref assistant) = args.assistant {
-        if !assistant.exists() {
-            anyhow::bail!("Assistant GGUF file not found: {}", assistant.display());
-        }
-    }
+    let model = crate::models::resolve_model_arg(args.model.raw())?;
+    args.assistant = crate::models::resolve_assistant(args.assistant.as_deref())?;
 
     let raw_prompt = if args.chat {
         None
@@ -835,14 +831,14 @@ pub fn execute(mut args: RunArgs) -> anyhow::Result<()> {
         Some(read_one_shot_prompt(&args)?)
     };
 
-    match detect_model_arch(&args.model)? {
-        ModelArch::Qwen4 => return execute_qwen4(args, raw_prompt),
-        ModelArch::Inkling2 => return execute_inkling2(args, raw_prompt),
+    match detect_model_arch(&model)? {
+        ModelArch::Qwen4 => return execute_qwen4(args, &model, raw_prompt),
+        ModelArch::Inkling2 => return execute_inkling2(args, &model, raw_prompt),
         ModelArch::Gemma4 => {}
     }
 
     let mut rt = LoadedRuntime::load(
-        &args.model,
+        &model,
         args.assistant.as_deref(),
         args.fp16_acc,
         args.profile,
@@ -853,7 +849,7 @@ pub fn execute(mut args: RunArgs) -> anyhow::Result<()> {
     let (spec_mode, draft_len) = rt.resolve_spec(args.spec, args.draft_len)?;
 
     if args.chat {
-        return run_interactive_chat(&mut rt, &args, spec_mode, draft_len);
+        return run_interactive_chat(&mut rt, &args, &model, spec_mode, draft_len);
     }
 
     let raw_prompt = raw_prompt.unwrap_or_default();
@@ -896,7 +892,7 @@ pub fn execute(mut args: RunArgs) -> anyhow::Result<()> {
             }
         }
         let dump = TokenDump {
-            model: args.model.display().to_string(),
+            model: model.display().to_string(),
             spec_mode: spec_mode.name().to_string(),
             prompt_tokens,
             generated_tokens: out.token_ids.clone(),

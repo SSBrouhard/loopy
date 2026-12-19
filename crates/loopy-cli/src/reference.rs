@@ -61,7 +61,7 @@ impl RefDevice {
 
 #[derive(Debug, Args)]
 pub struct ReferenceArgs {
-    /// Path to the Qwen4 or Inkling 2 GGUF model. Inkling 2 runs on the CPU only and is slow
+    /// Qwen4 or Inkling 2 model name or GGUF path. Inkling 2 runs on the CPU only and is slow
     /// (48 layer visits per token).
     #[arg(short = 'm', long)]
     pub model: PathBuf,
@@ -325,6 +325,7 @@ pub fn execute(mut args: ReferenceArgs) -> anyhow::Result<()> {
             "LOOPY_REF_KV_F16 is a CPU-only diagnostic"
         );
     }
+    args.model = crate::models::resolve_model_arg(&args.model)?;
     let gguf = Arc::new(GgufFile::open(&args.model)?);
     let arch = detect_architecture(&gguf)?;
     match arch {

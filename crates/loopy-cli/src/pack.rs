@@ -11,7 +11,7 @@ use crate::sys::format_bytes;
 /// Prebuild or inspect a 16 KiB page-aligned `.loopy-pack` weight cache for a GGUF file.
 #[derive(Debug, Args)]
 pub struct PackArgs {
-    /// Path to the source GGUF model file (or an existing `.lpack` file with --inspect).
+    /// Model name or GGUF path. With --inspect, also accepts a .lpack file.
     pub model: PathBuf,
 
     /// Optional explicit output path for the `.lpack` file (defaults to ~/.cache/loopy/packs/<hash>.lpack).

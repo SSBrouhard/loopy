@@ -791,10 +791,24 @@ impl SpeculativeSession {
 
 pub fn generate_with_callback(
     engine: &mut Gemma4Engine,
-    mut assistant: Option<&mut Gemma4Assistant>,
+    assistant: Option<&mut Gemma4Assistant>,
     prompt: &[u32],
     cfg: GenerateConfig,
     mut on_tokens: impl FnMut(&[u32]),
+) -> Result<GenerationOutput> {
+    generate_until(engine, assistant, prompt, cfg, |tokens| {
+        on_tokens(tokens);
+        true
+    })
+}
+
+/// Return false from the callback to stop before the next decode step.
+pub fn generate_until(
+    engine: &mut Gemma4Engine,
+    mut assistant: Option<&mut Gemma4Assistant>,
+    prompt: &[u32],
+    cfg: GenerateConfig,
+    mut on_tokens: impl FnMut(&[u32]) -> bool,
 ) -> Result<GenerationOutput> {
     let t_start = Instant::now();
     let (mut session, prefill_out, reused, initial) =
@@ -802,16 +816,17 @@ pub fn generate_with_callback(
     let ttft_ms = t_start.elapsed().as_secs_f64() * 1000.0;
 
     let mut all_tokens = Vec::with_capacity(cfg.max_tokens);
+    let mut cancelled = false;
     if !initial.tokens.is_empty() {
-        on_tokens(&initial.tokens);
+        cancelled = !on_tokens(&initial.tokens);
         all_tokens.extend_from_slice(&initial.tokens);
     }
 
     let t_decode = Instant::now();
-    while !session.is_finished() {
+    while !cancelled && !session.is_finished() {
         let step = session.next_step(engine, assistant.as_deref_mut())?;
         if !step.tokens.is_empty() {
-            on_tokens(&step.tokens);
+            cancelled = !on_tokens(&step.tokens);
             all_tokens.extend_from_slice(&step.tokens);
         }
     }
@@ -844,7 +859,7 @@ pub fn generate_with_callback(
         prefill_tok_s,
         decode_eff_gb_s: session.decode_eff_gb_s(),
         spec_stats: session.stats().clone(),
-        stop_reason: session.stop_reason(),
+        stop_reason: if cancelled { StopReason::Stop } else { session.stop_reason() },
     })
 }
 

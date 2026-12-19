@@ -11,7 +11,7 @@ use std::time::Instant;
 use loopy_core::{greedy_argmax, Sampler, DEFAULT_SHORTLIST_SIZE};
 use loopy_core::SamplingParams;
 use loopy_engine::{
-    generate_with_callback, BatchGemma4Engine, SamplingMode, SpecMode, StopReason,
+    speculative::generate_until, BatchGemma4Engine, SamplingMode, SpecMode, StopReason,
 };
 #[cfg(not(target_os = "macos"))]
 use loopy_engine::{
@@ -250,20 +250,36 @@ impl Drop for ActiveMetricGuard {
     }
 }
 
-pub async fn dispatch_job(
+pub enum DispatchError {
+    Full,
+    Unavailable(&'static str),
+}
+
+pub fn dispatch_job(
     backend: &ServeBackend,
     metrics: &Arc<ServerMetrics>,
     job: InferenceJob,
-) -> Result<(), String> {
+    max_queue: usize,
+) -> Result<(), DispatchError> {
+    // Reserve a place atomically so simultaneous requests cannot bypass --max-queue.
+    #[allow(deprecated, reason = "The replacement try_update is unstable on Rust 1.88")]
+    let reserved = metrics.queued_requests.fetch_update(
+        Ordering::AcqRel,
+        Ordering::Acquire,
+        |n| (n < max_queue).then(|| n + 1),
+    );
+    if reserved.is_err() {
+        metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+        return Err(DispatchError::Full);
+    }
     metrics.total_requests.fetch_add(1, Ordering::Relaxed);
-    metrics.queued_requests.fetch_add(1, Ordering::AcqRel);
 
     match backend {
         ServeBackend::Batch { tx } => {
             if tx.send(job).is_err() {
                 metrics.queued_requests.fetch_sub(1, Ordering::AcqRel);
                 metrics.total_errors.fetch_add(1, Ordering::Relaxed);
-                return Err("batch inference worker unavailable".to_string());
+                return Err(DispatchError::Unavailable("batch inference worker unavailable"));
             }
             Ok(())
         }
@@ -272,7 +288,7 @@ pub async fn dispatch_job(
             if tx.send(job).is_err() {
                 metrics.queued_requests.fetch_sub(1, Ordering::AcqRel);
                 metrics.total_errors.fetch_add(1, Ordering::Relaxed);
-                return Err("qwen4 inference worker unavailable".to_string());
+                return Err(DispatchError::Unavailable("qwen4 inference worker unavailable"));
             }
             Ok(())
         }
@@ -281,7 +297,7 @@ pub async fn dispatch_job(
             if tx.send(job).is_err() {
                 metrics.queued_requests.fetch_sub(1, Ordering::AcqRel);
                 metrics.total_errors.fetch_add(1, Ordering::Relaxed);
-                return Err("inkling2 inference worker unavailable".to_string());
+                return Err(DispatchError::Unavailable("inkling2 inference worker unavailable"));
             }
             Ok(())
         }
@@ -295,7 +311,13 @@ pub async fn dispatch_job(
             let draft_len = *draft_len;
             let metrics = Arc::clone(metrics);
             tokio::spawn(async move {
-                let guard_rt = runtime.lock_owned().await;
+                let guard_rt = tokio::select! {
+                    _ = job.tx.closed() => {
+                        metrics.queued_requests.fetch_sub(1, Ordering::AcqRel);
+                        return;
+                    }
+                    guard = runtime.lock_owned() => guard,
+                };
                 let _active = ActiveMetricGuard::acquire_from_queue(&metrics);
                 let _ = tokio::task::spawn_blocking(move || {
                     let mut rt = guard_rt;
@@ -334,14 +356,14 @@ fn run_gemma_single_job(
     let mut stopped_early: Option<String> = None;
     let mut emitted_tokens = 0usize;
 
-    let res = generate_with_callback(
+    let res = generate_until(
         &mut rt.engine,
         rt.assistant.as_mut(),
         &job.prompt_tokens,
         cfg,
         |toks| {
-            if stopped_early.is_some() || job.tx.is_closed() {
-                return;
+            if job.tx.is_closed() {
+                return false;
             }
             for &tok in toks {
                 if eog_ids.contains(&tok) {
@@ -360,6 +382,7 @@ fn run_gemma_single_job(
                     }
                 }
             }
+            stopped_early.is_none() && !job.tx.is_closed()
         },
     );
 

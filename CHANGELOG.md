@@ -4,6 +4,12 @@ All notable changes to loopy live in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- The HTTP API now rejects unknown model IDs, multiple prompts, invalid sampling values and unsupported content. Gemma batch mode reports its greedy decoding limit. See [client migration notes](docs/api.md#upgrading).
+- Streaming text completions send usage in a separate event. Messages streams report input tokens at the start. Interrupted workers return an error.
+- Gemma stops decoding after a disconnect or a matching stop sequence at the next callback. Queue admission now enforces the configured limit across concurrent requests.
+
 ## [0.1.0] - 2026-12-13
 
 ### Added

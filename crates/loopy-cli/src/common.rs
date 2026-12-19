@@ -674,13 +674,6 @@ where
 /// RTX 5090 one draft token per verify beats K=2..7 on every bench prompt.
 pub const DEFAULT_QWEN4_MTP_DRAFT_LEN: usize = 1;
 
-/// Converts CLI `--spec` and `--draft-len` into engine `SpecMode` plus effective draft length,
-/// using architecture-appropriate default MTP draft depth (`1` for Qwen4, `6` for Gemma 4).
-/// Error message while Inkling 2 Metal inference engine is not yet wired up.
-#[cfg(target_os = "macos")]
-pub const INKLING2_METAL_WIP_MSG: &str =
-    "Inkling 2 Metal engine not yet implemented; use loopy inspect or loopy reference on macOS";
-
 /// Maximum DSpark draft slots per block: the drafter's block of 8 holds 7 drafts.
 pub const MAX_INKLING2_DSPARK_DRAFT_LEN: usize = 7;
 
@@ -691,6 +684,8 @@ pub const DEFAULT_INKLING2_DSPARK_SHORTLIST: usize = 0;
 /// Default DSpark draft ceiling for Inkling 2 with expected-throughput gating.
 pub const DEFAULT_INKLING2_DSPARK_DRAFT_LEN: usize = 3;
 
+/// Converts CLI `--spec` and `--draft-len` into engine `SpecMode` plus effective draft length,
+/// using architecture-appropriate default MTP draft depth (`1` for Qwen4, `6` for Gemma 4).
 pub fn resolve_spec_mode_for_arch(
     arch: ModelArch,
     spec: SpecArg,

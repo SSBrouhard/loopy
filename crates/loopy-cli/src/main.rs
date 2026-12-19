@@ -16,7 +16,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 #[command(
     name = "loopy",
     version,
-    about = "High-throughput local LLM inference engine for CUDA and Apple Silicon Metal"
+    about = "Run local language models on NVIDIA CUDA or Apple Silicon",
+    after_help = "Get started:\n  loopy models\n  loopy pull gemma4-26b\n  loopy serve gemma4-26b --parallel 1\n\nFor terminal chat, use loopy run gemma4-26b --chat."
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -25,25 +26,25 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// Download a built-in model alias, Hugging Face URI, or URL to the local model cache.
-    Pull(models::PullArgs),
-    /// List downloaded models and built-in aliases.
+    /// List cached models, download sizes and built-in names.
     Models(models::ModelsArgs),
-    /// Inspect GGUF metadata, quant counts, active parameters, and throughput estimates.
-    Inspect(inspect::InspectArgs),
-    /// Run single-shot or interactive chat inference on a GGUF model.
+    /// Download a model by name, hf:// URI or URL.
+    Pull(models::PullArgs),
+    /// Chat in the terminal or run one prompt.
+    #[command(after_help = "Examples:\n  loopy run gemma4-26b --chat\n  loopy run gemma4-26b --chat-template -p 'Explain gravity.'")]
     Run(run::RunArgs),
-    /// Start an OpenAI- and Anthropic-compatible local HTTP server.
+    /// Start the web UI and OpenAI and Anthropic APIs.
+    #[command(after_help = "Open http://127.0.0.1:8080 after startup. On macOS, serve a Gemma model.\nExample: loopy serve gemma4-26b --parallel 1")]
     Serve(serve::ServeArgs),
-    /// Run standardized microbenchmarks and prompt suite evaluations.
-    Bench(bench::BenchArgs),
-    /// Run or display side-by-side comparison benchmarks against llama.cpp.
-    Compare(compare::CompareArgs),
-    /// Prebuild or inspect a 16 KiB aligned .loopy-pack weight cache.
+    /// Show GGUF metadata and memory estimates.
+    Inspect(inspect::InspectArgs),
+    /// Build or inspect a .lpack weight cache.
     Pack(pack::PackArgs),
-    /// Qwen4 or Inkling 2 high-precision reference (CPU, or for Qwen4 the f64 CUDA kernels with
-    /// --device gpu; the Inkling 2 path is CPU only and slow): greedy
-    /// tokens and top-2 margins for a prompt suite.
+    /// Measure prefill and decode throughput.
+    Bench(bench::BenchArgs),
+    /// Compare throughput with llama.cpp.
+    Compare(compare::CompareArgs),
+    /// Check Qwen4 or Inkling 2 against high-precision inference.
     Reference(reference::ReferenceArgs),
 }
 
@@ -86,6 +87,27 @@ fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_and_serve_accept_one_model_and_an_optional_assistant() {
+        for command in ["run", "serve"] {
+            for model in [vec!["gemma4"], vec!["-m", "gemma4"], vec!["--model", "gemma4"]] {
+                let cli = Cli::try_parse_from(
+                    ["loopy", command].into_iter().chain(model).chain(["--assistant", "gemma4-mtp"]),
+                ).unwrap();
+                let (input, assistant) = match cli.command {
+                    Commands::Run(args) => (args.model, args.assistant),
+                    Commands::Serve(args) => (args.model, args.assistant),
+                    _ => unreachable!(),
+                };
+                assert_eq!(input.raw(), std::path::Path::new("gemma4"));
+                assert_eq!(assistant.as_deref(), Some(std::path::Path::new("gemma4-mtp")));
+            }
+            assert!(Cli::try_parse_from(["loopy", command]).is_err());
+            assert!(Cli::try_parse_from(["loopy", command, "one", "-m", "two"]).is_err());
+        }
+        assert!(Cli::try_parse_from(["loopy", "run", "gemma4", "--chat", "-p", "hi"]).is_err());
+    }
 
     #[test]
     fn parses_all_subcommands() {

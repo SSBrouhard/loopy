@@ -3,6 +3,7 @@
 
   const STORAGE_THREADS = 'loopy.ui.threads.v1';
   const STORAGE_SETTINGS = 'loopy.ui.settings.v1';
+  const STORAGE_KEY = 'loopy.ui.apiKey';
   const STORAGE_THEME = 'loopy.ui.theme.v1';
 
   const DEFAULT_SETTINGS = {
@@ -14,19 +15,29 @@
     presencePenalty: 0.0,
     frequencyPenalty: 0.0,
     reasoningEffort: 'off',
-    apiKey: '',
   };
 
   let state = {
     threads: loadJson(STORAGE_THREADS, []),
     activeThreadId: null,
     settings: { ...DEFAULT_SETTINGS, ...loadJson(STORAGE_SETTINGS, {}) },
-    serverInfo: { model: 'loopy-model', backend: 'cuda', spec_mode: 'auto', max_batch: 1 },
+    serverInfo: { model: undefined, backend: 'cuda', spec_mode: 'auto', max_batch: 1 },
     statusSnapshot: null,
     streaming: false,
     abortCtrl: null,
     activeSnippet: 'curl',
   };
+
+  // Move keys saved by older versions out of persistent settings.
+  let apiKey = state.settings.apiKey || '';
+  if ('apiKey' in state.settings) {
+    delete state.settings.apiKey;
+    saveSettings();
+  }
+  try {
+    apiKey = sessionStorage.getItem(STORAGE_KEY) ?? apiKey;
+    if (apiKey) sessionStorage.setItem(STORAGE_KEY, apiKey);
+  } catch {}
 
   if (state.threads.length === 0) {
     state.threads.push(newThread());
@@ -69,8 +80,8 @@
 
   function authHeaders(extra = {}) {
     const h = { ...extra };
-    if (state.settings.apiKey && state.settings.apiKey.trim()) {
-      h['Authorization'] = 'Bearer ' + state.settings.apiKey.trim();
+    if (apiKey.trim()) {
+      h['Authorization'] = 'Bearer ' + apiKey.trim();
     }
     return h;
   }
@@ -83,13 +94,17 @@
     document.documentElement.setAttribute('data-theme', theme);
     localStorage.setItem(STORAGE_THEME, theme);
     const btn = document.getElementById('theme-toggle');
-    if (btn) btn.textContent = theme === 'dark' ? 'Light theme' : 'Dark theme';
+    if (btn) btn.textContent = theme === 'dark' ? 'Light' : 'Dark';
   }
 
   // Elements
   const navTabs = document.querySelectorAll('.nav-tab');
   const views = document.querySelectorAll('.view');
-  const chatLayout = document.getElementById('chat-layout');
+  const narrow = window.matchMedia('(max-width: 1040px)');
+  const historyBtn = document.getElementById('toggle-sidebar');
+  const settingsBtn = document.getElementById('toggle-params');
+  const historyPanel = document.getElementById('history-panel');
+  const settingsPanel = document.getElementById('settings-panel');
   const threadListEl = document.getElementById('thread-list');
   const messagesEl = document.getElementById('messages-inner');
   const messagesScrollEl = document.getElementById('messages-scroll');
@@ -107,6 +122,9 @@
       const target = tab.getAttribute('data-view');
       navTabs.forEach((t) => t.classList.toggle('active', t === tab));
       views.forEach((v) => v.classList.toggle('active', v.id === 'view-' + target));
+      historyBtn.hidden = target !== 'chat';
+      settingsBtn.hidden = target !== 'chat';
+      if (target !== 'chat') closeMobilePanels();
       if (target === 'connect') renderConnectSnippets();
       if (target === 'status') refreshStatus();
     });
@@ -117,20 +135,45 @@
     applyTheme(cur === 'dark' ? 'light' : 'dark');
   });
 
-  document.getElementById('toggle-sidebar').addEventListener('click', () => {
-    chatLayout.classList.toggle('hide-sidebar');
-    chatLayout.classList.toggle('show-sidebar-mobile');
-  });
+  function showPanels(history, settings) {
+    historyPanel.hidden = !history;
+    settingsPanel.hidden = !settings;
+    historyBtn.setAttribute('aria-expanded', String(history));
+    settingsBtn.setAttribute('aria-expanded', String(settings));
+  }
 
-  document.getElementById('toggle-params').addEventListener('click', () => {
-    chatLayout.classList.toggle('hide-params');
-    chatLayout.classList.toggle('show-params-mobile');
+  function closeMobilePanels() {
+    if (narrow.matches) showPanels(false, false);
+  }
+
+  function closeSettings() {
+    showPanels(!historyPanel.hidden, false);
+    settingsBtn.focus();
+  }
+
+  showPanels(!narrow.matches, false);
+  narrow.addEventListener('change', () => showPanels(!narrow.matches, false));
+  historyBtn.addEventListener('click', () => {
+    showPanels(historyPanel.hidden, !narrow.matches && !settingsPanel.hidden);
+  });
+  settingsBtn.addEventListener('click', () => {
+    showPanels(!narrow.matches && !historyPanel.hidden, settingsPanel.hidden);
+  });
+  document.getElementById('close-settings').addEventListener('click', closeSettings);
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || historyBtn.hidden) return;
+    if (!settingsPanel.hidden) closeSettings();
+    else if (narrow.matches) {
+      closeMobilePanels();
+      historyBtn.focus();
+    }
   });
 
   document.getElementById('new-chat-btn').addEventListener('click', () => {
     if (state.streaming) stopGeneration();
-    const t = newThread();
-    state.threads.unshift(t);
+    closeMobilePanels();
+    const t = state.threads.find(thread => thread.messages.length === 0) || newThread();
+    state.threads = [t, ...state.threads.filter(thread => thread.messages.length > 0)];
     state.activeThreadId = t.id;
     saveThreads();
     renderThreads();
@@ -182,11 +225,10 @@
   });
 
   const apiKeyEl = document.getElementById('param-api-key');
-  apiKeyEl.value = state.settings.apiKey;
+  apiKeyEl.value = apiKey;
   apiKeyEl.addEventListener('input', () => {
-    state.settings.apiKey = apiKeyEl.value;
-    saveSettings();
-    renderConnectSnippets();
+    apiKey = apiKeyEl.value;
+    try { sessionStorage.setItem(STORAGE_KEY, apiKey); } catch {}
   });
 
   effortSelect.value = state.settings.reasoningEffort;
@@ -199,9 +241,11 @@
   function renderThreads() {
     threadListEl.innerHTML = '';
     for (const t of state.threads) {
+      if (!t.messages.length) continue;
       const btn = document.createElement('div');
       btn.className = 'thread-item' + (t.id === state.activeThreadId ? ' active' : '');
-      const title = document.createElement('span');
+      const title = document.createElement('button');
+      title.type = 'button';
       title.className = 'thread-title';
       title.textContent = t.title;
       btn.appendChild(title);
@@ -211,6 +255,7 @@
       del.type = 'button';
       del.textContent = 'x';
       del.title = 'Delete chat';
+      del.setAttribute('aria-label', 'Delete ' + t.title);
       del.addEventListener('click', (e) => {
         e.stopPropagation();
         if (state.streaming && t.id === state.activeThreadId) stopGeneration();
@@ -225,8 +270,9 @@
       });
       btn.appendChild(del);
 
-      btn.addEventListener('click', () => {
+      title.addEventListener('click', () => {
         if (state.streaming) stopGeneration();
+        closeMobilePanels();
         state.activeThreadId = t.id;
         renderThreads();
         renderMessages();
@@ -237,19 +283,19 @@
 
   function renderMessages() {
     const t = currentThread();
+    document.getElementById('export-md-btn').hidden = !t.messages.length;
     messagesEl.innerHTML = '';
     if (t.messages.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'empty-state';
       empty.innerHTML =
         `<h2>Start a conversation</h2>` +
-        `<div class="muted">Running against <code>${escapeHtml(state.serverInfo.model)}</code> over <code>/v1/chat/completions</code></div>` +
         `<div class="prompt-chips"></div>`;
       const chips = empty.querySelector('.prompt-chips');
       const samples = [
-        'Explain speculative decoding with a small numerical example.',
-        'Write a zero-allocation Rust ring buffer with unit tests.',
-        'Summarize pros and cons of GGUF Q4_K_M vs Q8_0 quantization.',
+        'How does speculative decoding work?',
+        'Write a Rust unit test',
+        'Compare Q4 and Q8 models',
       ];
       for (const s of samples) {
         const chip = document.createElement('button');
@@ -273,7 +319,7 @@
       const meta = document.createElement('div');
       meta.className = 'msg-meta';
       const who = document.createElement('span');
-      who.textContent = m.role === 'user' ? 'You' : state.serverInfo.model;
+      who.textContent = m.role === 'user' ? 'You' : state.serverInfo.model || 'Assistant';
       meta.appendChild(who);
 
       if (m.stats) {
@@ -300,11 +346,11 @@
       });
       actions.appendChild(copyBtn);
 
-      if (m.role === 'assistant' && !state.streaming && idx === t.messages.length - 1) {
+      if (!state.streaming && idx === t.messages.length - 1) {
         const regen = document.createElement('button');
         regen.type = 'button';
         regen.className = 'msg-action-btn';
-        regen.textContent = 'Regenerate';
+        regen.textContent = m.role === 'assistant' ? 'Regenerate' : 'Retry';
         regen.addEventListener('click', () => regenerateLast());
         actions.appendChild(regen);
       }
@@ -453,12 +499,14 @@
           messages: apiMessages,
           stream: true,
           stream_options: { include_usage: true },
-          temperature: state.settings.temperature,
-          top_p: state.settings.topP,
-          top_k: state.settings.topK,
           max_tokens: state.settings.maxTokens,
-          presence_penalty: state.settings.presencePenalty,
-          frequency_penalty: state.settings.frequencyPenalty,
+          ...(state.serverInfo.greedy_only ? {} : {
+            temperature: state.settings.temperature,
+            top_p: state.settings.topP,
+            top_k: state.settings.topK,
+            presence_penalty: state.settings.presencePenalty,
+            frequency_penalty: state.settings.frequencyPenalty,
+          }),
           reasoning_effort: state.settings.reasoningEffort,
         }),
       });
@@ -470,8 +518,9 @@
           if (j?.error?.message) errMsg = `${resp.status}: ${j.error.message}`;
         } catch {}
         if (resp.status === 401) {
-          chatLayout.classList.remove('hide-params');
-          errMsg += ' (Enter your API key in the right Parameters panel.)';
+          showPanels(!narrow.matches && !historyPanel.hidden, true);
+          apiKeyEl.focus();
+          errMsg = 'Check the API key in Chat settings and try again.';
         }
         throw new Error(errMsg);
       }
@@ -479,6 +528,7 @@
       const reader = resp.body.getReader();
       const decoder = new TextDecoder();
       let sseBuf = '';
+      let receivedEnd = false;
 
       while (true) {
         const { done, value } = await reader.read();
@@ -488,13 +538,11 @@
         sseBuf = rest;
 
         for (const ev of events) {
-          if (ev.data === '[DONE]') continue;
-          let chunk;
-          try {
-            chunk = JSON.parse(ev.data);
-          } catch {
+          if (ev.data === '[DONE]') {
+            receivedEnd = true;
             continue;
           }
+          const chunk = JSON.parse(ev.data);
           if (chunk.error) {
             throw new Error(chunk.error.message || 'Server error');
           }
@@ -526,6 +574,7 @@
         }
       }
 
+      if (!receivedEnd) throw new Error('The connection closed before the reply finished. Try again.');
       const tEnd = performance.now();
       const ttftMs = firstTokenAt ? firstTokenAt - tStart : tEnd - tStart;
       const decodeMs = firstTokenAt ? Math.max(1, tEnd - firstTokenAt) : Math.max(1, tEnd - tStart);
@@ -551,7 +600,7 @@
 
   sendBtn.addEventListener('click', sendMessage);
   chatInputEl.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
       sendMessage();
     }
@@ -563,23 +612,20 @@
 
   // Connect snippets
   function renderConnectSnippets() {
-    const base = window.location.origin;
-    const v1 = base + '/v1';
     const model = state.serverInfo.model;
-    const apiKey = state.settings.apiKey.trim() || 'not-needed';
-    const snippets = {
-      curl: `curl ${v1}/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer ${apiKey}" \\\n  -d '{\n    "model": "${model}",\n    "messages": [{"role": "user", "content": "Explain speculative decoding briefly."}],\n    "temperature": 0.6,\n    "stream": true\n  }'`,
-      python: `from openai import OpenAI\n\nclient = OpenAI(base_url="${v1}", api_key="${apiKey}")\n\nstream = client.chat.completions.create(\n    model="${model}",\n    messages=[{"role": "user", "content": "Explain speculative decoding briefly."}],\n    temperature=0.6,\n    stream=True,\n)\nfor chunk in stream:\n    delta = chunk.choices[0].delta.content\n    if delta:\n        print(delta, end="", flush=True)`,
-      typescript: `import OpenAI from "openai";\n\nconst client = new OpenAI({ baseURL: "${v1}", apiKey: "${apiKey}" });\n\nconst res = await client.chat.completions.create({\n  model: "${model}",\n  messages: [{ role: "user", content: "Explain speculative decoding briefly." }],\n  temperature: 0.6,\n});\nconsole.log(res.choices[0].message.content);`,
-      anthropic: `import Anthropic from "@anthropic-ai/sdk";\n\nconst client = new Anthropic({ baseURL: "${base}", apiKey: "${apiKey}" });\n\nconst msg = await client.messages.create({\n  model: "${model}",\n  max_tokens: 512,\n  messages: [{ role: "user", content: "Hello from Anthropic SDK!" }],\n});\nconsole.log(msg.content);`,
-      cursor: `// OpenAI-compatible client settings (Cursor, Continue, OpenWebUI)\n{\n  "baseURL": "${v1}",\n  "apiKey": "${apiKey}",\n  "model": "${model}"\n}`,
-    };
-    const codeEl = document.getElementById('connect-code');
-    if (codeEl) codeEl.textContent = snippets[state.activeSnippet] || snippets.curl;
-    const baseEl = document.getElementById('connect-base-url');
-    if (baseEl) baseEl.textContent = v1;
-    const modelEl = document.getElementById('connect-model-id');
-    if (modelEl) modelEl.textContent = model;
+    document.getElementById('copy-snippet-btn').disabled = !model;
+    document.getElementById('connect-model-id').textContent = model || 'Unavailable';
+    if (!model) {
+      document.getElementById('connect-code').textContent = 'Waiting for the server to report its model.';
+      document.getElementById('snippet-hint').textContent = '';
+      return;
+    }
+    const { url, code } = clientExample(state.activeSnippet, window.location.origin, model);
+    document.getElementById('connect-code').textContent = code;
+    document.getElementById('connect-base-url').textContent = url;
+    document.getElementById('snippet-hint').textContent = state.activeSnippet === 'cursor'
+      ? 'If the server requires a key, replace "not-needed" in your client.'
+      : 'If the server requires a key, set LOOPY_API_KEY in your shell.';
   }
 
   document.querySelectorAll('.snippet-tab').forEach((tab) => {
@@ -590,10 +636,14 @@
     });
   });
 
-  document.getElementById('copy-snippet-btn').addEventListener('click', (e) => {
+  document.getElementById('copy-snippet-btn').addEventListener('click', async (e) => {
     const text = document.getElementById('connect-code').textContent || '';
-    navigator.clipboard?.writeText(text);
-    e.target.textContent = 'Copied';
+    try {
+      await navigator.clipboard.writeText(text);
+      e.target.textContent = 'Copied';
+    } catch {
+      e.target.textContent = 'Select and copy manually';
+    }
     setTimeout(() => { e.target.textContent = 'Copy snippet'; }, 1200);
   });
 
@@ -613,6 +663,10 @@
           stream: false,
         }),
       });
+      if (resp.status === 401) {
+        outEl.textContent = 'Enter your API key in Chat > Settings, then test again.';
+        return;
+      }
       const json = await resp.json();
       const dt = (performance.now() - t0).toFixed(0);
       outEl.textContent = `HTTP ${resp.status} in ${dt} ms:\n` + JSON.stringify(json, null, 2);
@@ -626,10 +680,20 @@
     try {
       const r = await fetch('/health');
       const j = await r.json();
+      const modelChanged = j.model !== state.serverInfo.model;
       state.serverInfo = j;
+      if (modelChanged) renderConnectSnippets();
+      document.getElementById('sampling-note').hidden = !j.greedy_only;
+      for (const id of ['temp', 'top-p', 'top-k', 'presence', 'frequency']) {
+        document.getElementById('param-' + id).closest('.field').hidden = !!j.greedy_only;
+      }
       modelPill.textContent = j.model || 'loopy';
+      modelPill.title = modelPill.textContent;
       statusDot.className = 'status-dot online';
     } catch {
+      state.serverInfo.model = undefined;
+      renderConnectSnippets();
+      modelPill.textContent = 'Offline';
       statusDot.className = 'status-dot offline';
     }
   }
@@ -640,7 +704,9 @@
     try {
       const r = await fetch('/v1/status', { headers: authHeaders() });
       if (!r.ok) {
-        grid.innerHTML = `<div class="error-banner">HTTP ${r.status} reading /v1/status</div>`;
+        grid.textContent = r.status === 401
+          ? 'Enter your API key in Chat > Settings to view status.'
+          : `Unable to load status (HTTP ${r.status}).`;
         return;
       }
       const s = await r.json();
@@ -674,10 +740,8 @@
   // Init
   renderThreads();
   renderMessages();
-  refreshHealth().then(() => {
-    renderMessages();
-    renderConnectSnippets();
-  });
+  renderConnectSnippets();
+  refreshHealth().then(renderMessages);
   setInterval(refreshHealth, 10000);
   setInterval(() => {
     if (document.getElementById('view-status').classList.contains('active')) {

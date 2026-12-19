@@ -9,6 +9,7 @@ use super::AppState;
 const INDEX_HTML: &str = include_str!("../../web/index.html");
 const STYLES_CSS: &str = include_str!("../../web/styles.css");
 const MARKDOWN_JS: &str = include_str!("../../web/markdown.js");
+const EXAMPLES_JS: &str = include_str!("../../web/examples.js");
 const APP_JS: &str = include_str!("../../web/app.js");
 const FAVICON_SVG: &str = include_str!("../../web/favicon.svg");
 
@@ -37,6 +38,7 @@ pub async fn serve_asset(
     let (content_type, body): (&str, &str) = match name.as_str() {
         "styles.css" => ("text/css; charset=utf-8", STYLES_CSS),
         "markdown.js" => ("application/javascript; charset=utf-8", MARKDOWN_JS),
+        "examples.js" => ("application/javascript; charset=utf-8", EXAMPLES_JS),
         "app.js" => ("application/javascript; charset=utf-8", APP_JS),
         "favicon.svg" => ("image/svg+xml; charset=utf-8", FAVICON_SVG),
         _ => return StatusCode::NOT_FOUND.into_response(),

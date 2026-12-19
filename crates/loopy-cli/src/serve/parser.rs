@@ -20,6 +20,9 @@ pub const MAX_STOP_SEQUENCE_BYTES: usize = 256;
 
 /// Checks a request's stop list against the limits above. The error text is for the client.
 pub fn check_stop_sequences(stops: &[String]) -> Result<(), String> {
+    if stops.iter().any(String::is_empty) {
+        return Err("Stop sequences cannot be empty strings.".into());
+    }
     if stops.len() > MAX_STOP_SEQUENCES {
         return Err(format!(
             "Too many stop sequences: {} given, at most {MAX_STOP_SEQUENCES} allowed.",

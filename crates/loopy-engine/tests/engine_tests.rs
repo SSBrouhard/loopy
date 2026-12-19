@@ -694,6 +694,32 @@ fn test_shared_kv_layers_d128_mtp5_stochastic_and_stops() {
         .unwrap();
         assert_eq!(mtp5.token_ids, cpu_tokens);
 
+        // One callback can carry a whole chain of greedy tokens.
+        let mut calls = 0;
+        let mut delivered = Vec::new();
+        let cancelled = loopy_engine::speculative::generate_until(
+            &mut engine,
+            None,
+            &prompt,
+            GenerateConfig {
+                max_tokens: 16,
+                spec_mode: SpecMode::Off,
+                sampling: SamplingParams::greedy(),
+                ..Default::default()
+            },
+            |tokens| {
+                delivered.extend_from_slice(tokens);
+                calls += 1;
+                calls < 2
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert!(delivered.len() < 16);
+        assert_eq!(cancelled.token_ids, delivered);
+        assert_eq!(cancelled.token_ids, cpu_tokens[..delivered.len()]);
+        assert_eq!(cancelled.stop_reason, loopy_engine::StopReason::Stop);
+
         // Edge max_tokens = 0 and 1
         let zero_out = generate_with_callback(
             &mut engine,

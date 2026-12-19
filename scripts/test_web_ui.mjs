@@ -75,3 +75,20 @@ test('parseSseFrames handles CRLF, split chunks, custom events, and [DONE]', () 
   assert.equal(res2.events[1].data, '[DONE]');
   assert.equal(res2.rest, '');
 });
+
+const { clientExample } = require('../crates/loopy-cli/web/examples.js');
+
+test('client examples use the correct base URL and leave secrets out of copied code', () => {
+  const base = 'http://127.0.0.1:8080';
+  const model = 'custom "model"';
+  for (const kind of ['curl', 'python', 'typescript', 'anthropic', 'cursor']) {
+    const { url, code } = clientExample(kind, base, model);
+    assert.equal(url, kind === 'anthropic' ? base : base + '/v1');
+    assert.ok(code.includes(url));
+    assert.ok(code.includes(JSON.stringify(model)));
+    if (kind === 'cursor') assert.equal(JSON.parse(code).apiKey, 'not-needed');
+    else assert.ok(code.includes('LOOPY_API_KEY'));
+  }
+  const { code } = clientExample('curl', base, "user's model");
+  assert.ok(code.includes("user'\\''s model"));
+});

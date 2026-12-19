@@ -42,22 +42,17 @@ use self::engine_pool::{spawn_gemma_batch_worker, ServeBackend, ServerMetrics};
 #[cfg(not(target_os = "macos"))]
 use self::engine_pool::{spawn_inkling2_hybrid_worker, spawn_qwen4_hybrid_worker};
 
-/// Start a self-hosted OpenAI- and Anthropic-compatible HTTP server with built-in Web UI.
+/// Serve the web UI and API. On macOS, serving requires Gemma.
 #[derive(Debug, Args)]
 pub struct ServeArgs {
-    /// Model path, alias (e.g. `qwen4-35b`), or GGUF filename in `$LOOPY_MODELS_DIR`.
-    #[arg(value_name = "MODEL", conflicts_with = "model_flag")]
-    pub model_pos: Option<PathBuf>,
+    #[command(flatten)]
+    pub model: crate::models::ModelInput,
 
-    /// Path or alias of the main GGUF model file (flag form).
-    #[arg(short = 'm', long = "model", value_name = "PATH", conflicts_with = "model_pos")]
-    pub model_flag: Option<PathBuf>,
-
-    /// Optional path to the MTP assistant GGUF model (Gemma 4).
+    /// Gemma MTP or Inkling 2 DSpark assistant name or GGUF path.
     #[arg(long)]
     pub assistant: Option<PathBuf>,
 
-    /// Bind host address.
+    /// IP address to listen on. Set LOOPY_API_KEY before exposing the server.
     #[arg(long, default_value = "127.0.0.1")]
     pub host: String,
 
@@ -85,7 +80,7 @@ pub struct ServeArgs {
     #[arg(long, alias = "batch")]
     pub parallel: Option<usize>,
 
-    /// Public model identifier reported in `/v1/models` and responses (defaults to GGUF file stem).
+    /// Model ID for /v1/models and responses. Defaults to the filename without .gguf.
     #[arg(long)]
     pub model_alias: Option<String>,
 
@@ -97,10 +92,7 @@ pub struct ServeArgs {
     #[arg(long)]
     pub api_key: Option<String>,
 
-    /// Send CORS headers with this `Access-Control-Allow-Origin` value, for example
-    /// `https://app.example.com` or `*`. Unset by default: no CORS headers are sent, so
-    /// pages on other origins cannot call the API from a browser. The built-in Web UI is
-    /// same-origin and does not need this.
+    /// Allow browser requests from this origin. The built-in UI needs no CORS flag.
     #[arg(long, value_name = "ORIGIN")]
     pub cors_origin: Option<String>,
 
@@ -116,25 +108,12 @@ pub struct ServeArgs {
     #[arg(long, default_value = "off")]
     pub default_reasoning_effort: String,
 
-    /// Disable the built-in browser Web UI at `/` and `/assets/*`.
+    /// Serve only the API and monitoring endpoints.
     #[arg(long)]
     pub no_ui: bool,
 
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "Runtime tuning")]
     pub runtime_opts: RuntimeOpts,
-}
-
-impl ServeArgs {
-    pub fn model_input(&self) -> anyhow::Result<PathBuf> {
-        self.model_flag
-            .clone()
-            .or_else(|| self.model_pos.clone())
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Missing model path or alias. Usage: `loopy serve qwen4-35b` or `loopy serve --model <path.gguf>`."
-                )
-            })
-    }
 }
 
 #[derive(Clone)]
@@ -161,6 +140,12 @@ pub struct AppState {
     pub metrics: Arc<ServerMetrics>,
     pub tokenizer: Arc<Tokenizer>,
     pub backend: ServeBackend,
+}
+
+impl AppState {
+    fn greedy_only(&self) -> bool {
+        matches!(self.backend, ServeBackend::Batch { .. })
+    }
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -211,18 +196,22 @@ fn apply_cors_and_req_id(resp: &mut Response, cors_origin: Option<&str>, req_id:
         );
         headers.insert(
             header::ACCESS_CONTROL_EXPOSE_HEADERS,
-            HeaderValue::from_static("X-Request-Id, X-Loopy-TTFT-Ms, X-Loopy-Decode-Tok-S"),
+            HeaderValue::from_static("X-Request-Id, Request-Id, X-Loopy-TTFT-Ms, X-Loopy-Decode-Tok-S"),
         );
         headers.insert(header::VARY, HeaderValue::from_static("Origin"));
     }
     if let Ok(val) = HeaderValue::from_str(req_id) {
+        headers.insert(HeaderName::from_static("request-id"), val.clone());
         headers.insert(HeaderName::from_static("x-request-id"), val);
     }
 }
 
+#[derive(Clone)]
+pub struct RequestId(String);
+
 async fn request_middleware(
     State(state): State<AppState>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Response {
     let req_id = req
@@ -245,6 +234,7 @@ async fn request_middleware(
         return resp;
     }
 
+    req.extensions_mut().insert(RequestId(req_id.clone()));
     let path = req.uri().path();
     let protected = path.starts_with("/v1/") || path == "/metrics";
     if protected {
@@ -256,6 +246,7 @@ async fn request_middleware(
                 if !authorized {
                     let mut resp = if path == "/v1/messages" {
                         protocol::anthropic_error(
+                            &req_id,
                             StatusCode::UNAUTHORIZED,
                             "authentication_error",
                             "Invalid or missing API key.",
@@ -275,7 +266,28 @@ async fn request_middleware(
         }
     }
 
+    let messages = path == "/v1/messages";
     let mut resp = next.run(req).await;
+    // Axum supplies an empty body for an unknown route or method.
+    if protected && !resp.headers().contains_key(header::CONTENT_TYPE) {
+        let status = resp.status();
+        let detail = match status {
+            StatusCode::NOT_FOUND => Some(("endpoint_not_found", "Unknown API endpoint.")),
+            StatusCode::METHOD_NOT_ALLOWED => Some(("method_not_allowed", "Method not allowed for this endpoint.")),
+            _ => None,
+        };
+        if let Some((code, message)) = detail {
+            let allow = resp.headers().get(header::ALLOW).cloned();
+            resp = if messages {
+                protocol::anthropic_error(&req_id, status, "invalid_request_error", message)
+            } else {
+                protocol::openai_error(status, "invalid_request_error", code, message)
+            };
+            if let Some(allow) = allow {
+                resp.headers_mut().insert(header::ALLOW, allow);
+            }
+        }
+    }
     apply_cors_and_req_id(&mut resp, state.cors_origin.as_deref(), &req_id);
     resp
 }
@@ -289,7 +301,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/metrics", get(protocol::metrics_prom))
         .route("/v1/status", get(protocol::status_json))
         .route("/v1/models", get(protocol::list_models))
-        .route("/v1/models/{id}", get(protocol::get_model))
+        .route("/v1/models/{*id}", get(protocol::get_model))
         .route("/v1/chat/completions", post(protocol::chat_completions))
         .route("/v1/completions", post(protocol::completions))
         .route("/v1/messages", post(protocol::anthropic_messages))
@@ -375,13 +387,14 @@ fn build_model_ids(
     let raw_s = raw_input.to_string_lossy();
     if let Some(spec) = lookup_builtin_spec(&raw_s) {
         push_alias(&mut aliases, &primary, spec.name);
+        push_alias(&mut aliases, &primary, &raw_s);
     }
 
     (primary, aliases)
 }
 
 #[tokio::main]
-pub async fn execute(args: ServeArgs) -> anyhow::Result<()> {
+pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
     let default_effort = ReasoningEffort::from_str_opt(&args.default_reasoning_effort)
         .ok_or_else(|| {
             anyhow::anyhow!(
@@ -390,15 +403,11 @@ pub async fn execute(args: ServeArgs) -> anyhow::Result<()> {
             )
         })?;
 
-    let raw_model = args.model_input()?;
-    let model_path = resolve_model_arg(&raw_model)?;
-    if let Some(ref assistant) = args.assistant {
-        if !assistant.exists() {
-            anyhow::bail!("Assistant GGUF file not found: {}", assistant.display());
-        }
-    }
-
-    let (model_id, model_aliases) = build_model_ids(&args, &raw_model, &model_path);
+    args.ctx_size = args.ctx_size.max(256);
+    let raw_model = args.model.raw();
+    let model_path = resolve_model_arg(raw_model)?;
+    args.assistant = crate::models::resolve_assistant(args.assistant.as_deref())?;
+    let (model_id, model_aliases) = build_model_ids(&args, raw_model, &model_path);
     let assistant_id = args
         .assistant
         .as_ref()
@@ -408,6 +417,7 @@ pub async fn execute(args: ServeArgs) -> anyhow::Result<()> {
 
     let arch = detect_model_arch(&model_path)?;
     args.runtime_opts.reject_kv_offload("the server")?;
+    eprintln!("Loading {model_id}...");
     let metrics = Arc::new(ServerMetrics::new());
 
     let (tokenizer, backend, max_batch, spec_name): (Arc<Tokenizer>, ServeBackend, usize, String) =
@@ -461,7 +471,7 @@ pub async fn execute(args: ServeArgs) -> anyhow::Result<()> {
                             Arc::clone(&weights),
                             BatchEngineConfig {
                                 max_batch: req_parallel,
-                                initial_full_kv_capacity: 2048.min(args.ctx_size.max(256)),
+                                initial_full_kv_capacity: 2048.min(args.ctx_size),
                                 fp16_acc: args.fp16_acc,
                                 ..BatchEngineConfig::default()
                             },
@@ -480,6 +490,11 @@ pub async fn execute(args: ServeArgs) -> anyhow::Result<()> {
                     } else {
                         spec_mode.name().to_string()
                     };
+                    // A request can switch between the single and batch engines.
+                    args.ctx_size = args.ctx_size.min(single_engine.max_context());
+                    if let Some(batch) = &batch_engine {
+                        args.ctx_size = args.ctx_size.min(batch.max_context());
+                    }
                     let tx = spawn_inkling2_hybrid_worker(
                         single_engine,
                         dspark,
@@ -500,7 +515,7 @@ pub async fn execute(args: ServeArgs) -> anyhow::Result<()> {
                 #[cfg(target_os = "macos")]
                 {
                     let _ = &metrics;
-                    anyhow::bail!(crate::common::INKLING2_METAL_WIP_MSG);
+                    anyhow::bail!("Inkling 2 serving requires CUDA. On macOS, use `loopy run inkling2-mini --chat` or serve Gemma instead.");
                 }
             }
             ModelArch::Qwen4 => {
@@ -534,7 +549,7 @@ pub async fn execute(args: ServeArgs) -> anyhow::Result<()> {
                             Arc::clone(&weights),
                             BatchEngineConfig {
                                 max_batch: req_parallel,
-                                initial_full_kv_capacity: 2048.min(args.ctx_size.max(256)),
+                                initial_full_kv_capacity: 2048.min(args.ctx_size),
                                 fp16_acc: args.fp16_acc,
                                 ..BatchEngineConfig::default()
                             },
@@ -571,7 +586,7 @@ pub async fn execute(args: ServeArgs) -> anyhow::Result<()> {
                 {
                     let _ = &metrics;
                     anyhow::bail!(
-                        "Qwen4 (`qwen4exp`) serving is supported on CUDA (Linux); use Gemma 4 on macOS."
+                        "Qwen4 serving requires CUDA. On macOS, use `loopy run qwen4-35b --chat` or serve Gemma instead."
                     );
                 }
             }
@@ -649,7 +664,7 @@ pub async fn execute(args: ServeArgs) -> anyhow::Result<()> {
         spec_name: spec_name.clone(),
         max_batch,
         default_max_tokens: args.max_tokens.max(1),
-        ctx_size: args.ctx_size.max(256),
+        ctx_size: args.ctx_size,
         max_queue: args.max_queue.max(1),
         timeout_secs: args.timeout_secs.max(1),
         default_reasoning_effort: default_effort,
@@ -665,7 +680,14 @@ pub async fn execute(args: ServeArgs) -> anyhow::Result<()> {
     };
 
     let addr: SocketAddr = format!("{}:{}", args.host, args.port).parse()?;
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let listener = tokio::net::TcpListener::bind(addr).await.map_err(|err| {
+        if err.kind() == std::io::ErrorKind::AddrInUse {
+            anyhow::anyhow!("{addr} is already in use. Choose another port with --port.")
+        } else {
+            anyhow::anyhow!("Could not listen on {addr}: {err}")
+        }
+    })?;
+    let addr = listener.local_addr()?;
     let app = build_router(state);
 
     eprintln!(
@@ -676,7 +698,7 @@ pub async fn execute(args: ServeArgs) -> anyhow::Result<()> {
         max_batch,
         args.ctx_size,
         if auth_enabled { "Bearer / x-api-key enabled" } else { "open (set --api-key or LOOPY_API_KEY to lock)" },
-        if args.no_ui { "disabled (--no-ui)" } else { "http://<host>:<port>/" }
+        if args.no_ui { "disabled".to_string() } else { format!("http://{addr}/") }
     );
     if let Some(warning) = open_network_warning(addr.ip(), auth_enabled) {
         eprintln!("{warning}");
@@ -798,7 +820,9 @@ mod tests {
             req.push_str(&format!("{k}: {v}\r\n"));
         }
         if let Some(b) = body {
-            req.push_str("Content-Type: application/json\r\n");
+            if !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-type")) {
+                req.push_str("Content-Type: application/json\r\n");
+            }
             req.push_str(&format!("Content-Length: {}\r\n", b.len()));
         }
         req.push_str("Connection: close\r\n\r\n");
@@ -813,6 +837,111 @@ mod tests {
 
     async fn send_http(addr: SocketAddr, method: &str, path: &str, body: Option<&str>) -> String {
         send_http_with_headers(addr, method, path, &[], body).await
+    }
+
+    #[tokio::test]
+    async fn request_contracts_reject_invalid_input_before_inference() {
+        let mut state = test_single_state(None);
+        let metrics = state.metrics.clone();
+        state.model_aliases.push("org/model".into());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, build_router(state)).await.unwrap();
+        });
+
+        for endpoint in ["/v1/messages", "/v1/chat/completions", "/v1/completions"] {
+            let anthropic = endpoint == "/v1/messages";
+            for (body, status) in [
+                ("{", 400),
+                (r#"{"max_tokens":-1}"#, 400),
+                (r#"{"model":"unknown"}"#, 404),
+                (r#"{"prompt":"hi","messages":[{"role":"user","content":"hi"}],"max_tokens":0}"#, 400),
+                (r#"{"prompt":"hi","messages":[{"role":"user","content":"hi"}],"top_p":2}"#, 400),
+            ] {
+                let resp = send_http_with_headers(addr, "POST", endpoint,
+                    &[("X-Request-ID", "contract-test")], Some(body)).await;
+                assert!(resp.starts_with(&format!("HTTP/1.1 {status} ")), "{resp}");
+                let (headers, data) = resp.split_once("\r\n\r\n").unwrap();
+                assert!(headers.contains("application/json") && headers.contains("request-id: contract-test"));
+                let json: serde_json::Value = serde_json::from_str(data).unwrap();
+                assert!(json["error"]["message"].is_string());
+                if anthropic {
+                    assert_eq!(json["type"], "error");
+                    assert_eq!(json["request_id"], "contract-test");
+                } else {
+                    assert!(json["error"]["code"].is_string());
+                }
+            }
+            let resp = send_http(addr, "POST", endpoint, None).await;
+            assert!(resp.contains("415 Unsupported Media Type") && resp.contains("application/json"), "{resp}");
+            let resp = send_http(addr, "GET", endpoint, None).await;
+            assert!(resp.contains("405 Method Not Allowed") && resp.contains("allow: POST")
+                && resp.contains("application/json"), "{resp}");
+        }
+
+        let chat = "/v1/chat/completions";
+        for (endpoint, body, field) in [
+            (chat, r#"{"messages":[{"role":"usre","content":"hello"}]}"#, "messages"),
+            (chat, r#"{"messages":[{"role":"user","content":[{"type":"image_url"}]}]}"#, "messages"),
+            (chat, r#"{"messages":[{"role":"user","content":"hi"}],"tool_choice":"required"}"#, "tool_choice"),
+            (chat, r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":2,"max_completion_tokens":3}"#, "max_tokens"),
+            (chat, r#"{"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"typo"}"#, "reasoning_effort"),
+            ("/v1/completions", r#"{"prompt":["one","two"]}"#, "prompt"),
+            ("/v1/completions", r#"{"prompt":"hi","stop":""}"#, "stop"),
+        ] {
+            let resp = send_http(addr, "POST", endpoint, Some(body)).await;
+            assert!(resp.contains("400 Bad Request") && resp.contains(&format!(r#""param":"{field}""#)), "{resp}");
+        }
+        for body in [
+            r#"{"messages":[{"role":"system","content":"hi"}]}"#,
+            r#"{"messages":[{"role":"user","content":[{"type":"image"}]}]}"#,
+            r#"{"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"typo"}}"#,
+        ] {
+            let resp = send_http(addr, "POST", "/v1/messages", Some(body)).await;
+            assert!(resp.contains("400 Bad Request") && resp.contains("invalid_request_error"), "{resp}");
+        }
+        assert_eq!(metrics.total_requests.load(Ordering::Relaxed), 0);
+        let missing = send_http(addr, "GET", "/v1/no-such-route", None).await;
+        assert!(missing.contains("404 Not Found") && missing.contains("endpoint_not_found"), "{missing}");
+        let nested = send_http(addr, "GET", "/v1/models/org/model", None).await;
+        assert!(nested.contains("200 OK"), "{nested}");
+        for (body, model) in [
+            (r#"{"prompt":["one"],"max_tokens":1}"#, "gemma-4-mini"),
+            (r#"{"prompt":"one","model":"gemma4-mini-alias","max_tokens":1}"#, "gemma4-mini-alias"),
+        ] {
+            let resp = send_http(addr, "POST", "/v1/completions", Some(body)).await;
+            assert!(resp.contains("200 OK") && resp.contains(&format!(r#""model":"{model}""#)), "{resp}");
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_queued_single_request_releases_capacity_before_unlock() {
+        let state = test_single_state(None);
+        let ServeBackend::Single { runtime, .. } = &state.backend else { unreachable!() };
+        let _lock = runtime.lock().await;
+        let enqueue = || {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let job = engine_pool::InferenceJob {
+                prompt_tokens: vec![2],
+                max_tokens: 1,
+                sampling: loopy_core::SamplingParams::greedy(),
+                stop_sequences: vec![],
+                preserve_special_tags: false,
+                tx,
+            };
+            engine_pool::dispatch_job(&state.backend, &state.metrics, job, 1).map(|_| rx)
+        };
+        let first = enqueue().ok().unwrap();
+        assert!(matches!(enqueue(), Err(engine_pool::DispatchError::Full)));
+        drop(first);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while state.metrics.queued_requests.load(Ordering::Acquire) != 0 {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        assert_eq!(state.metrics.active_requests.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]
@@ -1083,7 +1212,7 @@ mod tests {
         // Unset, empty and blank all mean no CORS headers.
         for cors in [None, Some(""), Some("  ")] {
             let (names, _) = header_names(cors);
-            assert_eq!(names, vec!["x-request-id".to_string()], "{cors:?}");
+            assert_eq!(names, vec!["request-id".to_string(), "x-request-id".to_string()], "{cors:?}");
         }
 
         for origin in ["*", "https://app.example"] {
@@ -1096,6 +1225,7 @@ mod tests {
                     "access-control-allow-methods".to_string(),
                     "access-control-allow-origin".to_string(),
                     "access-control-expose-headers".to_string(),
+                    "request-id".to_string(),
                     "vary".to_string(),
                     "x-request-id".to_string(),
                 ]
@@ -1130,6 +1260,10 @@ mod tests {
 
         let health = send_http(addr, "GET", "/health", None).await;
         assert!(health.contains("\"max_batch\":4"), "{health}");
+        assert!(health.contains("\"greedy_only\":true"), "{health}");
+        let sampling = r#"{"prompt":"hi","temperature":0.5}"#;
+        let unsupported = send_http(addr, "POST", "/v1/completions", Some(sampling)).await;
+        assert!(unsupported.contains("400 Bad Request") && unsupported.contains("--parallel 1"));
 
         let body1 = r#"{"model":"gemma-4-mini-batch","messages":[{"role":"user","content":"alpha"}],"max_tokens":5,"temperature":0.0,"stream":false}"#;
         let body2 = r#"{"model":"gemma-4-mini-batch","messages":[{"role":"user","content":"beta"}],"max_tokens":5,"temperature":0.0,"stream":true}"#;

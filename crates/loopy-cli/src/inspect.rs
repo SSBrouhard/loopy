@@ -13,7 +13,7 @@ use crate::sys::{
 /// Inspect GGUF metadata, tensor quantization breakdown, active params, and M1 Max estimates.
 #[derive(Debug, Args)]
 pub struct InspectArgs {
-    /// Path to the GGUF model file.
+    /// Built-in name, cached filename or local GGUF path.
     pub model: PathBuf,
 
     /// Emit JSON instead of a human-readable summary.

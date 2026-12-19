@@ -11,7 +11,7 @@
   <div class="app-shell">
     <header class="topbar">
       <div class="brand">
-        <img class="brand-mark" src="/assets/favicon.svg" alt="loopy">
+        <img class="brand-mark" src="/assets/favicon.svg" alt="">
         <span class="brand-name">loopy</span>
         <span class="model-pill" title="Active loaded model">
           <span id="health-dot" class="status-dot"></span>
@@ -19,23 +19,23 @@
         </span>
       </div>
 
-      <nav class="nav-tabs" aria-label="Workspace tabs">
+      <nav class="nav-tabs" aria-label="Main navigation">
         <button type="button" class="nav-tab active" data-view="chat">Chat</button>
-        <button type="button" class="nav-tab" data-view="connect">API Connect</button>
+        <button type="button" class="nav-tab" data-view="connect">API</button>
         <button type="button" class="nav-tab" data-view="status">Status</button>
       </nav>
 
       <div class="topbar-actions">
-        <button type="button" id="toggle-sidebar" class="icon-btn">History</button>
-        <button type="button" id="toggle-params" class="icon-btn">Settings</button>
-        <button type="button" id="theme-toggle" class="icon-btn">Light theme</button>
+        <button type="button" id="toggle-sidebar" aria-controls="history-panel" aria-expanded="true" class="icon-btn">History</button>
+        <button type="button" id="toggle-params" aria-controls="settings-panel" aria-expanded="false" class="icon-btn">Settings</button>
+        <button type="button" id="theme-toggle" title="Switch theme" class="icon-btn">Light theme</button>
       </div>
     </header>
 
     <main class="views">
       <section id="view-chat" class="view active">
         <div id="chat-layout" class="chat-layout">
-          <aside class="sidebar">
+          <aside class="sidebar" id="history-panel" aria-label="Chat history">
             <div class="panel-header">
               <span>Conversations</span>
               <button type="button" id="new-chat-btn" class="btn-primary">New chat</button>
@@ -50,9 +50,9 @@
 
             <div class="composer-wrap">
               <div class="composer-inner">
-                <div id="chat-error" class="error-banner" style="display:none"></div>
+                <div id="chat-error" role="alert" class="error-banner" style="display:none"></div>
                 <div class="composer-box">
-                  <textarea id="chat-input" rows="1" placeholder="Send a message... (Shift+Enter for newline)"></textarea>
+                  <textarea id="chat-input" rows="1" aria-label="Message" placeholder="Message the model"></textarea>
                   <button type="button" id="send-btn" class="btn-primary">Send</button>
                   <button type="button" id="stop-btn" class="btn-danger" style="display:none">Stop</button>
                 </div>
@@ -65,56 +65,60 @@
                       <option value="high">High</option>
                       <option value="xhigh">Max</option>
                     </select>
-                    <button type="button" id="export-md-btn" class="icon-btn">Export .md</button>
+                    <button type="button" id="export-md-btn" title="Download this chat as Markdown" class="icon-btn">Export</button>
                   </div>
-                  <span>OpenAI-compatible SSE stream</span>
+                  <span>Enter to send · Shift+Enter for a new line</span>
                 </div>
               </div>
             </div>
           </div>
 
-          <aside class="params-panel">
+          <aside class="params-panel" id="settings-panel" aria-label="Settings" hidden>
             <div class="panel-header">
-              <span>Parameters</span>
+              <span>Settings</span>
+              <button type="button" class="icon-btn" id="close-settings">Done</button>
             </div>
             <div class="params-scroll">
               <div class="field">
-                <label class="field-row" for="param-api-key"><span>API key (optional)</span></label>
-                <input id="param-api-key" type="password" class="input-text" placeholder="Bearer token if server requires auth">
+                <label class="field-row" for="param-api-key"><span>API key · This tab only</span></label>
+                <input id="param-api-key" type="password" class="input-text" placeholder="Only if required by the server">
               </div>
 
               <div class="field">
                 <label class="field-row" for="param-system"><span>System prompt</span></label>
-                <textarea id="param-system" class="input-textarea" placeholder="Optional instructions sent as role=system"></textarea>
+                <textarea id="param-system" class="input-textarea" placeholder="Optional instructions for the model"></textarea>
               </div>
 
+              <div id="sampling-note" class="muted" hidden>
+                Gemma batch mode uses greedy decoding. Start the server with <code>--parallel 1</code> to adjust sampling.
+              </div>
               <div class="field">
-                <div class="field-row"><span>Temperature</span><span id="val-temp" class="field-val">0.00</span></div>
+                <label class="field-row" for="param-temp"><span>Temperature</span><span id="val-temp" class="field-val">0.00</span></label>
                 <input id="param-temp" type="range" min="0" max="2" step="0.05">
               </div>
 
               <div class="field">
-                <div class="field-row"><span>Top-p</span><span id="val-top-p" class="field-val">0.95</span></div>
+                <label class="field-row" for="param-top-p"><span>Top-p</span><span id="val-top-p" class="field-val">0.95</span></label>
                 <input id="param-top-p" type="range" min="0.05" max="1" step="0.05">
               </div>
 
               <div class="field">
-                <div class="field-row"><span>Top-k</span><span id="val-top-k" class="field-val">64</span></div>
+                <label class="field-row" for="param-top-k"><span>Top-k</span><span id="val-top-k" class="field-val">64</span></label>
                 <input id="param-top-k" type="range" min="0" max="200" step="1">
               </div>
 
               <div class="field">
-                <div class="field-row"><span>Max tokens</span><span id="val-max-tokens" class="field-val">1024</span></div>
+                <label class="field-row" for="param-max-tokens"><span>Max tokens</span><span id="val-max-tokens" class="field-val">1024</span></label>
                 <input id="param-max-tokens" type="range" min="32" max="8192" step="32">
               </div>
 
               <div class="field">
-                <div class="field-row"><span>Presence penalty</span><span id="val-presence" class="field-val">0.00</span></div>
+                <label class="field-row" for="param-presence"><span>Presence penalty</span><span id="val-presence" class="field-val">0.00</span></label>
                 <input id="param-presence" type="range" min="0" max="2" step="0.1">
               </div>
 
               <div class="field">
-                <div class="field-row"><span>Frequency penalty</span><span id="val-frequency" class="field-val">0.00</span></div>
+                <label class="field-row" for="param-frequency"><span>Frequency penalty</span><span id="val-frequency" class="field-val">0.00</span></label>
                 <input id="param-frequency" type="range" min="0" max="2" step="0.1">
               </div>
             </div>
@@ -126,10 +130,10 @@
         <div class="page-scroll">
           <div class="page-container">
             <div class="card">
-              <h2>Connect any OpenAI or Anthropic client</h2>
+              <h2>Connect a client</h2>
               <p class="muted">
-                Point your SDK or IDE at base URL <code id="connect-base-url">/v1</code> with model
-                <code id="connect-model-id">loopy-model</code>.
+                Base URL <code id="connect-base-url">/v1</code> · Model
+                <code id="connect-model-id">Loading</code>.
               </p>
 
               <div class="snippet-tabs">
@@ -141,7 +145,7 @@
               </div>
 
               <div class="row-between" style="margin-bottom:8px;">
-                <span class="muted">Ready-to-run client code</span>
+                <span class="muted" id="snippet-hint"></span>
                 <button type="button" id="copy-snippet-btn" class="icon-btn">Copy snippet</button>
               </div>
               <pre id="connect-code" class="snippet-pre"></pre>
@@ -150,8 +154,8 @@
             <div class="card">
               <div class="row-between">
                 <div>
-                  <h3>Quick live API check</h3>
-                  <p class="muted" style="margin:0;">Sends a single greedy completion to <code>/v1/chat/completions</code>.</p>
+                  <h3>Test the connection</h3>
+                  <p class="muted" style="margin:0;">Sends a short request to <code>/v1/chat/completions</code>.</p>
                 </div>
                 <button type="button" id="test-api-btn" class="btn-primary">Test API</button>
               </div>
@@ -167,8 +171,8 @@
             <div class="card">
               <div class="row-between">
                 <div>
-                  <h2>Server runtime status</h2>
-                  <p class="muted" style="margin:0;">Polls <code>/v1/status</code>. Prometheus scrape endpoint is available at <code>/metrics</code>.</p>
+                  <h2>Server status</h2>
+                  <p class="muted" style="margin:0;">Updates every 2.5 seconds.</p>
                 </div>
                 <a href="/metrics" target="_blank" rel="noopener noreferrer" class="icon-btn" style="text-decoration:none;">Open /metrics</a>
               </div>
@@ -181,6 +185,7 @@
   </div>
 
   <script src="/assets/markdown.js"></script>
+  <script src="/assets/examples.js"></script>
   <script src="/assets/app.js"></script>
 </body>
 </html>

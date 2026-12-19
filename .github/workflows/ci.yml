@@ -34,7 +34,7 @@ jobs:
         run: cargo clippy --locked -p loopy-core -p loopy-gguf --all-targets -- -D warnings
       - name: Check and test embedded Web UI scripts
         run: |
-          node --check crates/loopy-cli/web/markdown.js crates/loopy-cli/web/app.js
+          for file in crates/loopy-cli/web/*.js; do node --check "$file" || exit 1; done
           node --test scripts/test_web_ui.mjs
 
   macos-workspace:

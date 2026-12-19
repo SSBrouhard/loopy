@@ -38,11 +38,11 @@ use crate::SpecArg;
 /// Run standardized microbenchmarks (pp128/512/2048, tg128/256), prompt suite, and batch benchmarks.
 #[derive(Debug, Args)]
 pub struct BenchArgs {
-    /// Path to the main GGUF model file.
+    /// Built-in name, cached filename or local GGUF path.
     #[arg(short = 'm', long)]
     pub model: PathBuf,
 
-    /// Optional path to the MTP assistant GGUF model.
+    /// Gemma MTP, Inkling 2 DSpark, or Qwen4 DFlash2 assistant name or path.
     #[arg(long)]
     pub assistant: Option<PathBuf>,
 
@@ -2273,15 +2273,9 @@ fn execute_inkling2_bench(
     Ok(())
 }
 
-pub fn execute(args: BenchArgs) -> anyhow::Result<()> {
-    if !args.model.exists() {
-        anyhow::bail!("Model file not found: {}", args.model.display());
-    }
-    if let Some(ref assistant) = args.assistant {
-        if !assistant.exists() {
-            anyhow::bail!("Assistant GGUF file not found: {}", assistant.display());
-        }
-    }
+pub fn execute(mut args: BenchArgs) -> anyhow::Result<()> {
+    args.model = crate::models::resolve_model_arg(&args.model)?;
+    args.assistant = crate::models::resolve_assistant(args.assistant.as_deref())?;
 
     let arch = detect_model_arch(&args.model)?;
     let prompts_path = resolve_prompts_path(args.prompts_json.clone(), arch, &args.model);

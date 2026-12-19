@@ -5,11 +5,11 @@ use std::convert::Infallible;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use axum::extract::{Path, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::extract::{rejection::JsonRejection, Path, State};
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{Extension, Json};
 use loopy_core::{ModelArch, SamplingParams};
 use loopy_engine::StopReason;
 use loopy_gguf::{
@@ -24,9 +24,12 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use crate::sys::peak_rss_bytes;
 
-use super::engine_pool::{dispatch_job, InferenceJob, StreamEvent};
+use super::engine_pool::{dispatch_job, DispatchError, InferenceJob, StreamEvent};
 use super::parser::{check_stop_sequences, AssistantOutputParser, ParsedEvent, ParsedToolCall};
-use super::AppState;
+use super::{AppState, RequestId};
+
+mod validation;
+use validation::Problem;
 
 pub fn unix_timestamp() -> u64 {
     SystemTime::now()
@@ -71,9 +74,10 @@ pub fn openai_error(
     (status, Json(body)).into_response()
 }
 
-pub fn anthropic_error(status: StatusCode, err_type: &str, message: impl Into<String>) -> Response {
+pub fn anthropic_error(request_id: &str, status: StatusCode, err_type: &str, message: impl Into<String>) -> Response {
     let body = json!({
         "type": "error",
+        "request_id": request_id,
         "error": {
             "type": err_type,
             "message": message.into(),
@@ -98,6 +102,7 @@ pub async fn health(State(state): State<AppState>) -> Json<Value> {
         "arch": arch_name(state.arch),
         "spec_mode": state.spec_name,
         "max_batch": state.max_batch,
+        "greedy_only": state.greedy_only(),
         "ctx_size": state.ctx_size,
     }))
 }
@@ -122,6 +127,7 @@ pub async fn status_json(State(state): State<AppState>) -> Json<Value> {
         "spec_mode": state.spec_name,
         "active_requests": m.active_requests.load(Ordering::Relaxed),
         "max_batch": state.max_batch,
+        "greedy_only": state.greedy_only(),
         "queued_requests": m.queued_requests.load(Ordering::Relaxed),
         "total_requests": m.total_requests.load(Ordering::Relaxed),
         "total_errors": m.total_errors.load(Ordering::Relaxed),
@@ -130,6 +136,9 @@ pub async fn status_json(State(state): State<AppState>) -> Json<Value> {
         "avg_decode_tok_s": m.avg_decode_tok_s(),
         "avg_ttft_ms": m.avg_ttft_ms(),
         "ctx_size": state.ctx_size,
+        "default_max_tokens": state.default_max_tokens,
+        "max_queue": state.max_queue,
+        "timeout_secs": state.timeout_secs,
         "peak_rss_bytes": peak_rss_bytes(),
         "uptime_secs": m.uptime_secs(),
     }))
@@ -176,15 +185,9 @@ pub async fn list_models(State(state): State<AppState>) -> Json<Value> {
 }
 
 pub async fn get_model(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    if id == state.model_id || state.model_aliases.iter().any(|a| a == &id) {
-        (StatusCode::OK, Json(model_card(&id, &state))).into_response()
-    } else {
-        openai_error(
-            StatusCode::NOT_FOUND,
-            "invalid_request_error",
-            "model_not_found",
-            format!("Model '{id}' not found. Active model is '{}'.", state.model_id),
-        )
+    match validation::model(&state, &id) {
+        Ok(()) => Json(model_card(&id, &state)).into_response(),
+        Err(problem) => Api::OpenAi.error(problem),
     }
 }
 
@@ -234,11 +237,112 @@ fn prompt_bytes_error_message(state: &AppState, text: &str) -> String {
     )
 }
 
+#[derive(Clone, Copy)]
+enum Api<'a> {
+    OpenAi,
+    Messages(&'a str),
+}
+
+impl Api<'_> {
+    fn error(self, problem: Problem) -> Response {
+        let Problem { status, code, param, message } = problem;
+        match self {
+            Self::OpenAi => {
+                let kind = match status {
+                    StatusCode::TOO_MANY_REQUESTS => "server_busy",
+                    StatusCode::GATEWAY_TIMEOUT => "timeout_error",
+                    _ if status.is_server_error() => "server_error",
+                    _ => "invalid_request_error",
+                };
+                (status, Json(json!({
+                    "error": { "type": kind, "code": code, "param": param, "message": message }
+                }))).into_response()
+            }
+            Self::Messages(id) => {
+                let kind = match status {
+                    StatusCode::NOT_FOUND => "not_found_error",
+                    StatusCode::PAYLOAD_TOO_LARGE => "request_too_large",
+                    StatusCode::TOO_MANY_REQUESTS => "rate_limit_error",
+                    StatusCode::SERVICE_UNAVAILABLE => "overloaded_error",
+                    _ if status.is_server_error() => "api_error",
+                    _ => "invalid_request_error",
+                };
+                anthropic_error(id, status, kind, message)
+            }
+        }
+    }
+
+    fn rejected(self, rejection: JsonRejection) -> Response {
+        let problem = match rejection.status() {
+            StatusCode::PAYLOAD_TOO_LARGE => Problem::new(
+                StatusCode::PAYLOAD_TOO_LARGE, "request_too_large", "Request exceeds 16 MiB."),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE => Problem::new(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE, "invalid_content_type", "Set Content-Type to application/json."),
+            _ => Problem::new(StatusCode::BAD_REQUEST, "invalid_json", rejection.body_text()),
+        };
+        self.error(problem)
+    }
+}
+
+struct Generation {
+    prompt: String,
+    limit: Option<usize>,
+    sampling: SamplingParams,
+    stops: Vec<String>,
+    chat: bool,
+}
+
+struct Submitted {
+    rx: UnboundedReceiver<StreamEvent>,
+    prompt_len: usize,
+}
+
+fn submit(state: &AppState, request: Generation) -> Result<Submitted, Problem> {
+    let Generation { prompt, limit, sampling, stops, chat } = request;
+    if state.greedy_only() && !sampling.is_greedy() {
+        return Err(Problem::new(StatusCode::BAD_REQUEST, "unsupported_sampling",
+            "Gemma batch mode uses greedy decoding. Set temperature to 0 and omit penalties, or restart with --parallel 1."));
+    }
+    if limit == Some(0) {
+        return Err(Problem::field("max_tokens", "invalid_value", "max_tokens must be positive."));
+    }
+    if prompt_cannot_fit(state, &prompt) {
+        return Err(Problem::new(StatusCode::BAD_REQUEST, "context_length_exceeded",
+            prompt_bytes_error_message(state, &prompt)));
+    }
+    let prompt_tokens = state.tokenizer.encode(&prompt, state.tokenizer.add_bos_token())
+        .map_err(|e| Problem::new(StatusCode::BAD_REQUEST, "tokenize_error", e.to_string()))?;
+    let prompt_len = prompt_tokens.len();
+    if prompt_len == 0 {
+        return Err(Problem::new(StatusCode::BAD_REQUEST, "empty_prompt", "The prompt produced no tokens."));
+    }
+    if prompt_len >= state.ctx_size {
+        return Err(Problem::new(StatusCode::BAD_REQUEST, "context_length_exceeded",
+            format!("Prompt has {prompt_len} tokens. Leave space for a reply within --ctx-size={}.", state.ctx_size)));
+    }
+    let max_tokens = limit.unwrap_or(state.default_max_tokens).min(state.ctx_size - prompt_len);
+    let (tx, rx) = unbounded_channel();
+    dispatch_job(&state.backend, &state.metrics, InferenceJob {
+        prompt_tokens,
+        max_tokens,
+        sampling,
+        stop_sequences: stops,
+        preserve_special_tags: chat,
+        tx,
+    }, state.max_queue).map_err(|err| match err {
+        DispatchError::Full => Problem::new(StatusCode::TOO_MANY_REQUESTS, "rate_limit_exceeded",
+            format!("Server queue full (--max-queue={}).", state.max_queue)),
+        DispatchError::Unavailable(msg) =>
+            Problem::new(StatusCode::SERVICE_UNAVAILABLE, "backend_unavailable", msg),
+    })?;
+    Ok(Submitted { rx, prompt_len })
+}
+
+const WORKER_CLOSED: &str = "Inference worker closed before the result was complete.";
+
 /// What a streaming response does next.
 enum StreamStep {
     Event(StreamEvent),
-    /// The worker dropped its sender without a `Done` event.
-    Finished,
     TimedOut,
     /// The SSE receiver is gone, which is how a client disconnect shows up here.
     ClientGone,
@@ -258,7 +362,7 @@ async fn next_stream_step(
         _ = sse_tx.closed() => StreamStep::ClientGone,
         next = tokio::time::timeout_at(deadline, rx.recv()) => match next {
             Ok(Some(ev)) => StreamStep::Event(ev),
-            Ok(None) => StreamStep::Finished,
+            Ok(None) => StreamStep::Event(StreamEvent::Error(WORKER_CLOSED.into())),
             Err(_) => StreamStep::TimedOut,
         },
     }
@@ -339,6 +443,8 @@ pub struct OpenAiToolInput {
 pub struct ChatCompletionRequest {
     pub model: Option<String>,
     pub messages: Vec<OpenAiMessageInput>,
+    pub logprobs: Option<bool>,
+    pub top_logprobs: Option<usize>,
     pub tools: Option<Vec<OpenAiToolInput>>,
     pub tool_choice: Option<Value>,
     pub max_tokens: Option<usize>,
@@ -366,6 +472,10 @@ pub struct ChatCompletionRequest {
 pub struct CompletionRequest {
     pub model: Option<String>,
     pub prompt: Option<PromptParam>,
+    pub echo: Option<bool>,
+    pub best_of: Option<usize>,
+    pub suffix: Option<String>,
+    pub logprobs: Option<usize>,
     pub max_tokens: Option<usize>,
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
@@ -454,17 +564,30 @@ fn build_sampling(
     frequency_penalty: Option<f32>,
     repetition_penalty: Option<f32>,
     seed: Option<u64>,
-) -> SamplingParams {
-    SamplingParams {
-        temperature: temperature.unwrap_or(0.0).max(0.0),
-        top_k: top_k.unwrap_or(64),
-        top_p: top_p.unwrap_or(0.95).clamp(0.0, 1.0),
-        min_p: min_p.unwrap_or(0.0).clamp(0.0, 1.0),
-        presence_penalty: presence_penalty.unwrap_or(0.0).clamp(-2.0, 2.0),
-        frequency_penalty: frequency_penalty.unwrap_or(0.0).clamp(-2.0, 2.0),
-        repetition_penalty: repetition_penalty.unwrap_or(1.0).clamp(0.1, 10.0),
-        seed: seed.unwrap_or(0x9E37_79B9_7F4A_7C15),
+    max_temperature: f32,
+) -> Result<SamplingParams, Problem> {
+    for (name, value, min, max) in [
+        ("temperature", temperature, 0.0, max_temperature),
+        ("top_p", top_p, 0.0, 1.0),
+        ("min_p", min_p, 0.0, 1.0),
+        ("presence_penalty", presence_penalty, -2.0, 2.0),
+        ("frequency_penalty", frequency_penalty, -2.0, 2.0),
+        ("repetition_penalty", repetition_penalty, 0.1, 10.0),
+    ] {
+        if value.is_some_and(|v| !(min..=max).contains(&v)) {
+            return Err(Problem::field(name, "invalid_value", format!("{name} must be between {min} and {max}.")));
+        }
     }
+    Ok(SamplingParams {
+        temperature: temperature.unwrap_or(0.0),
+        top_k: top_k.unwrap_or(64),
+        top_p: top_p.unwrap_or(0.95),
+        min_p: min_p.unwrap_or(0.0),
+        presence_penalty: presence_penalty.unwrap_or(0.0),
+        frequency_penalty: frequency_penalty.unwrap_or(0.0),
+        repetition_penalty: repetition_penalty.unwrap_or(1.0),
+        seed: seed.unwrap_or(0x9E37_79B9_7F4A_7C15),
+    })
 }
 
 fn format_for_arch(
@@ -676,28 +799,45 @@ fn to_openai_tool_call(tc: ParsedToolCall) -> OpenAiToolCallOut {
 
 pub async fn chat_completions(
     State(state): State<AppState>,
-    Json(req): Json<ChatCompletionRequest>,
+    body: Result<Json<ChatCompletionRequest>, JsonRejection>,
 ) -> Response {
+    let api = Api::OpenAi;
+    let Json(req) = match body {
+        Ok(req) => req,
+        Err(rejection) => return api.rejected(rejection),
+    };
+    if let Some(ref id) = req.model {
+        if let Err(problem) = validation::model(&state, id) {
+            return api.error(problem);
+        }
+    }
     if req.n.unwrap_or(1) != 1 {
-        return openai_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "unsupported_n",
-            "Only `n=1` is supported.",
-        );
+        return api.error(Problem::field("n", "unsupported_n", "Only n=1 is supported."));
     }
     if req.messages.is_empty() {
-        return openai_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "empty_messages",
-            "`messages` cannot be empty.",
-        );
+        return api.error(Problem::field("messages", "empty_messages", "messages cannot be empty."));
+    }
+    if let Err(problem) = validation::chat(&req, state.arch) {
+        return api.error(problem);
     }
     let stops = req.stop.map(StopParam::into_vec).unwrap_or_default();
     if let Err(msg) = check_stop_sequences(&stops) {
-        return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", "invalid_stop", msg);
+        return api.error(Problem::field("stop", "invalid_stop", msg));
     }
+    let sampling = match build_sampling(
+        req.temperature,
+        req.top_k,
+        req.top_p,
+        req.min_p,
+        req.presence_penalty,
+        req.frequency_penalty,
+        req.repetition_penalty,
+        req.seed,
+        2.0,
+    ) {
+        Ok(params) => params,
+        Err(problem) => return api.error(problem),
+    };
 
     let effort = resolve_reasoning_effort(
         &state,
@@ -746,68 +886,17 @@ pub async fn chat_completions(
         json_instruction,
     };
     let prompt_text = format_for_arch(state.arch, &rich_messages, &opts);
-    if prompt_cannot_fit(&state, &prompt_text) {
-        return openai_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "context_length_exceeded",
-            prompt_bytes_error_message(&state, &prompt_text),
-        );
-    }
-    let prompt_tokens = match state
-        .tokenizer
-        .encode(&prompt_text, state.tokenizer.add_bos_token())
-    {
-        Ok(t) => t,
-        Err(e) => {
-            return openai_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                "tokenize_error",
-                e.to_string(),
-            );
-        }
+    let submitted = submit(&state, Generation {
+        prompt: prompt_text,
+        limit: req.max_completion_tokens.or(req.max_tokens),
+        sampling,
+        stops,
+        chat: true,
+    });
+    let Submitted { rx, .. } = match submitted {
+        Ok(job) => job,
+        Err(problem) => return api.error(problem),
     };
-
-    if prompt_tokens.len() >= state.ctx_size {
-        return openai_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "context_length_exceeded",
-            format!(
-                "Prompt has {} tokens which meets/exceeds --ctx-size={}.",
-                prompt_tokens.len(),
-                state.ctx_size
-            ),
-        );
-    }
-
-    if state.metrics.queued_requests.load(Ordering::Relaxed) >= state.max_queue {
-        state.metrics.total_errors.fetch_add(1, Ordering::Relaxed);
-        return openai_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "server_busy",
-            "rate_limit_exceeded",
-            format!("Server queue full (--max-queue={}).", state.max_queue),
-        );
-    }
-
-    let remaining_ctx = state.ctx_size.saturating_sub(prompt_tokens.len()).max(1);
-    let max_tokens = req
-        .max_completion_tokens
-        .or(req.max_tokens)
-        .unwrap_or(state.default_max_tokens)
-        .min(remaining_ctx);
-    let sampling = build_sampling(
-        req.temperature,
-        req.top_k,
-        req.top_p,
-        req.min_p,
-        req.presence_penalty,
-        req.frequency_penalty,
-        req.repetition_penalty,
-        req.seed,
-    );
     let req_model = req.model.unwrap_or_else(|| state.model_id.clone());
     let stream = req.stream.unwrap_or(false);
     let include_usage = req.stream_options.map(|s| s.include_usage).unwrap_or(false);
@@ -816,29 +905,6 @@ pub async fn chat_completions(
     let req_seq = state.req_counter.fetch_add(1, Ordering::Relaxed);
     let completion_id = format!("chatcmpl-loopy-{req_seq}");
     let created = unix_timestamp();
-
-    let (tx, rx) = unbounded_channel::<StreamEvent>();
-    if let Err(err_msg) = dispatch_job(
-        &state.backend,
-        &state.metrics,
-        InferenceJob {
-            prompt_tokens,
-            max_tokens,
-            sampling,
-            stop_sequences: stops,
-            preserve_special_tags: true,
-            tx,
-        },
-    )
-    .await
-    {
-        return openai_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "server_error",
-            "backend_unavailable",
-            err_msg,
-        );
-    }
 
     let timeout = Duration::from_secs(state.timeout_secs);
     let parser = AssistantOutputParser::new(initially_thinking, tool_schemas);
@@ -870,18 +936,18 @@ async fn collect_openai_chat_json(
     let mut content = String::new();
     let mut reasoning = String::new();
     let mut tool_calls: Vec<OpenAiToolCallOut> = Vec::new();
-    let mut prompt_tokens = 0usize;
-    let mut completion_tokens = 0usize;
-    let mut finish_reason = StopReason::Stop;
-    let mut ttft_ms = 0.0;
-    let mut decode_tok_s = 0.0;
+    let prompt_tokens;
+    let completion_tokens;
+    let finish_reason;
+    let ttft_ms;
+    let decode_tok_s;
 
     let deadline = tokio::time::Instant::now() + timeout;
 
     loop {
         let ev = match tokio::time::timeout_at(deadline, rx.recv()).await {
             Ok(Some(ev)) => ev,
-            Ok(None) => break,
+            Ok(None) => StreamEvent::Error(WORKER_CLOSED.into()),
             Err(_) => {
                 return openai_error(
                     StatusCode::GATEWAY_TIMEOUT,
@@ -987,7 +1053,10 @@ fn stream_openai_chat_sse(
     let (sse_tx, sse_rx) = unbounded_channel::<Result<Event, Infallible>>();
 
     tokio::spawn(async move {
-        let send_json = |v: Value| {
+        let send_json = |mut v: Value| {
+            if include_usage && v.get("choices").is_some() && v.get("usage").is_none() {
+                v["usage"] = Value::Null;
+            }
             let _ = sse_tx.send(Ok(Event::default().data(v.to_string())));
         };
 
@@ -1039,16 +1108,14 @@ fn stream_openai_chat_sse(
             }
         };
 
-        let mut finish_reason = StopReason::Stop;
-        let mut prompt_tokens = 0usize;
-        let mut completion_tokens = 0usize;
-        let mut saw_done = false;
+        let finish_reason;
+        let prompt_tokens;
+        let completion_tokens;
         let deadline = tokio::time::Instant::now() + timeout;
 
         loop {
             let ev = match next_stream_step(&mut rx, &sse_tx, deadline).await {
                 StreamStep::Event(ev) => ev,
-                StreamStep::Finished => break,
                 StreamStep::ClientGone => return,
                 StreamStep::TimedOut => {
                     send_json(json!({
@@ -1079,7 +1146,6 @@ fn stream_openai_chat_sse(
                     finish_reason = fr;
                     prompt_tokens = pt;
                     completion_tokens = ct;
-                    saw_done = true;
                     break;
                 }
                 StreamEvent::Error(e) => {
@@ -1096,9 +1162,6 @@ fn stream_openai_chat_sse(
             }
         }
 
-        if !saw_done {
-            emit_events(parser.finish(), &mut tool_idx);
-        }
 
         let reason_str = openai_finish_reason(finish_reason, tool_idx > 0);
         send_json(json!({
@@ -1150,21 +1213,23 @@ fn stream_completions_sse(
 ) -> Response {
     let (sse_tx, sse_rx) = unbounded_channel::<Result<Event, Infallible>>();
     tokio::spawn(async move {
-        let send_json = |v: Value| {
+        let send_json = |mut v: Value| {
+            if include_usage && v.get("choices").is_some() && v.get("usage").is_none() {
+                v["usage"] = Value::Null;
+            }
             let _ = sse_tx.send(Ok(Event::default().data(v.to_string())));
         };
         let deadline = tokio::time::Instant::now() + timeout;
-        let mut prompt_tokens = 0usize;
-        let mut completion_tokens = 0usize;
-        let mut finish_reason = StopReason::Stop;
+        let prompt_tokens;
+        let completion_tokens;
+        let finish_reason;
 
         loop {
             let ev = match next_stream_step(&mut rx, &sse_tx, deadline).await {
                 StreamStep::Event(ev) => ev,
-                StreamStep::Finished => break,
                 StreamStep::ClientGone => return,
                 StreamStep::TimedOut => {
-                    send_json(json!({ "error": { "message": "Request timed out.", "type": "timeout_error" } }));
+                    send_json(json!({ "error": { "message": "Inference request timed out.", "type": "timeout_error", "code": "request_timeout" } }));
                     let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
                     return;
                 }
@@ -1191,7 +1256,7 @@ fn stream_completions_sse(
                     break;
                 }
                 StreamEvent::Error(e) => {
-                    send_json(json!({ "error": { "message": e, "type": "server_error" } }));
+                    send_json(json!({ "error": { "message": e, "type": "server_error", "code": "engine_error" } }));
                     let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
                     return;
                 }
@@ -1199,21 +1264,27 @@ fn stream_completions_sse(
         }
 
         let reason_str = openai_finish_reason(finish_reason, false);
-        let mut final_chunk = json!({
+        send_json(json!({
             "id": id,
             "object": "text_completion",
             "created": created,
             "model": model,
             "choices": [{ "text": "", "index": 0, "finish_reason": reason_str }]
-        });
+        }));
         if include_usage {
-            final_chunk["usage"] = json!({
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
-                "total_tokens": prompt_tokens + completion_tokens,
-            });
+            send_json(json!({
+                "id": id,
+                "object": "text_completion",
+                "created": created,
+                "model": model,
+                "choices": [],
+                "usage": {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": prompt_tokens + completion_tokens,
+                }
+            }));
         }
-        send_json(final_chunk);
         let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
     });
     Sse::new(UnboundedReceiverStream::new(sse_rx))
@@ -1223,93 +1294,48 @@ fn stream_completions_sse(
 
 pub async fn completions(
     State(state): State<AppState>,
-    Json(req): Json<CompletionRequest>,
+    body: Result<Json<CompletionRequest>, JsonRejection>,
 ) -> Response {
-    if req.n.unwrap_or(1) != 1 {
-        return openai_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "unsupported_n",
-            "Only `n=1` is supported.",
-        );
+    let api = Api::OpenAi;
+    let Json(req) = match body {
+        Ok(req) => req,
+        Err(rejection) => return api.rejected(rejection),
+    };
+    if let Some(ref id) = req.model {
+        if let Err(problem) = validation::model(&state, id) {
+            return api.error(problem);
+        }
     }
-
+    if req.n.unwrap_or(1) != 1 {
+        return api.error(Problem::field("n", "unsupported_n", "Only n=1 is supported."));
+    }
+    for (param, requested) in [
+        ("echo", req.echo == Some(true)),
+        ("best_of", req.best_of.is_some_and(|n| n != 1)),
+        ("suffix", req.suffix.as_ref().is_some_and(|s| !s.is_empty())),
+        ("logprobs", req.logprobs.is_some()),
+    ] {
+        if requested {
+            return api.error(Problem::field(param, "unsupported_parameter",
+                format!("This endpoint does not support the requested {param} setting.")));
+        }
+    }
     let raw_prompt = match req.prompt {
         Some(PromptParam::Single(s)) => s,
-        Some(PromptParam::Many(mut v)) if !v.is_empty() => v.remove(0),
-        _ => {
-            return openai_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                "missing_prompt",
-                "`prompt` must be a non-empty string.",
-            );
+        Some(PromptParam::Many(mut v)) if v.len() == 1 => v.remove(0),
+        Some(PromptParam::Many(v)) if v.len() > 1 => {
+            return api.error(Problem::field("prompt", "unsupported_batch", "Send one prompt per request."));
         }
+        _ => return api.error(Problem::field("prompt", "missing_prompt", "Send a non-empty prompt.")),
     };
     if raw_prompt.is_empty() {
-        return openai_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "empty_prompt",
-            "`prompt` cannot be empty.",
-        );
+        return api.error(Problem::field("prompt", "empty_prompt", "prompt cannot be empty."));
     }
     let stops = req.stop.map(StopParam::into_vec).unwrap_or_default();
     if let Err(msg) = check_stop_sequences(&stops) {
-        return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", "invalid_stop", msg);
+        return api.error(Problem::field("stop", "invalid_stop", msg));
     }
-    if prompt_cannot_fit(&state, &raw_prompt) {
-        return openai_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "context_length_exceeded",
-            prompt_bytes_error_message(&state, &raw_prompt),
-        );
-    }
-
-    let prompt_tokens = match state
-        .tokenizer
-        .encode(&raw_prompt, state.tokenizer.add_bos_token())
-    {
-        Ok(t) => t,
-        Err(e) => {
-            return openai_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                "tokenize_error",
-                e.to_string(),
-            );
-        }
-    };
-
-    if prompt_tokens.len() >= state.ctx_size {
-        return openai_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "context_length_exceeded",
-            format!(
-                "Prompt has {} tokens which meets/exceeds --ctx-size={}.",
-                prompt_tokens.len(),
-                state.ctx_size
-            ),
-        );
-    }
-    if state.metrics.queued_requests.load(Ordering::Relaxed) >= state.max_queue {
-        state.metrics.total_errors.fetch_add(1, Ordering::Relaxed);
-        return openai_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "server_busy",
-            "rate_limit_exceeded",
-            format!("Server queue full (--max-queue={}).", state.max_queue),
-        );
-    }
-
-    let remaining_ctx = state.ctx_size.saturating_sub(prompt_tokens.len()).max(1);
-    let max_tokens = req
-        .max_tokens
-        .unwrap_or(state.default_max_tokens)
-        .min(remaining_ctx);
-    let sampling = build_sampling(
+    let sampling = match build_sampling(
         req.temperature,
         req.top_k,
         req.top_p,
@@ -1318,7 +1344,23 @@ pub async fn completions(
         req.frequency_penalty,
         req.repetition_penalty,
         req.seed,
-    );
+        2.0,
+    ) {
+        Ok(params) => params,
+        Err(problem) => return api.error(problem),
+    };
+
+    let submitted = submit(&state, Generation {
+        prompt: raw_prompt,
+        limit: req.max_tokens,
+        sampling,
+        stops,
+        chat: false,
+    });
+    let Submitted { mut rx, .. } = match submitted {
+        Ok(job) => job,
+        Err(problem) => return api.error(problem),
+    };
     let req_model = req.model.unwrap_or_else(|| state.model_id.clone());
     let stream = req.stream.unwrap_or(false);
     let include_usage = req.stream_options.map(|s| s.include_usage).unwrap_or(false);
@@ -1326,29 +1368,6 @@ pub async fn completions(
     let req_seq = state.req_counter.fetch_add(1, Ordering::Relaxed);
     let id = format!("cmpl-loopy-{req_seq}");
     let created = unix_timestamp();
-
-    let (tx, mut rx) = unbounded_channel::<StreamEvent>();
-    if let Err(err_msg) = dispatch_job(
-        &state.backend,
-        &state.metrics,
-        InferenceJob {
-            prompt_tokens,
-            max_tokens,
-            sampling,
-            stop_sequences: stops,
-            preserve_special_tags: false,
-            tx,
-        },
-    )
-    .await
-    {
-        return openai_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "server_error",
-            "backend_unavailable",
-            err_msg,
-        );
-    }
 
     let timeout = Duration::from_secs(state.timeout_secs);
 
@@ -1358,16 +1377,16 @@ pub async fn completions(
 
     let deadline = tokio::time::Instant::now() + timeout;
     let mut text = String::new();
-    let mut prompt_tokens = 0usize;
-    let mut completion_tokens = 0usize;
-    let mut finish_reason = StopReason::Stop;
-    let mut ttft_ms = 0.0;
-    let mut decode_tok_s = 0.0;
+    let prompt_tokens;
+    let completion_tokens;
+    let finish_reason;
+    let ttft_ms;
+    let decode_tok_s;
 
     loop {
         let ev = match tokio::time::timeout_at(deadline, rx.recv()).await {
             Ok(Some(ev)) => ev,
-            Ok(None) => break,
+            Ok(None) => StreamEvent::Error(WORKER_CLOSED.into()),
             Err(_) => {
                 return openai_error(
                     StatusCode::GATEWAY_TIMEOUT,
@@ -1526,20 +1545,43 @@ fn convert_anthropic_messages(
 
 pub async fn anthropic_messages(
     State(state): State<AppState>,
-    _headers: HeaderMap,
-    Json(req): Json<AnthropicMessagesRequest>,
+    Extension(RequestId(request_id)): Extension<RequestId>,
+    body: Result<Json<AnthropicMessagesRequest>, JsonRejection>,
 ) -> Response {
+    let api = Api::Messages(&request_id);
+    let Json(req) = match body {
+        Ok(req) => req,
+        Err(rejection) => return api.rejected(rejection),
+    };
+    if let Some(ref id) = req.model {
+        if let Err(problem) = validation::model(&state, id) {
+            return api.error(problem);
+        }
+    }
     if req.messages.is_empty() {
-        return anthropic_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "`messages` cannot be empty.",
-        );
+        return api.error(Problem::field("messages", "empty_messages", "messages cannot be empty."));
+    }
+    if let Err(problem) = validation::messages(&req, state.arch) {
+        return api.error(problem);
     }
     let stops = req.stop_sequences.unwrap_or_default();
     if let Err(msg) = check_stop_sequences(&stops) {
-        return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
+        return api.error(Problem::field("stop_sequences", "invalid_stop", msg));
     }
+    let sampling = match build_sampling(
+        req.temperature,
+        req.top_k,
+        req.top_p,
+        None,
+        None,
+        None,
+        None,
+        None,
+        1.0,
+    ) {
+        Ok(params) => params,
+        Err(problem) => return api.error(problem),
+    };
 
     let effort = match req
         .thinking
@@ -1603,56 +1645,17 @@ pub async fn anthropic_messages(
         json_instruction: None,
     };
     let prompt_text = format_for_arch(state.arch, &rich_messages, &opts);
-    if prompt_cannot_fit(&state, &prompt_text) {
-        return anthropic_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            prompt_bytes_error_message(&state, &prompt_text),
-        );
-    }
-    let prompt_tokens = match state
-        .tokenizer
-        .encode(&prompt_text, state.tokenizer.add_bos_token())
-    {
-        Ok(t) => t,
-        Err(e) => return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", e.to_string()),
+    let submitted = submit(&state, Generation {
+        prompt: prompt_text,
+        limit: req.max_tokens,
+        sampling,
+        stops,
+        chat: true,
+    });
+    let Submitted { rx, prompt_len } = match submitted {
+        Ok(job) => job,
+        Err(problem) => return api.error(problem),
     };
-
-    if prompt_tokens.len() >= state.ctx_size {
-        return anthropic_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            format!(
-                "Prompt has {} tokens which meets/exceeds --ctx-size={}.",
-                prompt_tokens.len(),
-                state.ctx_size
-            ),
-        );
-    }
-    if state.metrics.queued_requests.load(Ordering::Relaxed) >= state.max_queue {
-        state.metrics.total_errors.fetch_add(1, Ordering::Relaxed);
-        return anthropic_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limit_error",
-            format!("Server queue full (--max-queue={}).", state.max_queue),
-        );
-    }
-
-    let remaining_ctx = state.ctx_size.saturating_sub(prompt_tokens.len()).max(1);
-    let max_tokens = req
-        .max_tokens
-        .unwrap_or(state.default_max_tokens)
-        .min(remaining_ctx);
-    let sampling = build_sampling(
-        req.temperature,
-        req.top_k,
-        req.top_p,
-        None,
-        None,
-        None,
-        None,
-        None,
-    );
     let req_model = req.model.unwrap_or_else(|| state.model_id.clone());
     let stream = req.stream.unwrap_or(false);
     let initially_thinking = state.arch == ModelArch::Qwen4 && effort.is_enabled();
@@ -1660,32 +1663,14 @@ pub async fn anthropic_messages(
     let req_seq = state.req_counter.fetch_add(1, Ordering::Relaxed);
     let msg_id = format!("msg_loopy_{req_seq}");
 
-    let (tx, rx) = unbounded_channel::<StreamEvent>();
-    if let Err(err_msg) = dispatch_job(
-        &state.backend,
-        &state.metrics,
-        InferenceJob {
-            prompt_tokens,
-            max_tokens,
-            sampling,
-            stop_sequences: stops,
-            preserve_special_tags: true,
-            tx,
-        },
-    )
-    .await
-    {
-        return anthropic_error(StatusCode::SERVICE_UNAVAILABLE, "overloaded_error", err_msg);
-    }
-
     let timeout = Duration::from_secs(state.timeout_secs);
     let parser = AssistantOutputParser::new(initially_thinking, tool_schemas);
 
     if stream {
-        return stream_anthropic_sse(rx, msg_id, req_model, timeout, parser).into_response();
+        return stream_anthropic_sse(rx, msg_id, req_model, timeout, parser, prompt_len).into_response();
     }
 
-    collect_anthropic_json(rx, msg_id, req_model, timeout, parser).await
+    collect_anthropic_json(rx, msg_id, req_model, timeout, parser, &request_id).await
 }
 
 async fn collect_anthropic_json(
@@ -1694,25 +1679,27 @@ async fn collect_anthropic_json(
     model: String,
     timeout: Duration,
     mut parser: AssistantOutputParser,
+    request_id: &str,
 ) -> Response {
     let mut reasoning = String::new();
     let mut content = String::new();
     let mut tool_calls: Vec<ParsedToolCall> = Vec::new();
-    let mut prompt_tokens = 0usize;
-    let mut completion_tokens = 0usize;
-    let mut finish_reason = StopReason::Stop;
-    let mut stop_sequence = None;
-    let mut ttft_ms = 0.0;
-    let mut decode_tok_s = 0.0;
+    let prompt_tokens;
+    let completion_tokens;
+    let finish_reason;
+    let stop_sequence;
+    let ttft_ms;
+    let decode_tok_s;
 
     let deadline = tokio::time::Instant::now() + timeout;
 
     loop {
         let ev = match tokio::time::timeout_at(deadline, rx.recv()).await {
             Ok(Some(ev)) => ev,
-            Ok(None) => break,
+            Ok(None) => StreamEvent::Error(WORKER_CLOSED.into()),
             Err(_) => {
                 return anthropic_error(
+                    request_id,
                     StatusCode::GATEWAY_TIMEOUT,
                     "api_error",
                     "Inference request timed out.",
@@ -1753,7 +1740,7 @@ async fn collect_anthropic_json(
                 break;
             }
             StreamEvent::Error(e) => {
-                return anthropic_error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", e);
+                return anthropic_error(request_id, StatusCode::INTERNAL_SERVER_ERROR, "api_error", e);
             }
         }
     }
@@ -1805,6 +1792,7 @@ fn stream_anthropic_sse(
     model: String,
     timeout: Duration,
     mut parser: AssistantOutputParser,
+    prompt_len: usize,
 ) -> Response {
     let (sse_tx, sse_rx) = unbounded_channel::<Result<Event, Infallible>>();
 
@@ -1825,7 +1813,7 @@ fn stream_anthropic_sse(
                     "content": [],
                     "stop_reason": null,
                     "stop_sequence": null,
-                    "usage": { "input_tokens": 0, "output_tokens": 0 }
+                    "usage": { "input_tokens": prompt_len, "output_tokens": 0 }
                 }
             }),
         );
@@ -1934,16 +1922,14 @@ fn stream_anthropic_sse(
             }
         };
 
-        let mut finish_reason = StopReason::Stop;
-        let mut completion_tokens = 0usize;
-        let mut stop_sequence = None;
-        let mut saw_done = false;
+        let finish_reason;
+        let completion_tokens;
+        let stop_sequence;
         let deadline = tokio::time::Instant::now() + timeout;
 
         loop {
             let ev = match next_stream_step(&mut rx, &sse_tx, deadline).await {
                 StreamStep::Event(ev) => ev,
-                StreamStep::Finished => break,
                 StreamStep::ClientGone => return,
                 StreamStep::TimedOut => {
                     close_open(&mut open_block);
@@ -1969,7 +1955,6 @@ fn stream_anthropic_sse(
                     finish_reason = fr;
                     completion_tokens = ct;
                     stop_sequence = ss;
-                    saw_done = true;
                     break;
                 }
                 StreamEvent::Error(e) => {
@@ -1986,9 +1971,6 @@ fn stream_anthropic_sse(
             }
         }
 
-        if !saw_done {
-            emit_parsed(parser.finish());
-        }
         close_open(&mut open_block);
 
         if next_index == 0 {
@@ -2054,7 +2036,7 @@ mod tests {
         let (cmpl_tx, cmpl_rx) = unbounded_channel();
         let cmpl = stream_completions_sse(cmpl_rx, "cmpl-1".into(), 0, "m".into(), true, timeout);
         let (ant_tx, ant_rx) = unbounded_channel();
-        let ant = stream_anthropic_sse(ant_rx, "msg_1".into(), "m".into(), timeout, parser());
+        let ant = stream_anthropic_sse(ant_rx, "msg_1".into(), "m".into(), timeout, parser(), 3);
         vec![
             ("chat", (chat_tx, chat)),
             ("completions", (cmpl_tx, cmpl)),
@@ -2113,6 +2095,54 @@ mod tests {
             let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
             let text = String::from_utf8_lossy(&body);
             assert!(text.contains("timed out"), "{name}: {text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_workers_never_report_success() {
+        for (name, (tx, resp)) in streaming_responses(Duration::from_secs(2)) {
+            tx.send(StreamEvent::Delta("partial".into())).unwrap();
+            drop(tx);
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(text.contains(WORKER_CLOSED), "{name}: {text}");
+            assert!(!text.contains("message_stop") && !text.contains(r#""finish_reason":"stop""#));
+        }
+        let (tx, rx) = unbounded_channel();
+        drop(tx);
+        let resp = collect_openai_chat_json(rx, "id".into(), 0, "model".into(),
+            Duration::from_secs(2), parser()).await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let (tx, rx) = unbounded_channel();
+        drop(tx);
+        let resp = collect_anthropic_json(rx, "id".into(), "model".into(),
+            Duration::from_secs(2), parser(), "req").await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn stream_usage_matches_the_protocol() {
+        for (name, (tx, resp)) in streaming_responses(Duration::from_secs(2)) {
+            tx.send(StreamEvent::Delta("hi".into())).unwrap();
+            tx.send(done_event()).unwrap();
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            let frames: Vec<Value> = text.lines()
+                .filter_map(|l| l.strip_prefix("data: "))
+                .filter(|s| *s != "[DONE]")
+                .map(|s| serde_json::from_str(s).unwrap()).collect();
+            if name == "anthropic" {
+                assert_eq!(frames[0]["message"]["usage"]["input_tokens"], 3);
+                assert_eq!(frames[frames.len()-2]["usage"]["output_tokens"], 2);
+                assert_eq!(frames.last().unwrap()["type"], "message_stop");
+            } else {
+                let (usage, rest) = frames.split_last().unwrap();
+                assert!(rest.iter().all(|frame| frame.get("usage") == Some(&Value::Null)));
+                assert_eq!(rest.last().unwrap()["choices"][0]["finish_reason"], "stop");
+                assert_eq!(usage["choices"], json!([]));
+                assert_eq!(usage["usage"]["total_tokens"], 5);
+                assert!(text.trim_end().ends_with("data: [DONE]"));
+            }
         }
     }
 
