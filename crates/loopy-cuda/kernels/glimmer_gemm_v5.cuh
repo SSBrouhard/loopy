@@ -177,66 +177,132 @@ __global__ void __launch_bounds__(512, 1) glm_gemm_v5_w16_kernel(GemmArgs a) {
             const uint4* cb = reinterpret_cast<const uint4*>(gsm + b * kSlab);
             const int32_t* sums = reinterpret_cast<const int32_t*>(gsm + b * kSlab + kSums);
             const uint4* wp_smem = reinterpret_cast<const uint4*>(wbuf(b) + lane * 64u);
-            int32_t c[NOCT][4];
-            #pragma unroll
-            for (uint32_t o = 0u; o < static_cast<uint32_t>(NOCT); ++o) {
-                const bool live_o = (o * 8u) < a.n_tok;
-                const int32_t sa = live_o ? sums[o * 8u + 2u * tig] : 0;
-                const int32_t sb = live_o ? sums[o * 8u + 2u * tig + 1u] : 0;
-                c[o][0] = -8 * sa;
-                c[o][1] = -8 * sb;
-                c[o][2] = -8 * sa;
-                c[o][3] = -8 * sb;
-            }
-            // Read each weight uint4 and unpack av0/av1 ONCE across ALL NOCT octets!
-            #pragma unroll
-            for (uint32_t i = 0u; i < 4u; ++i) {
-                const uint4 wv = wp_smem[i];
-                const uint32_t av0[4] = {
-                    wv.x & 0x0F0F0F0Fu,
-                    wv.y & 0x0F0F0F0Fu,
-                    (wv.x >> 4) & 0x0F0F0F0Fu,
-                    (wv.y >> 4) & 0x0F0F0F0Fu,
-                };
-                const uint32_t av1[4] = {
-                    wv.z & 0x0F0F0F0Fu,
-                    wv.w & 0x0F0F0F0Fu,
-                    (wv.z >> 4) & 0x0F0F0F0Fu,
-                    (wv.w >> 4) & 0x0F0F0F0Fu,
-                };
+            if constexpr (NOCT == 8) {
+                // Two 4-octet passes keep c[4][4] (16 regs vs 32) -> STACK == 0 at WARPS=16 NOCT=8.
                 #pragma unroll
-                for (uint32_t h = 0u; h < kHalves; ++h) {
-                    const uint32_t ob = h * kHalf;
+                for (uint32_t ob = 0u; ob < 8u; ob += 4u) {
                     if (ob * 8u < a.n_tok) {
-                        uint2 xhi[kHalf];
+                        int32_t c[4][4];
                         #pragma unroll
-                        for (uint32_t k = 0u; k < kHalf; ++k) {
+                        for (uint32_t k = 0u; k < 4u; ++k) {
                             const uint32_t oo = ob + k;
-                            if (oo * 8u < a.n_tok) {
-                                const uint4 x = cb[(oo * 4u + i) * 32u + lane];
-                                xhi[k] = make_uint2(x.z, x.w);
-                                mma_s8(c[oo], av0, x.x, x.y);
+                            const bool live_k = (oo * 8u) < a.n_tok;
+                            const int32_t sa = live_k ? sums[oo * 8u + 2u * tig] : 0;
+                            const int32_t sb = live_k ? sums[oo * 8u + 2u * tig + 1u] : 0;
+                            c[k][0] = -8 * sa;
+                            c[k][1] = -8 * sb;
+                            c[k][2] = -8 * sa;
+                            c[k][3] = -8 * sb;
+                        }
+                        #pragma unroll
+                        for (uint32_t i = 0u; i < 4u; ++i) {
+                            const uint4 wv = wp_smem[i];
+                            const uint32_t av0[4] = {
+                                wv.x & 0x0F0F0F0Fu,
+                                wv.y & 0x0F0F0F0Fu,
+                                (wv.x >> 4) & 0x0F0F0F0Fu,
+                                (wv.y >> 4) & 0x0F0F0F0Fu,
+                            };
+                            uint2 xhi[4];
+                            #pragma unroll
+                            for (uint32_t k = 0u; k < 4u; ++k) {
+                                const uint32_t oo = ob + k;
+                                if (oo * 8u < a.n_tok) {
+                                    const uint4 x = cb[(oo * 4u + i) * 32u + lane];
+                                    xhi[k] = make_uint2(x.z, x.w);
+                                    mma_s8(c[k], av0, x.x, x.y);
+                                }
+                            }
+                            const uint32_t av1[4] = {
+                                wv.z & 0x0F0F0F0Fu,
+                                wv.w & 0x0F0F0F0Fu,
+                                (wv.z >> 4) & 0x0F0F0F0Fu,
+                                (wv.w >> 4) & 0x0F0F0F0Fu,
+                            };
+                            #pragma unroll
+                            for (uint32_t k = 0u; k < 4u; ++k) {
+                                const uint32_t oo = ob + k;
+                                if (oo * 8u < a.n_tok) {
+                                    mma_s8(c[k], av1, xhi[k].x, xhi[k].y);
+                                }
                             }
                         }
                         #pragma unroll
-                        for (uint32_t k = 0u; k < kHalf; ++k) {
+                        for (uint32_t k = 0u; k < 4u; ++k) {
                             const uint32_t oo = ob + k;
                             if (oo * 8u < a.n_tok) {
-                                mma_s8(c[oo], av1, xhi[k].x, xhi[k].y);
+                                const float fa = static_cast<float>(sums[oo * 8u + 2u * tig]);
+                                const float fb = static_cast<float>(sums[oo * 8u + 2u * tig + 1u]);
+                                acc[oo][0] = fmaf(gt.x, static_cast<float>(c[k][0]), fmaf(gt.y, fa, acc[oo][0]));
+                                acc[oo][1] = fmaf(gt.x, static_cast<float>(c[k][1]), fmaf(gt.y, fb, acc[oo][1]));
+                                acc[oo][2] = fmaf(gt.z, static_cast<float>(c[k][2]), fmaf(gt.w, fa, acc[oo][2]));
+                                acc[oo][3] = fmaf(gt.z, static_cast<float>(c[k][3]), fmaf(gt.w, fb, acc[oo][3]));
                             }
                         }
                     }
                 }
-            }
-            #pragma unroll
-            for (uint32_t o = 0u; o < static_cast<uint32_t>(NOCT); ++o) {
-                if (o * 8u < a.n_tok) {
-                    const float fa = static_cast<float>(sums[o * 8u + 2u * tig]);
-                    const float fb = static_cast<float>(sums[o * 8u + 2u * tig + 1u]);
-                    acc[o][0] = fmaf(gt.x, static_cast<float>(c[o][0]), fmaf(gt.y, fa, acc[o][0]));
-                    acc[o][1] = fmaf(gt.x, static_cast<float>(c[o][1]), fmaf(gt.y, fb, acc[o][1]));
-                    acc[o][2] = fmaf(gt.z, static_cast<float>(c[o][2]), fmaf(gt.w, fa, acc[o][2]));
-                    acc[o][3] = fmaf(gt.z, static_cast<float>(c[o][3]), fmaf(gt.w, fb, acc[o][3]));
+            } else {
+                int32_t c[NOCT][4];
+                #pragma unroll
+                for (uint32_t o = 0u; o < static_cast<uint32_t>(NOCT); ++o) {
+                    const bool live_o = (o * 8u) < a.n_tok;
+                    const int32_t sa = live_o ? sums[o * 8u + 2u * tig] : 0;
+                    const int32_t sb = live_o ? sums[o * 8u + 2u * tig + 1u] : 0;
+                    c[o][0] = -8 * sa;
+                    c[o][1] = -8 * sb;
+                    c[o][2] = -8 * sa;
+                    c[o][3] = -8 * sb;
+                }
+                // Read each weight uint4 and unpack av0/av1 ONCE across ALL NOCT octets (NOCT=2,4,6: STACK == 0!).
+                #pragma unroll
+                for (uint32_t i = 0u; i < 4u; ++i) {
+                    const uint4 wv = wp_smem[i];
+                    const uint32_t av0[4] = {
+                        wv.x & 0x0F0F0F0Fu,
+                        wv.y & 0x0F0F0F0Fu,
+                        (wv.x >> 4) & 0x0F0F0F0Fu,
+                        (wv.y >> 4) & 0x0F0F0F0Fu,
+                    };
+                    const uint32_t av1[4] = {
+                        wv.z & 0x0F0F0F0Fu,
+                        wv.w & 0x0F0F0F0Fu,
+                        (wv.z >> 4) & 0x0F0F0F0Fu,
+                        (wv.w >> 4) & 0x0F0F0F0Fu,
+                    };
+                    #pragma unroll
+                    for (uint32_t h = 0u; h < kHalves; ++h) {
+                        const uint32_t ob = h * kHalf;
+                        if (ob * 8u < a.n_tok) {
+                            uint2 xhi[kHalf];
+                            #pragma unroll
+                            for (uint32_t k = 0u; k < kHalf; ++k) {
+                                const uint32_t oo = ob + k;
+                                if (oo * 8u < a.n_tok) {
+                                    const uint4 x = cb[(oo * 4u + i) * 32u + lane];
+                                    xhi[k] = make_uint2(x.z, x.w);
+                                    mma_s8(c[oo], av0, x.x, x.y);
+                                }
+                            }
+                            #pragma unroll
+                            for (uint32_t k = 0u; k < kHalf; ++k) {
+                                const uint32_t oo = ob + k;
+                                if (oo * 8u < a.n_tok) {
+                                    mma_s8(c[oo], av1, xhi[k].x, xhi[k].y);
+                                }
+                            }
+                        }
+                    }
+                }
+                #pragma unroll
+                for (uint32_t o = 0u; o < static_cast<uint32_t>(NOCT); ++o) {
+                    if (o * 8u < a.n_tok) {
+                        const float fa = static_cast<float>(sums[o * 8u + 2u * tig]);
+                        const float fb = static_cast<float>(sums[o * 8u + 2u * tig + 1u]);
+                        acc[o][0] = fmaf(gt.x, static_cast<float>(c[o][0]), fmaf(gt.y, fa, acc[o][0]));
+                        acc[o][1] = fmaf(gt.x, static_cast<float>(c[o][1]), fmaf(gt.y, fb, acc[o][1]));
+                        acc[o][2] = fmaf(gt.z, static_cast<float>(c[o][2]), fmaf(gt.w, fa, acc[o][2]));
+                        acc[o][3] = fmaf(gt.z, static_cast<float>(c[o][3]), fmaf(gt.w, fb, acc[o][3]));
+                    }
                 }
             }
         }
