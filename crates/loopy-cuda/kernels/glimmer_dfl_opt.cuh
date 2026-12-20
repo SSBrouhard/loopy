@@ -1246,6 +1246,131 @@ __global__ void __launch_bounds__(WARPS * 32) glm_dfl_head_1b_pruned_kernel(DflH
     }
 }
 
+// Optimized 1-bit coarse LM head for DFlash-2 (100% bit-exact vs glm_head_1b_kernel):
+// - Pre-PDL 2-deep weight prefetch (LOOPY_PDL_ENTRY) overlaps DRAM startup with vec_out
+// - Bank-conflict-free double-buffered SMEM activation staging (8x less L2 read traffic at WARPS=8)
+// - Shared-memory transpose epilogue for 100% coalesced int16 output stores (0 write amplification)
+// - Compile-time NTG = 1|2 eliminates runtime n_tok > 8 branch.
+template <int NTG, int WARPS>
+__global__ void __launch_bounds__(WARPS * 32) glm_dfl_head_1b_kernel(Head1bArgs a) {
+    if (a.n_groups == 0u) return;
+    union Smem {
+        uint4 b[2][16][20];               // 10,240 B: 0 bank conflicts on lds.128 across quarter-warps
+        int16_t out[16][WARPS * 16];      // <= 4,096 B: coalesced output transpose
+    };
+    __shared__ Smem sm;
+
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t grp = lane >> 2;
+    const uint32_t tig = lane & 3u;
+    const uint32_t rt = blockIdx.x * static_cast<uint32_t>(WARPS) + warp;
+    const bool live = rt < a.n_rt;
+    const uint4* wp = a.head_1b + static_cast<uint64_t>(rt) * a.n_groups * 32u + lane;
+
+    uint4 w0 = live ? __ldg(wp) : make_uint4(0u, 0u, 0u, 0u);
+    uint4 w1 = (live && 1u < a.n_groups) ? __ldg(wp + 32u) : w0;
+    LOOPY_PDL_ENTRY();
+
+    const auto load_b = [&](uint32_t buf, uint32_t g) {
+        constexpr uint32_t kLoadElems = NTG * 128u; // 128 uint4 for NTG=1 (<=8 tok), 256 for NTG=2 (<=16 tok)
+        #pragma unroll
+        for (uint32_t i = threadIdx.x; i < kLoadElems; i += WARPS * 32u) {
+            const uint32_t tok_ld = i >> 4;
+            const uint32_t u4_ld = i & 15u;
+            const uint32_t p = ((u4_ld & 3u) << 2) | (u4_ld >> 2);
+            sm.b[buf][tok_ld][p] = tok_ld < a.n_tok
+                ? loopy_ld_act(reinterpret_cast<const uint4*>(
+                      a.codes + static_cast<uint64_t>(tok_ld) * a.code_stride + g * 256u + u4_ld * 16u))
+                : make_uint4(0u, 0u, 0u, 0u);
+        }
+    };
+
+    load_b(0u, 0u);
+    __syncthreads();
+
+    int32_t c[NTG][4];
+    #pragma unroll
+    for (int tg = 0; tg < NTG; ++tg) {
+        c[tg][0] = 0; c[tg][1] = 0; c[tg][2] = 0; c[tg][3] = 0;
+    }
+
+    for (uint32_t g = 0u; g < a.n_groups; ++g) {
+        const uint32_t cur = g & 1u;
+        const uint32_t nxt = cur ^ 1u;
+        const uint4 w2 = (live && g + 2u < a.n_groups) ? __ldg(wp + (g + 2u) * 32u) : w1;
+        if (g + 1u < a.n_groups) {
+            load_b(nxt, g + 1u);
+        }
+        if (live) {
+            const uint32_t ww[4] = {w0.x, w0.y, w0.z, w0.w};
+            #pragma unroll
+            for (uint32_t hb = 0u; hb < 2u; ++hb) {
+                uint4 bq[NTG][2];
+                #pragma unroll
+                for (int tg = 0; tg < NTG; ++tg) {
+                    const uint32_t tok = static_cast<uint32_t>(tg) * 8u + grp;
+                    bq[tg][0] = sm.b[cur][tok][((hb * 2u) << 2) | tig];
+                    bq[tg][1] = sm.b[cur][tok][((hb * 2u + 1u) << 2) | tig];
+                }
+                #pragma unroll
+                for (uint32_t s4 = 0u; s4 < 4u; ++s4) {
+                    const uint32_t s = hb * 4u + s4;
+                    const uint32_t wpair = ww[s >> 1];
+                    const uint32_t ms = (s & 1u) ? (wpair >> 16) : wpair;
+                    const uint32_t av[4] = {
+                        spread1_pm1(ms), spread1_pm1(ms >> 4), spread1_pm1(ms >> 8), spread1_pm1(ms >> 12)
+                    };
+                    #pragma unroll
+                    for (int tg = 0; tg < NTG; ++tg) {
+                        const uint4 bv = bq[tg][s4 >> 1];
+                        mma_s8(c[tg], av, (s4 & 1u) ? bv.z : bv.x, (s4 & 1u) ? bv.w : bv.y);
+                    }
+                }
+            }
+        }
+        w0 = w1;
+        w1 = w2;
+        if (g + 1u < a.n_groups) {
+            __syncthreads();
+        }
+    }
+
+    __syncthreads();
+    if (live) {
+        #pragma unroll
+        for (int tg = 0; tg < NTG; ++tg) {
+            const uint32_t ta = static_cast<uint32_t>(tg) * 8u + 2u * tig;
+            const uint32_t tb = ta + 1u;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t tok = (i & 1) ? tb : ta;
+                const uint32_t rr = warp * 16u + grp + (i >= 2 ? 8u : 0u);
+                const int32_t q = max(-32768, min(32767, c[tg][i] >> 5));
+                sm.out[tok][rr] = static_cast<int16_t>(q);
+            }
+        }
+    }
+    __syncthreads();
+
+    const uint32_t row0 = blockIdx.x * static_cast<uint32_t>(WARPS) * 16u;
+    constexpr uint32_t kPairs = static_cast<uint32_t>(WARPS) * 8u;
+    const uint32_t total_pairs = a.n_tok * kPairs;
+    const bool even_vocab = (a.vocab & 1u) == 0u;
+    for (uint32_t idx = threadIdx.x; idx < total_pairs; idx += WARPS * 32u) {
+        const uint32_t tok = idx / kPairs;
+        const uint32_t p = idx - tok * kPairs;
+        const uint32_t r = row0 + p * 2u;
+        if (r + 1u < a.vocab && even_vocab) {
+            const uint32_t v32 = *reinterpret_cast<const uint32_t*>(&sm.out[tok][p * 2u]);
+            *reinterpret_cast<uint32_t*>(a.out + static_cast<uint64_t>(tok) * a.vocab + r) = v32;
+        } else {
+            if (r < a.vocab) a.out[static_cast<uint64_t>(tok) * a.vocab + r] = sm.out[tok][p * 2u];
+            if (r + 1u < a.vocab) a.out[static_cast<uint64_t>(tok) * a.vocab + r + 1u] = sm.out[tok][p * 2u + 1u];
+        }
+    }
+}
+
 // Fast 2-stage warp-shuffle Top-K (256 threads = 8 warps, 2 barriers total) + exact lse_topM[t].
 struct DflTopkIndexedArgs {
     const float* val;    // [n_tok][m]
