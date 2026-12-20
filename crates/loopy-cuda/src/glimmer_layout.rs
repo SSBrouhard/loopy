@@ -110,6 +110,20 @@ fn worker_count(units: usize) -> usize {
     hw.min(16).min(units.max(1))
 }
 
+/// Interleaves two 4-nibble words (`lo4` for columns +0..+3, `hi4` for columns +16..+19) into
+/// one u32 where byte `k` holds `(hi4[k] << 4) | lo4[k]`. In CUDA, unpacking both 4-byte MMA
+/// operands takes only `w & 0x0F0F0F0F` and `(w >> 4) & 0x0F0F0F0F` (1.5 ops/word vs 5-op spread4).
+#[inline(always)]
+fn interleave_nibbles(lo4: u16, hi4: u16) -> u32 {
+    #[inline(always)]
+    fn spread(x: u16) -> u32 {
+        let mut v = x as u32;
+        v = (v | (v << 8)) & 0x00FF_00FF;
+        (v | (v << 4)) & 0x0F0F_0F0F
+    }
+    spread(lo4) | (spread(hi4) << 4)
+}
+
 /// Packs the rows of `parts`, stacked in order, into tiles. Every part has `cols` columns.
 pub fn pack_g256_tiles(parts: &[G256Part<'_>], cols: usize) -> Result<Vec<u8>, G256Error> {
     let rows = check_parts(parts, cols)?;
@@ -145,12 +159,14 @@ pub fn pack_g256_tiles(parts: &[G256Part<'_>], cols: usize) -> Result<Vec<u8>, G
                                 .ok_or(G256Error::NotG256 { part, block: prow * n_groups + g })?;
                             block_nibbles(&blk[16..], &mut nib);
                             let tile = &mut rt_out[g * GLM_TILE_BYTES..(g + 1) * GLM_TILE_BYTES];
-                            for (u, word) in nib.iter().enumerate() {
-                                let step = u / 8;
-                                let h = (u / 4) & 1;
-                                let tig = u % 4;
-                                let at = (grp * 4 + tig) * 64 + step * 8 + (2 * h + half) * 2;
-                                tile[at..at + 2].copy_from_slice(&word.to_le_bytes());
+                            for step in 0..8 {
+                                for tig in 0..4 {
+                                    let lo4 = nib[step * 8 + tig];
+                                    let hi4 = nib[step * 8 + 4 + tig];
+                                    let word = interleave_nibbles(lo4, hi4);
+                                    let at = (grp * 4 + tig) * 64 + step * 8 + half * 4;
+                                    tile[at..at + 4].copy_from_slice(&word.to_le_bytes());
+                                }
                             }
                             let scale = info.scale;
                             let c = 8.0f32 * scale - info.offset();
@@ -219,16 +235,18 @@ pub fn pack_g256_embedding(raw: &[u8], rows: usize, cols: usize) -> Result<Vec<u
 }
 
 /// Code of (`row`, `col`) in a tile matrix.
+/// Interleaved u64 per (lane, step): low u32 = row `grp` (bytes 0..3 hold cols 0..3 in low nibbles
+/// and cols 16..19 in high nibbles); high u32 = row `grp + 8` in the same byte-interleaved layout.
 pub fn g256_tile_code(tiles: &[u8], cols: usize, row: usize, col: usize) -> u8 {
     let n_groups = cols / GROUP_COLS;
     let tile = &tiles[((row / TILE_ROWS) * n_groups + col / GROUP_COLS) * GLM_TILE_BYTES..];
     let rr = row % TILE_ROWS;
     let c = col % GROUP_COLS;
     let lane = (rr % 8) * 4 + (c % 16) / 4;
-    let nibble = (c % 4) + 4 * (rr / 8) + 8 * ((c % 32) / 16);
-    let at = lane * 64 + (c / 32) * 8;
-    let word = u64::from_le_bytes(tile[at..at + 8].try_into().unwrap());
-    ((word >> (4 * nibble)) & 15) as u8
+    let half = rr / 8;
+    let h = (c % 32) / 16;
+    let at = lane * 64 + (c / 32) * 8 + half * 4 + (c % 4);
+    (tile[at] >> (4 * h)) & 15
 }
 
 /// `(scale, c)` of `row` and column group `group` in a tile matrix, `c = 8 * scale - offset`.
@@ -354,8 +372,9 @@ mod tests {
 
     #[test]
     fn tile_nibble_order_matches_the_documented_operand_order() {
-        // glimmer_api.h: in the u64 of lane L and step s, nibble n is row (L / 4) + 8 * ((n / 4) & 1),
-        // column 32 s + 16 * (n / 8) + 4 * (L % 4) + (n % 4).
+        // Interleaved u64 of (lane, step): low u32 = row `lane/4`, high u32 = row `lane/4 + 8`.
+        // Mask/shift unpack `lo & 0x0F0F0F0F`, `hi & 0x0F0F0F0F`, `(lo>>4) & 0x0F0F0F0F`,
+        // `(hi>>4) & 0x0F0F0F0F` directly yields the 4 MMA A-operand registers av[0..4].
         let (rows, cols) = (16usize, 256usize);
         let (raw, _) = random_matrix(rows, cols, 11);
         let tiles = pack_g256_tiles(&[G256Part { raw: &raw, rows }], cols).unwrap();
@@ -363,12 +382,20 @@ mod tests {
         for lane in 0..32 {
             for step in 0..8 {
                 let at = lane * 64 + step * 8;
-                let word = u64::from_le_bytes(tiles[at..at + 8].try_into().unwrap());
+                let lo = u32::from_le_bytes(tiles[at..at + 4].try_into().unwrap());
+                let hi = u32::from_le_bytes(tiles[at + 4..at + 8].try_into().unwrap());
+                let av = [
+                    lo & 0x0F0F_0F0F,
+                    hi & 0x0F0F_0F0F,
+                    (lo >> 4) & 0x0F0F_0F0F,
+                    (hi >> 4) & 0x0F0F_0F0F,
+                ];
                 for n in 0..16 {
                     let row = lane / 4 + 8 * ((n / 4) & 1);
                     let col = 32 * step + 16 * (n / 8) + 4 * (lane % 4) + (n % 4);
                     q4_k_block_codes(&raw[row * 144..(row + 1) * 144], &mut codes);
-                    assert_eq!(((word >> (4 * n)) & 15) as u8, codes[col]);
+                    let got = ((av[n / 4] >> (8 * (n % 4))) & 0xFF) as u8;
+                    assert_eq!(got, codes[col], "lane {lane} step {step} n {n}");
                 }
             }
         }
