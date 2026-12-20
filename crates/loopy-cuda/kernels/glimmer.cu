@@ -4450,6 +4450,7 @@ struct Launcher {
         const bool use_intra = !act16 && !is_dfl && !fuse_gu && head_best == nullptr && m.split == 1u && m.intra_k > 1u;
         if (use_intra) {
             const uint32_t wk = m.intra_k;
+            const bool gemm4_v5 = env_u32("LOOPY_GLIMMER_GEMM4_V5", 1u) != 0u;
             const auto run_intra = [&](auto ntg_c, auto wk_c, auto f16_c, const GemmArgs& a) {
                 constexpr int N = decltype(ntg_c)::value;
                 constexpr int WK = decltype(wk_c)::value;
@@ -4457,6 +4458,14 @@ struct Launcher {
                 return pdl
                     ? run(glm_gemm_intra_split_kernel<N, WK, F, true>, dim3(m.n_rt), dim3(WK * 32u), 0, a)
                     : run(glm_gemm_intra_split_kernel<N, WK, F, false>, dim3(m.n_rt), dim3(WK * 32u), 0, a);
+            };
+            const auto run_intra_v5 = [&](auto noct_c, auto wk_c, auto f16_c, const GemmArgs& a) {
+                constexpr int NC = decltype(noct_c)::value;
+                constexpr int WK = decltype(wk_c)::value;
+                constexpr bool F = decltype(f16_c)::value;
+                return pdl
+                    ? run(glm_gemm_intra_v5_kernel<NC, WK, F, true>, dim3(m.n_rt), dim3(WK * 32u), 0, a)
+                    : run(glm_gemm_intra_v5_kernel<NC, WK, F, false>, dim3(m.n_rt), dim3(WK * 32u), 0, a);
             };
             const auto disp_wk = [&](auto ntg_c, auto f16_c, const GemmArgs& a) -> cudaError_t {
                 if (wk == 2u) return run_intra(ntg_c, std::integral_constant<int, 2>{}, f16_c, a);
@@ -4471,12 +4480,26 @@ struct Launcher {
                 if (ntg == 6u) return disp_wk(std::integral_constant<int, 6>{}, f16_c, a);
                 return disp_wk(std::integral_constant<int, 8>{}, f16_c, a);
             };
+            const auto disp_intra_v5 = [&](uint32_t n_sub, auto f16_c, const GemmArgs& a) -> cudaError_t {
+                if (n_sub <= 24u) {
+                    return (wk == 6u)
+                        ? run_intra_v5(std::integral_constant<int, 3>{}, std::integral_constant<int, 6>{}, f16_c, a)
+                        : run_intra_v5(std::integral_constant<int, 3>{}, std::integral_constant<int, 4>{}, f16_c, a);
+                }
+                return (wk == 6u)
+                    ? run_intra_v5(std::integral_constant<int, 4>{}, std::integral_constant<int, 6>{}, f16_c, a)
+                    : run_intra_v5(std::integral_constant<int, 4>{}, std::integral_constant<int, 4>{}, f16_c, a);
+            };
             for (uint32_t off = 0u; off < n_tok; off += 64u) {
                 const uint32_t n = n_tok - off < 64u ? n_tok - off : 64u;
                 const GemmArgs a = args(off, n);
-                const uint32_t ntg = n <= 8u ? 1u : (n <= 16u ? 2u : (n <= 32u ? 4u : (n <= 48u ? 6u : 8u)));
                 tag = label;
-                GLM_TRY(m.f16_scales ? disp_intra(ntg, std::true_type{}, a) : disp_intra(ntg, std::false_type{}, a));
+                if (gemm4_v5 && (wk == 4u || wk == 6u) && n >= 17u && n <= 32u) {
+                    GLM_TRY(m.f16_scales ? disp_intra_v5(n, std::true_type{}, a) : disp_intra_v5(n, std::false_type{}, a));
+                } else {
+                    const uint32_t ntg = n <= 8u ? 1u : (n <= 16u ? 2u : (n <= 32u ? 4u : (n <= 48u ? 6u : 8u)));
+                    GLM_TRY(m.f16_scales ? disp_intra(ntg, std::true_type{}, a) : disp_intra(ntg, std::false_type{}, a));
+                }
             }
             tag = nullptr;
             return cudaSuccess;
@@ -4728,6 +4751,28 @@ struct Launcher {
             const dim3 block(warps * 32u);
             tag = label;
             if (!act16 && ntg >= 4u && chunks == 1u) {
+                // Wave 5.5: zero-SMEM 3/4-octet single-pass rolling-prefetch upgrade to glm_gemm_kernel<4>
+                // for qkvg/o/down at n=17..32 (LOOPY_GLIMMER_GEMM4_V5=1|0, default 1).
+                if (!is_dfl && head_best == nullptr && n >= 17u && n <= 32u
+                    && (m.rows & 15u) == 0u && (out_seg_stride & 3u) == 0u
+                    && env_u32("LOOPY_GLIMMER_GEMM4_V5", 1u) != 0u) {
+                    const dim3 g4_grid(m.n_rt, m.split);
+                    const dim3 g4_block(32u);
+                    const auto run_g4 = [&](auto noct_c, auto f16_c) {
+                        constexpr int NC = decltype(noct_c)::value;
+                        constexpr bool F = decltype(f16_c)::value;
+                        return pdl
+                            ? run(glm_gemm4_v5_kernel<NC, F, true>, g4_grid, g4_block, 0, a)
+                            : run(glm_gemm4_v5_kernel<NC, F, false>, g4_grid, g4_block, 0, a);
+                    };
+                    const auto disp_g4 = [&](auto f16_c) -> cudaError_t {
+                        return (n <= 24u)
+                            ? run_g4(std::integral_constant<int, 3>{}, f16_c)
+                            : run_g4(std::integral_constant<int, 4>{}, f16_c);
+                    };
+                    GLM_TRY(m.f16_scales ? disp_g4(std::true_type{}) : disp_g4(std::false_type{}));
+                    continue;
+                }
                 const uint32_t wn = (warps == 2u) ? 2u : 1u;
                 a.upc = wn;
                 const dim3 ngrid((units + wn - 1u) / wn);
