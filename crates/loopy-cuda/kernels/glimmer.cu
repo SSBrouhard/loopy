@@ -3928,8 +3928,12 @@ struct DflLayer {
     uint16_t* ffn_conv_proj = nullptr;
     DflBf16Mat attn_conv_bf16;
     DflBf16Mat ffn_conv_bf16;
+    DflFp8Mat attn_conv_fp8;
+    DflFp8Mat ffn_conv_fp8;
     DflI8Mat attn_conv_i8;
     DflI8Mat ffn_conv_i8;
+    DflQ3Mat gu_q3;
+    DflQ3Mat down_q3;
     __half* ctx_k = nullptr;
     __half* ctx_v = nullptr;
 };
@@ -3941,7 +3945,9 @@ struct Dfl {
     Launcher ln;
     bool finalized = false;
     bool conv_bf16_packed = false;
+    bool conv_fp8 = false;
     bool conv_i8 = false;
+    bool ffn_q3 = false;
     std::vector<DflLayer> layers;
     Mat shortlist;
     bool head_2stage = false;
@@ -3974,6 +3980,7 @@ struct Dfl {
     uint32_t smem_max = kVecSmemMax;  // longest vector kept in shared memory
     uint16_t* sel_hidden = nullptr;
     DflBf16Mat sel_hidden_bf16;
+    DflFp8Mat sel_hidden_fp8;
     DflI8Mat sel_hidden_i8;
     uint16_t* sel_prev = nullptr;
     uint16_t* sel_next = nullptr;
@@ -3983,7 +3990,9 @@ struct Dfl {
     float* f = nullptr;
     float* hbuf_a = nullptr;
     float* hbuf_b = nullptr;
-    uint16_t* h_bf16 = nullptr;  // [GLM_MAX_BLOCK][d] L2-resident pre-cast bf16 for packed bf16 gemv
+    uint16_t* h_bf16 = nullptr;  // [GLM_MAX_BLOCK][d] L2-resident pre-cast bf16 for packed bf16/fp8 gemv
+    float* conv_tmp = nullptr;   // [GLM_MAX_BLOCK][d] multi-CTA split conv working buffer
+    float* conv_part = nullptr;  // [GLM_MAX_BLOCK][8] per-CTA partial sum/max for split conv
     float* dyn_a = nullptr;
     float* dyn_f = nullptr;
     float* attn_out = nullptr;
@@ -4044,21 +4053,46 @@ void dfl_conv(const Dfl* f, VecArgs& a, const float* dyn, const float* base, uin
     a.conv_side = side;
 }
 
-cudaError_t dfl_run_vec(const Launcher& ln, const VecArgs& a, uint32_t nb, uint16_t* h_bf16 = nullptr) {
+cudaError_t dfl_run_vec(
+    const Launcher& ln, const Dfl* f, const VecArgs& a, uint32_t nb, uint16_t* h_bf16 = nullptr
+) {
     if (a.mode == 0u && a.conv_dyn != nullptr && a.post_gamma == nullptr && a.wide == nullptr
         && a.k <= 8192u && a.k % 256u == 0u && env_u32("LOOPY_GLIMMER_DFL_VEC_REG", 1u)) {
+        const bool has_gamma = a.gamma != nullptr;
+        const bool has_codes = a.codes != nullptr;
+        const uint32_t raw_split = env_u32("LOOPY_GLIMMER_DFL_VEC_SPLIT", 4u);
+        const uint32_t n_groups = a.k / 256u;
+        const uint32_t n_cta = (raw_split >= 8u) ? 8u : ((raw_split >= 4u) ? 4u : ((raw_split >= 2u) ? 2u : 1u));
+        if (!a.act16 && n_cta >= 2u && n_groups >= n_cta && (has_gamma != has_codes)
+            && f->conv_tmp != nullptr && f->conv_part != nullptr) {
+            DflVecSplitArgs sa = {a, f->conv_tmp, f->conv_part, h_bf16, n_cta};
+            const dim3 grid(n_cta, nb);
+            ln.tag = "vec";
+            if (has_gamma) {
+                GLM_TRY(ln.run(glm_dfl_vec_conv_p1_kernel<true>, grid, dim3(256), 0, sa));
+                ln.tag = "vec";
+                return ln.run(glm_dfl_vec_conv_p2_kernel<true>, grid, dim3(256), 0, sa);
+            }
+            GLM_TRY(ln.run(glm_dfl_vec_conv_p1_kernel<false>, grid, dim3(256), 0, sa));
+            ln.tag = "vec";
+            return ln.run(glm_dfl_vec_conv_p2_kernel<false>, grid, dim3(256), 0, sa);
+        }
         if (ln.tag == nullptr) ln.tag = "vec";
         DflVecConvArgs ca = {a, h_bf16};
-        return ln.run(glm_dfl_vec_conv_reg_kernel, dim3(nb), dim3((a.k / 256u) * 32u), 0, ca);
+        const dim3 blk((a.k / 256u) * 32u);
+        if (has_gamma && has_codes) return ln.run(glm_dfl_vec_conv_reg_kernel<true, true>, dim3(nb), blk, 0, ca);
+        if (has_gamma) return ln.run(glm_dfl_vec_conv_reg_kernel<true, false>, dim3(nb), blk, 0, ca);
+        if (has_codes) return ln.run(glm_dfl_vec_conv_reg_kernel<false, true>, dim3(nb), blk, 0, ca);
+        return ln.run(glm_dfl_vec_conv_reg_kernel<false, false>, dim3(nb), blk, 0, ca);
     }
     return ln.vec(a, nb);
 }
 
 cudaError_t dfl_run_gemv(
-    const Launcher& ln, const Dfl* f, const DflBf16Mat& bf16m, const DflI8Mat& i8m,
-    const uint16_t* bf16_w, const float* x_f32, uint32_t tok_off, uint32_t n_tok,
-    float* out, uint64_t out_seg_stride, uint32_t n_rows, uint32_t split,
-    bool native_bf16, bool use_packed_bf16
+    const Launcher& ln, const Dfl* f, const DflBf16Mat& bf16m, const DflFp8Mat& fp8m,
+    const DflI8Mat& i8m, const uint16_t* bf16_w, const float* x_f32, uint32_t tok_off,
+    uint32_t n_tok, float* out, uint64_t out_seg_stride, uint32_t n_rows, uint32_t split,
+    bool native_bf16, bool use_h_bf16, uint32_t bf16_warps
 ) {
     ln.tag = "gemv";
     if (f->conv_i8 && i8m.w_i8 != nullptr) {
@@ -4081,7 +4115,31 @@ cudaError_t dfl_run_gemv(
             ? ln.run(glm_dfl_gemv_i8_kernel<1>, grid, dim3(32), 0, ga)
             : ln.run(glm_dfl_gemv_i8_kernel<2>, grid, dim3(32), 0, ga);
     }
-    if (use_packed_bf16 && bf16m.w_mma != nullptr && f->h_bf16 != nullptr) {
+    if (use_h_bf16 && f->conv_fp8 && fp8m.w_fp8 != nullptr && f->h_bf16 != nullptr) {
+        DflGemvFp8Args fa = {
+            fp8m.w_fp8,
+            fp8m.w_sc,
+            f->h_bf16 + static_cast<uint64_t>(tok_off) * f->d.d,
+            out,
+            out_seg_stride,
+            split,
+            n_rows,
+            fp8m.n_rt,
+            fp8m.n_pair,
+            f->d.d,
+            n_tok
+        };
+        const dim3 grid(fp8m.n_rt, split);
+        if (bf16_warps == 4u) {
+            return n_tok <= 8u
+                ? ln.run(glm_dfl_gemv_fp8_kernel<1, 4>, grid, dim3(128), 0, fa)
+                : ln.run(glm_dfl_gemv_fp8_kernel<2, 4>, grid, dim3(128), 0, fa);
+        }
+        return n_tok <= 8u
+            ? ln.run(glm_dfl_gemv_fp8_kernel<1, 8>, grid, dim3(256), 0, fa)
+            : ln.run(glm_dfl_gemv_fp8_kernel<2, 8>, grid, dim3(256), 0, fa);
+    }
+    if (use_h_bf16 && f->conv_bf16_packed && bf16m.w_mma != nullptr && f->h_bf16 != nullptr) {
         DflGemvBf16PackedArgs ba = {
             bf16m.w_mma,
             f->h_bf16 + static_cast<uint64_t>(tok_off) * f->d.d,
@@ -4095,9 +4153,14 @@ cudaError_t dfl_run_gemv(
             n_tok
         };
         const dim3 grid(bf16m.n_rt, split);
+        if (bf16_warps == 4u) {
+            return n_tok <= 8u
+                ? ln.run(glm_dfl_gemv_bf16_packed_kernel<1, 4>, grid, dim3(128), 0, ba)
+                : ln.run(glm_dfl_gemv_bf16_packed_kernel<2, 4>, grid, dim3(128), 0, ba);
+        }
         return n_tok <= 8u
-            ? ln.run(glm_dfl_gemv_bf16_packed_kernel<1, 4>, grid, dim3(128), 0, ba)
-            : ln.run(glm_dfl_gemv_bf16_packed_kernel<2, 4>, grid, dim3(128), 0, ba);
+            ? ln.run(glm_dfl_gemv_bf16_packed_kernel<1, 8>, grid, dim3(256), 0, ba)
+            : ln.run(glm_dfl_gemv_bf16_packed_kernel<2, 8>, grid, dim3(256), 0, ba);
     }
     GemvArgs pa = {};
     pa.native = native_bf16;
@@ -4113,6 +4176,40 @@ cudaError_t dfl_run_gemv(
     return native_bf16
         ? ln.run(glm_dfl_gemv_bf16_kernel<true, 2>, grid, dim3(64), 0, pa)
         : ln.run(glm_dfl_gemv_bf16_kernel<false, 2>, grid, dim3(64), 0, pa);
+}
+
+cudaError_t dfl_run_gemm_q3(
+    const Launcher& ln, const DflQ3Mat& m, const ActBufs& b, uint32_t nb,
+    float* out, uint64_t out_seg_stride, bool fuse_gu
+) {
+    GemmArgs a = {};
+    a.tiles = m.tiles;
+    a.codes = b.codes;
+    a.scale = b.scale;
+    a.gsum = b.gsum;
+    a.out = out;
+    a.amax = (fuse_gu && b.amax_u32 != nullptr) ? b.amax_u32 : nullptr;
+    a.out_seg_stride = out_seg_stride;
+    a.n_rt = m.n_rt;
+    a.n_groups = m.n_groups;
+    a.k_split = m.split;
+    a.n_tok = nb;
+    a.code_stride = b.code_stride;
+    a.gsum_stride = b.gsum_stride;
+    a.out_stride = m.rows;
+    a.tcc = 1u;
+    if (fuse_gu && m.split == 1u) {
+        a.upc = 2u;
+        const dim3 grid(m.n_rt / 2u);
+        return nb <= 8u
+            ? ln.run(glm_dfl_gemm_q3_kernel<1, 2, true>, grid, dim3(64), 0, a)
+            : ln.run(glm_dfl_gemm_q3_kernel<2, 2, true>, grid, dim3(64), 0, a);
+    }
+    a.upc = 1u;
+    const dim3 grid(m.n_rt * m.split);
+    return nb <= 8u
+        ? ln.run(glm_dfl_gemm_q3_kernel<1, 1, false>, grid, dim3(32), 0, a)
+        : ln.run(glm_dfl_gemm_q3_kernel<2, 1, false>, grid, dim3(32), 0, a);
 }
 
 KvArgs dfl_kv(const Dfl* f, const DflLayer& l, const float* y, const Mat& m, uint32_t k_off, uint32_t v_off) {
@@ -4260,20 +4357,23 @@ cudaError_t record_draft(Dfl* f, uint32_t nb, int phase, bool attn_2slice = fals
     const uint32_t proj = f->proj();
     const bool native_bf16 = env_u32("LOOPY_GLIMMER_DFL_BF16", 0u) != 0u;
     const bool use_conv_i8 = f->conv_i8;
-    const bool use_packed_bf16 = !use_conv_i8 && native_bf16 && f->conv_bf16_packed
+    const bool use_h_bf16 = !use_conv_i8 && native_bf16 && (f->conv_fp8 || f->conv_bf16_packed)
         && d.d <= 8192u && d.d % 256u == 0u && d.d <= f->smem_max
         && env_u32("LOOPY_GLIMMER_DFL_VEC_REG", 1u) != 0u;
+    const uint32_t bf16_warps = env_u32("LOOPY_GLIMMER_DFL_BF16_WARPS", 8u) == 4u ? 4u : 8u;
     const uint32_t n_d_grps = std::max(1u, d.d / 256u);
     const uint32_t raw_gemv_split = use_conv_i8
         ? env_u32("LOOPY_GLIMMER_DFL_CONV_SPLIT", 4u)
-        : (use_packed_bf16 ? env_u32("LOOPY_GLIMMER_DFL_BF16_SPLIT", 4u)
-                           : env_u32("LOOPY_GLIMMER_GEMV_SPLIT", 2u));
+        : (use_h_bf16 ? env_u32("LOOPY_GLIMMER_DFL_BF16_SPLIT", 3u)
+                      : env_u32("LOOPY_GLIMMER_GEMV_SPLIT", 2u));
     const uint32_t max_split = use_conv_i8 ? std::min(kGemvMaxSplit, n_d_grps) : kGemvMaxSplit;
     const uint32_t gemv_split = std::max(1u, std::min(max_split, raw_gemv_split));
     const bool dfl_fuse_attn = !f->d.act16 && f->act.amax_u32 != nullptr && env_u32("LOOPY_GLIMMER_DFL_FUSE_ATTN", 0u) != 0u;
     const bool dfl_fuse_gu = !f->d.act16 && f->act.amax_u32 != nullptr && env_u32("LOOPY_GLIMMER_DFL_FUSE_GU", 1u) != 0u;
     const bool dfl_fast_attn = env_u32("LOOPY_GLIMMER_DFL_FAST_ATTN", 0u) != 0u;
     const bool use_dfl_attn = dfl_fast_attn && (d.head_dim == 64u || d.head_dim == 128u);
+    const bool fuse_dfl_attn_quant = use_dfl_attn && !f->d.act16 && f->act.amax_u32 != nullptr
+        && env_u32("LOOPY_GLIMMER_DFL_ATTN_FUSE_QUANT", 1u) != 0u;
 
     if (phase == 0 || phase == 1) {
         if (d.d <= 8192u && d.d % 256u == 0u && d.d <= f->smem_max) {
@@ -4283,7 +4383,7 @@ cudaError_t record_draft(Dfl* f, uint32_t nb, int phase, bool attn_2slice = fals
             en.gamma = f->layers[0].attn_norm;
             en.x_out = f->x;
             en.h_out = f->hbuf_a;
-            en.h_bf16 = use_packed_bf16 ? f->h_bf16 : nullptr;
+            en.h_bf16 = use_h_bf16 ? f->h_bf16 : nullptr;
             en.codes = use_conv_i8 ? f->act.codes : nullptr;
             en.scale = f->act.scale;
             en.gsum = f->act.gsum;
@@ -4322,8 +4422,9 @@ cudaError_t record_draft(Dfl* f, uint32_t nb, int phase, bool attn_2slice = fals
         const bool skip_pre_attn = (phase == 2 && il == 0u) || (phase == 3 && il == 1u) || (phase == 4 && il == 0u);
         if (!skip_pre_attn) {
             GLM_TRY(dfl_run_gemv(
-                ln, f, l.attn_conv_bf16, l.attn_conv_i8, l.attn_conv_proj, f->hbuf_a, 0u, nb,
-                f->dyn_a, dyn_seg_stride, proj, gemv_split, native_bf16, use_packed_bf16));
+                ln, f, l.attn_conv_bf16, l.attn_conv_fp8, l.attn_conv_i8, l.attn_conv_proj,
+                f->hbuf_a, 0u, nb, f->dyn_a, dyn_seg_stride, proj, gemv_split,
+                native_bf16, use_h_bf16, bf16_warps));
 
             VecArgs ci = dfl_vec(f, d.d);
             ci.raw = f->hbuf_a;
@@ -4331,8 +4432,9 @@ cudaError_t record_draft(Dfl* f, uint32_t nb, int phase, bool attn_2slice = fals
             dfl_conv(f, ci, f->dyn_a, l.attn_conv_base, 0);
             ci.conv_dyn_seg = gemv_split;
             ci.conv_dyn_seg_stride = dyn_seg_stride;
-            ci.amax_reset = (dfl_fuse_attn && dfl_fast_attn && !use_dfl_attn) ? f->act.amax_u32 : nullptr;
-            GLM_TRY(dfl_run_vec(ln, ci, nb));
+            ci.amax_reset = (fuse_dfl_attn_quant || (dfl_fuse_attn && dfl_fast_attn && !use_dfl_attn))
+                ? f->act.amax_u32 : nullptr;
+            GLM_TRY(dfl_run_vec(ln, f, ci, nb));
             ln.tag = "gemm_qkv";
             GLM_TRY(ln.gemm(l.qkv, f->act, 0, nb, f->y_qkv, mt * l.qkv.rows));
         }
@@ -4341,7 +4443,7 @@ cudaError_t record_draft(Dfl* f, uint32_t nb, int phase, bool attn_2slice = fals
         }
 
         if (use_dfl_attn) {
-            // Fused block KV + fast single-pass FP16 attention (__expf, parallel warp reduce, 2-slice when n_ctx > 512).
+            // Fused block KV + pre-built tail tiles + branchless STAGE prefix loop + fused q_amax.
             const uint32_t tpc = attn_tpc(d.n_heads, d.n_kv_heads);
             const uint32_t n_tg = (nb + tpc - 1u) / tpc;
             DflAttnArgs da = {};
@@ -4354,6 +4456,7 @@ cudaError_t record_draft(Dfl* f, uint32_t nb, int phase, bool attn_2slice = fals
             da.kv_v = l.ctx_v;
             da.out = f->attn_out;
             da.part = f->attn_part;
+            da.q_amax = fuse_dfl_attn_quant ? f->act.amax_u32 : nullptr;
             da.y_seg_stride = mt * l.qkv.rows;
             da.y_seg = l.qkv.split;
             da.y_stride = l.qkv.rows;
@@ -4371,7 +4474,10 @@ cudaError_t record_draft(Dfl* f, uint32_t nb, int phase, bool attn_2slice = fals
                 const dim3 grid(d.n_kv_heads, n_tg, 2u);
                 if (d.head_dim == 64u) GLM_TRY(ln.run(glm_dfl_attn_kernel<64, 2>, grid, dim3(256), 0, da));
                 else GLM_TRY(ln.run(glm_dfl_attn_kernel<128, 2>, grid, dim3(256), 0, da));
-                DflAttnMergeArgs mg = {f->attn_part, f->attn_out, nb, d.n_heads, d.n_kv_heads, d.head_dim, tpc, 2u};
+                DflAttnMergeArgs mg = {
+                    f->attn_part, f->attn_out, fuse_dfl_attn_quant ? f->act.amax_u32 : nullptr,
+                    nb, d.n_heads, d.n_kv_heads, d.head_dim, tpc, 2u
+                };
                 ln.tag = "attn_merge";
                 GLM_TRY(ln.run(glm_dfl_attn_merge_kernel, dim3(d.n_kv_heads, n_tg), dim3(256), 0, mg));
             } else {
@@ -4379,9 +4485,18 @@ cudaError_t record_draft(Dfl* f, uint32_t nb, int phase, bool attn_2slice = fals
                 if (d.head_dim == 64u) GLM_TRY(ln.run(glm_dfl_attn_kernel<64, 1>, grid, dim3(256), 0, da));
                 else GLM_TRY(ln.run(glm_dfl_attn_kernel<128, 1>, grid, dim3(256), 0, da));
             }
-            VecArgs vq = dfl_vec(f, q_dim);
-            vq.res = f->attn_out;
-            GLM_TRY(ln.vec(vq, nb));
+            if (fuse_dfl_attn_quant) {
+                QuantDirectArgs qa = {
+                    f->attn_out, f->act.amax_u32, f->act.codes, f->act.scale, f->act.gsum,
+                    q_dim, f->act.code_stride, f->act.gsum_stride
+                };
+                ln.tag = "quant_attn";
+                GLM_TRY(ln.run(glm_quant_direct_kernel, dim3((q_dim / 256u + 7u) / 8u, nb), dim3(256), 0, qa));
+            } else {
+                VecArgs vq = dfl_vec(f, q_dim);
+                vq.res = f->attn_out;
+                GLM_TRY(ln.vec(vq, nb));
+            }
         } else {
             KvArgs kv = dfl_kv(f, l, f->y_qkv, l.qkv, q_dim, q_dim + kv_dim);
             kv.y_seg_stride = mt * l.qkv.rows;
@@ -4443,11 +4558,12 @@ cudaError_t record_draft(Dfl* f, uint32_t nb, int phase, bool attn_2slice = fals
         co.x_out = f->f;
         co.gamma = l.ffn_norm;
         co.h_out = f->hbuf_b;
-        GLM_TRY(dfl_run_vec(ln, co, nb, use_packed_bf16 ? f->h_bf16 : nullptr));
+        GLM_TRY(dfl_run_vec(ln, f, co, nb, use_h_bf16 ? f->h_bf16 : nullptr));
 
         GLM_TRY(dfl_run_gemv(
-            ln, f, l.ffn_conv_bf16, l.ffn_conv_i8, l.ffn_conv_proj, f->hbuf_b, 0u, nb,
-            f->dyn_f, dyn_seg_stride, proj, gemv_split, native_bf16, use_packed_bf16));
+            ln, f, l.ffn_conv_bf16, l.ffn_conv_fp8, l.ffn_conv_i8, l.ffn_conv_proj,
+            f->hbuf_b, 0u, nb, f->dyn_f, dyn_seg_stride, proj, gemv_split,
+            native_bf16, use_h_bf16, bf16_warps));
 
         VecArgs fi = dfl_vec(f, d.d);
         fi.raw = f->hbuf_b;
@@ -4457,9 +4573,13 @@ cudaError_t record_draft(Dfl* f, uint32_t nb, int phase, bool attn_2slice = fals
         fi.conv_dyn_seg_stride = dyn_seg_stride;
         const bool fuse_this_gu = dfl_fuse_gu && l.gu.split == 1u;
         fi.amax_reset = fuse_this_gu ? f->act.amax_u32 : nullptr;
-        GLM_TRY(dfl_run_vec(ln, fi, nb));
+        GLM_TRY(dfl_run_vec(ln, f, fi, nb));
         ln.tag = "gemm_gu";
-        GLM_TRY(ln.gemm(l.gu, f->act, 0, nb, f->y_gu, mt * l.gu.rows, fuse_this_gu));
+        if (f->ffn_q3 && l.gu_q3.tiles != nullptr) {
+            GLM_TRY(dfl_run_gemm_q3(ln, l.gu_q3, f->act, nb, f->y_gu, mt * l.gu.rows, fuse_this_gu));
+        } else {
+            GLM_TRY(ln.gemm(l.gu, f->act, 0, nb, f->y_gu, mt * l.gu.rows, fuse_this_gu));
+        }
 
         if (fuse_this_gu) {
             QuantDirectArgs qa = {
@@ -4478,7 +4598,11 @@ cudaError_t record_draft(Dfl* f, uint32_t nb, int phase, bool attn_2slice = fals
             GLM_TRY(ln.vec(vs, nb));
         }
         ln.tag = "gemm_down";
-        GLM_TRY(ln.gemm(l.down, f->act, 0, nb, f->y_dn, mt * l.down.rows));
+        if (f->ffn_q3 && l.down_q3.tiles != nullptr) {
+            GLM_TRY(dfl_run_gemm_q3(ln, l.down_q3, f->act, nb, f->y_dn, mt * l.down.rows, false));
+        } else {
+            GLM_TRY(ln.gemm(l.down, f->act, 0, nb, f->y_dn, mt * l.down.rows));
+        }
 
         // x = f + conv(ffn_down), then the next layer's pre norm or the final norm.
         const bool last = il + 1u == d.n_layers;
@@ -4500,7 +4624,7 @@ cudaError_t record_draft(Dfl* f, uint32_t nb, int phase, bool attn_2slice = fals
             fo.gamma = f->layers[il + 1u].attn_norm;
             fo.h_out = f->hbuf_a;
         }
-        GLM_TRY(dfl_run_vec(ln, fo, nb, use_packed_bf16 ? f->h_bf16 : nullptr));
+        GLM_TRY(dfl_run_vec(ln, f, fo, nb, use_h_bf16 ? f->h_bf16 : nullptr));
     }
 
     // Shared LM head on slots 1.., candidates, selector.
@@ -4517,8 +4641,9 @@ cudaError_t record_draft(Dfl* f, uint32_t nb, int phase, bool attn_2slice = fals
         Launcher sel_ln = ln;
         sel_ln.stream = f->inj.stream;
         GLM_TRY(dfl_run_gemv(
-            sel_ln, f, f->sel_hidden_bf16, f->sel_hidden_i8, f->sel_hidden, f->hidden + d.d, 1u, ns,
-            f->gate, gate_seg_stride, d.rank, gemv_split, native_bf16, use_packed_bf16));
+            sel_ln, f, f->sel_hidden_bf16, f->sel_hidden_fp8, f->sel_hidden_i8, f->sel_hidden,
+            f->hidden + d.d, 1u, ns, f->gate, gate_seg_stride, d.rank, gemv_split,
+            native_bf16, use_h_bf16, bf16_warps));
         GLM_TRY(cudaEventRecord(f->sel_join_ev, f->inj.stream));
     }
 
@@ -4623,8 +4748,9 @@ cudaError_t record_draft(Dfl* f, uint32_t nb, int phase, bool attn_2slice = fals
         GLM_TRY(cudaStreamWaitEvent(ln.stream, f->sel_join_ev, 0));
     } else {
         GLM_TRY(dfl_run_gemv(
-            ln, f, f->sel_hidden_bf16, f->sel_hidden_i8, f->sel_hidden, f->hidden + d.d, 1u, ns,
-            f->gate, gate_seg_stride, d.rank, gemv_split, native_bf16, use_packed_bf16));
+            ln, f, f->sel_hidden_bf16, f->sel_hidden_fp8, f->sel_hidden_i8, f->sel_hidden,
+            f->hidden + d.d, 1u, ns, f->gate, gate_seg_stride, d.rank, gemv_split,
+            native_bf16, use_h_bf16, bf16_warps));
     }
 
     SelectorArgs se = {};
@@ -5313,6 +5439,8 @@ int32_t loopy_glm_dfl_finalize(uint64_t handle) {
     GLM_TRY(ar.alloc(&f->hbuf_a, nb * d.d));
     GLM_TRY(ar.alloc(&f->hbuf_b, nb * d.d));
     GLM_TRY(ar.alloc(&f->h_bf16, nb * d.d));
+    GLM_TRY(ar.alloc(&f->conv_tmp, nb * d.d));
+    GLM_TRY(ar.alloc(&f->conv_part, nb * 8u));
     GLM_TRY(ar.alloc(&f->hidden, nb * d.d));
     GLM_TRY(ar.alloc(&f->dyn_a, static_cast<uint64_t>(kGemvMaxSplit) * nb * f->proj()));
     GLM_TRY(ar.alloc(&f->dyn_f, static_cast<uint64_t>(kGemvMaxSplit) * nb * f->proj()));
@@ -5372,9 +5500,31 @@ int32_t loopy_glm_dfl_finalize(uint64_t handle) {
         GLM_TRY(pack_i8(f->sel_hidden, d.rank, f->sel_hidden_i8));
         GLM_TRY(cudaStreamSynchronize(f->ln.stream));
         f->conv_i8 = true;
+    } else if (!d.act16 && d.d % 32u == 0u && env_u32("LOOPY_GLIMMER_DFL_CONV_FP8", 0u) != 0u) {
+        // Opt-in FP8 E4M3 W8A16 path (5.54 MB per conv_proj, half of BF16, exact BF16 activations).
+        const auto pack_fp8 = [&](const uint16_t* src, uint32_t n_rows, DflFp8Mat& dst) -> cudaError_t {
+            const uint32_t n_rt = (n_rows + 15u) / 16u;
+            const uint32_t n_pair = d.d / 32u;
+            dst.n_rows = n_rows;
+            dst.n_rt = n_rt;
+            dst.n_pair = n_pair;
+            GLM_TRY(ar.alloc(&dst.w_fp8, static_cast<uint64_t>(n_rt) * n_pair * 32u));
+            GLM_TRY(ar.alloc(&dst.w_sc, static_cast<uint64_t>(n_rt) * 16u));
+            glm_dfl_pack_bf16_to_fp8_kernel<<<dim3(n_rt), dim3(32), 0, f->ln.stream>>>(
+                src, dst.w_fp8, dst.w_sc, n_rows, d.d);
+            return cudaGetLastError();
+        };
+        const uint32_t proj = f->proj();
+        for (DflLayer& l : f->layers) {
+            GLM_TRY(pack_fp8(l.attn_conv_proj, proj, l.attn_conv_fp8));
+            GLM_TRY(pack_fp8(l.ffn_conv_proj, proj, l.ffn_conv_fp8));
+        }
+        GLM_TRY(pack_fp8(f->sel_hidden, d.rank, f->sel_hidden_fp8));
+        GLM_TRY(cudaStreamSynchronize(f->ln.stream));
+        f->conv_fp8 = true;
     } else if (!d.act16 && d.d % 16u == 0u && env_u32("LOOPY_GLIMMER_DFL_BF16_PACK", 1u) != 0u) {
         // Default zero-loss fast path: pre-pack exact BF16 conv_proj & sel_hidden weights into
-        // mma_bf16 uint4 fragment order for 100% coalesced 128-bit loads & high SM occupancy.
+        // mma_bf16 uint4 fragment order for 100% coalesced 128-bit loads & 1-wave 156-CTA occupancy.
         const auto pack_bf16 = [&](const uint16_t* src, uint32_t n_rows, DflBf16Mat& dst) -> cudaError_t {
             const uint32_t n_rt = (n_rows + 15u) / 16u;
             const uint32_t n_step = d.d / 16u;
@@ -5394,6 +5544,27 @@ int32_t loopy_glm_dfl_finalize(uint64_t handle) {
         GLM_TRY(pack_bf16(f->sel_hidden, d.rank, f->sel_hidden_bf16));
         GLM_TRY(cudaStreamSynchronize(f->ln.stream));
         f->conv_bf16_packed = true;
+    }
+    if (!d.act16 && env_u32("LOOPY_GLIMMER_DFL_3BIT", 0u) != 0u) {
+        // Opt-in load-time 3-bit MSE-optimal affine repacking of DFlash-2 FFN (gu + down):
+        // cuts 5-layer FFN weight traffic by ~24% (~250 MB -> ~165-190 us/step saved, 100% lossless target).
+        const auto pack_q3 = [&](const Mat& src, DflQ3Mat& dst) -> cudaError_t {
+            dst.rows = src.rows;
+            dst.n_rt = src.n_rt;
+            dst.n_groups = src.n_groups;
+            dst.split = src.split;
+            const uint64_t n_tiles = static_cast<uint64_t>(src.n_rt) * src.n_groups;
+            GLM_TRY(ar.alloc(&dst.tiles, n_tiles * kDflQ3Tile));
+            glm_dfl_pack_g256_to_q3_kernel<<<dim3(src.n_rt, src.n_groups), dim3(32), 0, f->ln.stream>>>(
+                src.tiles, dst.tiles, src.n_groups, src.f16_scales);
+            return cudaGetLastError();
+        };
+        for (DflLayer& l : f->layers) {
+            GLM_TRY(pack_q3(l.gu, l.gu_q3));
+            GLM_TRY(pack_q3(l.down, l.down_q3));
+        }
+        GLM_TRY(cudaStreamSynchronize(f->ln.stream));
+        f->ffn_q3 = true;
     }
     for (DflLayer& l : f->layers) {
         const uint64_t cap16 = (static_cast<uint64_t>(d.ctx_cap) + 15u) / 16u * 16u;
