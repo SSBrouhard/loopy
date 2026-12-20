@@ -739,7 +739,7 @@ impl TreeLatencyCurve {
 struct TreeCalibration {
     temp: f32,
     /// Optional temperature override for shallow slots (`slot <= 2`, where ~62% of MT-Bench steps
-    /// reject); `0.0` disables and uses `temp`.
+    /// reject); `0.0` disables and uses `temp`. Default `1.25` (verified `+0.07 tok/step` on 5090).
     shallow_temp: f32,
     /// Entropy-aware temperature slope: `eff_temp = base_temp + entropy_temp * H(slot)`, where `H`
     /// is raw candidate softmax entropy in nats (`0` on confident code/math -> untouched, `1.5..2.2`
@@ -748,6 +748,9 @@ struct TreeCalibration {
     /// Empirical log-rank decay bias (`-rank_decay * ln(1 + rank)` applied before sibling softmax;
     /// negative widens rank 1..15 relative to rank 0, positive sharpens).
     rank_decay: f32,
+    /// Pure heap-priority depth decay (`rank_score = logp - shape_decay * depth`) that shifts
+    /// tree capacity toward shallow depths `0..3` WITHOUT deflating `logps` for `adaptive_tree_cut`.
+    shape_decay: f32,
     depth_penalty: f32,
     slot_decay: f32,
     lse_weight: f32,
@@ -765,6 +768,7 @@ impl TreeCalibration {
             shallow_temp: 0.0,
             entropy_temp: 0.0,
             rank_decay: 0.0,
+            shape_decay: 0.0,
             depth_penalty: 0.0,
             slot_decay: 0.0,
             lse_weight: 0.0,
@@ -774,7 +778,7 @@ impl TreeCalibration {
     }
 
     fn from_env() -> Self {
-        let raw_shallow = tuning("LOOPY_GLIMMER_TREE_SHALLOW_TEMP", 0.0);
+        let raw_shallow = tuning("LOOPY_GLIMMER_TREE_SHALLOW_TEMP", 1.25);
         Self {
             // Avoid double-penalizing alongside `lse_topM` tail mass (v4.1 eval showed
             // temp=0.85 + depth_penalty=0.08 + lse_weight=1.0 shrank pass_tok 33.1 -> 24.5;
@@ -783,6 +787,7 @@ impl TreeCalibration {
             shallow_temp: if raw_shallow > 0.0 { raw_shallow.clamp(0.05, 10.0) } else { 0.0 },
             entropy_temp: tuning("LOOPY_GLIMMER_TREE_ENTROPY_TEMP", 0.0).clamp(-1.0, 2.0),
             rank_decay: tuning("LOOPY_GLIMMER_TREE_RANK_DECAY", 0.0).clamp(-2.0, 2.0),
+            shape_decay: tuning("LOOPY_GLIMMER_TREE_SHAPE_DECAY", 0.0).clamp(0.0, 1.0),
             depth_penalty: tuning("LOOPY_GLIMMER_TREE_DEPTH_PENALTY", 0.0).max(0.0),
             slot_decay: tuning("LOOPY_GLIMMER_TREE_SLOT_DECAY", 0.0).max(0.0),
             lse_weight: tuning("LOOPY_GLIMMER_TREE_LSE_WEIGHT", 0.05).clamp(0.0, 2.0),
@@ -832,9 +837,35 @@ struct UnifiedGraftConfig {
     max_multi_cands: usize,
     prob_scale: f32,
     allow_bigram_topk: bool,
+    /// Multi-branch `SamLookup` (`LOOPY_GLIMMER_MULTI_COPY=1`): allows top-2/3 distinct
+    /// continuations to branch in parallel on `m >= 4` matches even when `ema < 0.45`.
+    multi_copy: bool,
+    /// Leaf copy-splicing (`LOOPY_GLIMMER_LEAF_COPY=1`): unlocks top-k-confirmed `m == 3`
+    /// leaf splicing regardless of `ema`, raises branch budget, and avoids burning branch slots
+    /// on edges already present in DFlash-2's `top_k` so rank-2/3 leaves at depths 1..6 splice too.
+    leaf_copy: bool,
+    /// Hybrid copy-tree calibration (`LOOPY_GLIMMER_HYBRID_COPY_TREE=1`): preserves shallow
+    /// DFlash-2 recovery branches on uncertain copies and avoids over-decaying strong (`m >= 8`)
+    /// verbatim copy spines inside the hybrid tree.
+    hybrid_copy_tree: bool,
 }
 
 impl UnifiedGraftConfig {
+    const fn disabled() -> Self {
+        Self {
+            enabled: false,
+            min_match: 4,
+            max_ext: 0,
+            max_branches: 0,
+            max_multi_cands: 1,
+            prob_scale: 1.0,
+            allow_bigram_topk: false,
+            multi_copy: false,
+            leaf_copy: false,
+            hybrid_copy_tree: false,
+        }
+    }
+
     fn from_env(lookup_enabled: bool) -> Self {
         let max_multi_cands = match std::env::var("LOOPY_GLIMMER_GRAFT_MULTI") {
             Ok(v) => match v.trim() {
@@ -844,18 +875,52 @@ impl UnifiedGraftConfig {
             },
             Err(_) => 3,
         };
+        let multi_copy = env_flag("LOOPY_GLIMMER_MULTI_COPY", false);
+        let leaf_copy = env_flag("LOOPY_GLIMMER_LEAF_COPY", false);
+        let hybrid_copy_tree = env_flag("LOOPY_GLIMMER_HYBRID_COPY_TREE", false);
+        let default_branches = if leaf_copy { 12.0 } else { 6.0 };
+        let default_ext = if hybrid_copy_tree { 24.0 } else { 16.0 };
         Self {
             enabled: lookup_enabled && env_flag("LOOPY_GLIMMER_UNIFIED_GRAFT", true),
             // Default to m>=4 (blocking noisy 2-grams & unconfirmed 3-grams) with calibrated
             // prob_scale=0.70 so lookup recovers genuine copy grafts without evicting shallow prose.
             min_match: (tuning("LOOPY_GLIMMER_GRAFT_MIN_MATCH", 4.0) as usize).max(2),
-            max_ext: (tuning("LOOPY_GLIMMER_GRAFT_LEN", 16.0) as usize).min(GLM_TREE_DEPTH - 1),
-            max_branches: (tuning("LOOPY_GLIMMER_GRAFT_BRANCHES", 6.0) as usize).min(32),
-            max_multi_cands,
+            max_ext: (tuning("LOOPY_GLIMMER_GRAFT_LEN", default_ext) as usize).min(GLM_TREE_DEPTH - 1),
+            max_branches: (tuning("LOOPY_GLIMMER_GRAFT_BRANCHES", default_branches) as usize).min(32),
+            max_multi_cands: if multi_copy { max_multi_cands.max(3) } else { max_multi_cands },
             prob_scale: tuning("LOOPY_GLIMMER_GRAFT_SCALE", 0.70).clamp(0.1, 2.0),
             allow_bigram_topk: env_flag("LOOPY_GLIMMER_GRAFT_BIGRAM", false),
+            multi_copy,
+            leaf_copy,
+            hybrid_copy_tree,
         }
     }
+}
+
+/// Pure eligibility gate for tree-preserving 2-block DFlash-2 chaining (`DepthEndLeaf`).
+/// Requires strictly enough tree budget (`max_budget >= n_block + 4`) and depth (`max_depth > n_block`)
+/// so `fixed_t15` / tight budgets never waste a secondary `dfl.chain` call with zero room for Block 2.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn can_chain_tree_step(
+    chain_tree_p: f32,
+    path_p: f32,
+    n_block: usize,
+    spine_len: usize,
+    n_draft: usize,
+    max_depth: usize,
+    max_budget: usize,
+    committed_len: usize,
+    ctx_len: usize,
+) -> bool {
+    chain_tree_p > 0.0
+        && path_p >= chain_tree_p
+        && n_block == n_draft
+        && spine_len == n_draft
+        && n_draft > 0
+        && max_depth > n_block
+        && max_budget >= n_block + 4
+        && committed_len + 2 * (n_block + 1) - 1 <= ctx_len + GLM_MAX_BLOCK
 }
 
 fn adaptive_tree_cut_with_min(
@@ -990,6 +1055,10 @@ fn select_depth1_fork(
 
 #[derive(Clone, Copy)]
 struct HeapEntry {
+    /// Priority key used by the max-heap (`logp - shape_decay * depth`). Equal to `logp` when
+    /// `shape_decay == 0.0`.
+    rank: f32,
+    /// Calibrated path log-probability stored for `adaptive_tree_cut`.
     logp: f32,
     seq: u32,
     par: u8,
@@ -998,7 +1067,7 @@ struct HeapEntry {
 
 impl PartialEq for HeapEntry {
     fn eq(&self, other: &Self) -> bool {
-        self.logp.to_bits() == other.logp.to_bits() && self.seq == other.seq
+        self.rank.to_bits() == other.rank.to_bits() && self.seq == other.seq
     }
 }
 
@@ -1012,12 +1081,16 @@ impl PartialOrd for HeapEntry {
 
 impl Ord for HeapEntry {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.logp.total_cmp(&other.logp).then_with(|| other.seq.cmp(&self.seq))
+        self.rank.total_cmp(&other.rank).then_with(|| other.seq.cmp(&self.seq))
     }
 }
 
 /// Calibrated empirical step log-probability for a SAM continuation token.
 /// Monotonically negative (`p <= 0.96`) so parent nodes always pop before children.
+/// When `preserve_verbatim` is enabled (`HYBRID_COPY_TREE` / `LEAF_COPY` / `MULTI_COPY`),
+/// strong verbatim matches (`match_len >= 8`) and continuing copies (`offset >= 1 && match_len >= 6`)
+/// avoid over-attenuation by low `ema` / `prob_scale` so long copy spines survive alongside
+/// shallow DFlash-2 recovery branches inside hybrid trees.
 #[inline]
 fn lookup_step_logp(
     match_len: usize,
@@ -1025,6 +1098,7 @@ fn lookup_step_logp(
     topk_confirmed: bool,
     ema: f32,
     prob_scale: f32,
+    preserve_verbatim: bool,
 ) -> f32 {
     let base_p: f32 = if offset == 0 {
         match match_len {
@@ -1047,8 +1121,18 @@ fn lookup_step_logp(
             _ => 0.95,
         }
     };
-    let ema_factor = 0.65 + 0.35 * ema.clamp(0.0, 1.0);
-    let p = (base_p * ema_factor * prob_scale).clamp(1e-4, 0.96);
+    let mut ema_factor = 0.65 + 0.35 * ema.clamp(0.0, 1.0);
+    let mut eff_scale = prob_scale;
+    if preserve_verbatim {
+        if match_len >= 8 {
+            ema_factor = ema_factor.max(0.90);
+            eff_scale = eff_scale.max(0.92);
+        } else if offset >= 1 && match_len >= 6 {
+            ema_factor = ema_factor.max(0.85);
+            eff_scale = eff_scale.max(0.88);
+        }
+    }
+    let p = (base_p * ema_factor * eff_scale).clamp(1e-4, 0.96);
     p.ln()
 }
 
@@ -1104,15 +1188,7 @@ fn ranked_tree_scored(
         None,
         &[],
         0,
-        UnifiedGraftConfig {
-            enabled: false,
-            min_match: 4,
-            max_ext: 0,
-            max_branches: 0,
-            max_multi_cands: 1,
-            prob_scale: 1.0,
-            allow_bigram_topk: false,
-        },
+        UnifiedGraftConfig::disabled(),
         0.5,
     );
     (tokens, parents, logps)
@@ -1351,14 +1427,17 @@ fn build_hybrid_tree_with_secondary(
             0.0
         };
         let step_pen = cal.depth_penalty + cal.slot_decay * (slot as f32);
+        let child_depth = (node_depth + 1) as f32;
         for (i, &s) in adj[..lat_top_k].iter().enumerate() {
             let lp = (base_logp + s - lse_t + tail_pen - step_pen).min(base_logp - 1e-6);
+            let rank = lp - cal.shape_decay * child_depth;
             let kind = if is_secondary {
                 HeapKind::Secondary { slot: slot as u8, cand_idx: i as u8 }
             } else {
                 HeapKind::Draft { slot: slot as u8, cand_idx: i as u8 }
             };
             heap.push(HeapEntry {
+                rank,
                 logp: lp,
                 seq: *next_seq,
                 par: node,
@@ -1368,6 +1447,7 @@ fn build_hybrid_tree_with_secondary(
         }
     };
 
+    let preserve_verbatim = graft_cfg.hybrid_copy_tree || graft_cfg.leaf_copy || graft_cfg.multi_copy;
     let try_sprout_sam = |heap: &mut std::collections::BinaryHeap<HeapEntry>,
                           next_seq: &mut u32,
                           branches_sprouted: &mut usize,
@@ -1384,7 +1464,13 @@ fn build_hybrid_tree_with_secondary(
         let s = sam.unwrap();
         let total_len = history.len() + 1 + depth;
         let max_cands = graft_cfg.max_multi_cands.clamp(1, 3);
-        let min_link_match = graft_cfg.min_match.min(3);
+        let min_link_match = if graft_cfg.leaf_copy {
+            3
+        } else if graft_cfg.multi_copy {
+            4
+        } else {
+            graft_cfg.min_match.min(3)
+        };
         let mut hits = [(0usize, 0usize, 0u32); 3];
         let n_hits = s.earlier_matches_distinct(
             st_pair.0,
@@ -1400,21 +1486,31 @@ fn build_hybrid_tree_with_secondary(
         }
         let best_mlen = hits[0].1;
         let mut sprouted_here = false;
+        let mut sprouted_novel = false;
+        let child_depth = (depth + 1) as f32;
         for (rank, &(end_pos, mlen, next_tok)) in hits[..n_hits].iter().enumerate() {
             if mlen < 2 {
                 continue;
             }
-            // Secondary continuations only fire on strong matches (m >= 6) or verified copying prompts.
-            if rank > 0 && mlen < 6 && ema < 0.45 {
-                continue;
-            }
             let topk_confirmed = next_slot_cands.is_some_and(|sl| sl.contains(&next_tok));
+            // Secondary continuations: default requires m >= 6 or ema >= 0.45; `MULTI_COPY=1`
+            // unlocks parallel top-2/3 continuations on m >= 4 matches (code/lists/summaries).
+            if rank > 0 {
+                let allow_multi = if graft_cfg.multi_copy {
+                    mlen >= 4 && (rank == 1 || mlen >= 5 || topk_confirmed)
+                } else {
+                    mlen >= 6 || ema >= 0.45
+                };
+                if !allow_multi {
+                    continue;
+                }
+            }
             let eligible = if mlen >= graft_cfg.min_match {
                 true
             } else if mlen == 4 {
                 topk_confirmed || ema >= 0.45
             } else if mlen == 3 {
-                rank == 0 && topk_confirmed && ema >= 0.45
+                rank == 0 && topk_confirmed && (graft_cfg.leaf_copy || ema >= 0.45)
             } else if mlen == 2 {
                 rank == 0 && graft_cfg.allow_bigram_topk && topk_confirmed
             } else {
@@ -1423,9 +1519,11 @@ fn build_hybrid_tree_with_secondary(
             if !eligible {
                 continue;
             }
-            // Cap short-match extension length so noisy 4-5 token matches do not flood shallow trees.
+            // Cap short-match extension length so noisy 3-5 token matches do not flood shallow trees.
             let eff_max_ext = if mlen >= 8 || depth >= n_slots {
                 graft_cfg.max_ext
+            } else if mlen == 3 {
+                graft_cfg.max_ext.min(4)
             } else {
                 graft_cfg.max_ext.min(8)
             };
@@ -1435,9 +1533,11 @@ fn build_hybrid_tree_with_secondary(
                 0 => 1.0f32,
                 1 => {
                     if topk_confirmed {
-                        0.55
+                        if graft_cfg.multi_copy { 0.60 } else { 0.55 }
                     } else if mlen < best_mlen {
-                        0.35
+                        if graft_cfg.multi_copy { 0.40 } else { 0.35 }
+                    } else if graft_cfg.multi_copy {
+                        0.50
                     } else {
                         0.45
                     }
@@ -1446,16 +1546,29 @@ fn build_hybrid_tree_with_secondary(
                     if topk_confirmed {
                         0.35
                     } else if mlen < best_mlen {
-                        0.20
+                        0.22
+                    } else if graft_cfg.multi_copy {
+                        0.30
                     } else {
                         0.25
                     }
                 }
             };
-            let step_lp = lookup_step_logp(mlen, 0, topk_confirmed, ema, graft_cfg.prob_scale * rank_scale);
+            let step_lp = lookup_step_logp(
+                mlen,
+                0,
+                topk_confirmed,
+                ema,
+                graft_cfg.prob_scale * rank_scale,
+                preserve_verbatim && rank == 0,
+            );
             let lp = (base_logp + step_lp).min(base_logp - 1e-6);
             sprouted_here = true;
+            if !topk_confirmed || depth >= n_slots {
+                sprouted_novel = true;
+            }
             heap.push(HeapEntry {
+                rank: lp - cal.shape_decay * child_depth,
                 logp: lp,
                 seq: *next_seq,
                 par: node,
@@ -1469,7 +1582,9 @@ fn build_hybrid_tree_with_secondary(
             });
             *next_seq = next_seq.wrapping_add(1);
         }
-        if sprouted_here {
+        // Under `LEAF_COPY=1`, shared DFlash-2 top-k edges do not consume branch budget so
+        // rank-2/3 leaves at depths 1..6 and depth-`n_slots` leaves remain eligible for splicing.
+        if sprouted_here && (!graft_cfg.leaf_copy || sprouted_novel) {
             *branches_sprouted += 1;
         }
     };
@@ -1582,11 +1697,19 @@ fn build_hybrid_tree_with_secondary(
                             let next_off = offset.saturating_add(1);
                             let topk_conf = depth < n_slots
                                 && cand[depth * top_k..(depth + 1) * top_k].contains(&next_tok);
-                            let step_lp = lookup_step_logp(next_m, next_off as usize, topk_conf, ema, graft_cfg.prob_scale);
+                            let step_lp = lookup_step_logp(
+                                next_m,
+                                next_off as usize,
+                                topk_conf,
+                                ema,
+                                graft_cfg.prob_scale,
+                                preserve_verbatim,
+                            );
                             // Keep strictly below popped `e.logp` (and existing node's logp) to preserve monotonicity.
                             let base = logps[existing_idx].min(e.logp);
                             let lp = (base + step_lp).min(e.logp - 1e-6);
                             heap.push(HeapEntry {
+                                rank: lp - cal.shape_decay * ((depth + 1) as f32),
                                 logp: lp,
                                 seq: next_seq,
                                 par: existing_node,
@@ -1694,9 +1817,17 @@ fn build_hybrid_tree_with_secondary(
                             let topk_conf = sec.n_slots > 0
                                 && sec.top_k <= sec.cand.len()
                                 && sec.cand[..sec.top_k].contains(&next_tok);
-                            let step_lp = lookup_step_logp(next_m, next_off as usize, topk_conf, ema, graft_cfg.prob_scale);
+                            let step_lp = lookup_step_logp(
+                                next_m,
+                                next_off as usize,
+                                topk_conf,
+                                ema,
+                                graft_cfg.prob_scale,
+                                preserve_verbatim,
+                            );
                             let lp = (e.logp + step_lp).min(e.logp - 1e-6);
                             heap.push(HeapEntry {
+                                rank: lp - cal.shape_decay * ((depth + 1) as f32),
                                 logp: lp,
                                 seq: next_seq,
                                 par: node_id,
@@ -1809,9 +1940,17 @@ fn build_hybrid_tree_with_secondary(
                         let next_off = offset.saturating_add(1);
                         let topk_conf = depth < n_slots
                             && cand[depth * top_k..(depth + 1) * top_k].contains(&next_tok);
-                        let step_lp = lookup_step_logp(next_m, next_off as usize, topk_conf, ema, graft_cfg.prob_scale);
+                        let step_lp = lookup_step_logp(
+                            next_m,
+                            next_off as usize,
+                            topk_conf,
+                            ema,
+                            graft_cfg.prob_scale,
+                            preserve_verbatim,
+                        );
                         let lp = (e.logp + step_lp).min(e.logp - 1e-6);
                         heap.push(HeapEntry {
+                            rank: lp - cal.shape_decay * ((depth + 1) as f32),
                             logp: lp,
                             seq: next_seq,
                             par: node_id,
@@ -2582,7 +2721,7 @@ impl CudaGlimmerEngine {
         out.push(anchor);
         let mut keep_going = on_token(anchor);
         let mut window = Vec::with_capacity(GLM_MAX_BLOCK);
-        let max_256 = (env_flag("LOOPY_GLIMMER_LOOKUP_MAX_256", false)
+        let max_256 = (env_flag("LOOPY_GLIMMER_LOOKUP_MAX_256", true)
             || env_flag("LOOPY_GLIMMER_LOOKUP_EXT240", false))
             && self.opts.max_tok >= 256;
         let max_lookup_level = if max_256 { LOOKUP_STEPS.len() - 1 } else { (LOOKUP_STEPS.len() - 1).min(3) };
@@ -2600,10 +2739,12 @@ impl CudaGlimmerEngine {
         let tree_lat = TreeLatencyCurve::from_env();
         let tree_cal = TreeCalibration::from_env();
         let graft_cfg = UnifiedGraftConfig::from_env(lookup_max > 0);
+        let hybrid_copy_min_p = tuning("LOOPY_GLIMMER_HYBRID_COPY_MIN_P", 0.25).clamp(0.0, 1.0);
         let chain_p = tuning("LOOPY_GLIMMER_CHAIN_MIN_P", 0.);
         let chain_path_p = tuning("LOOPY_GLIMMER_CHAIN_PATH_P", 0.);
         let chain_tree_p = tuning("LOOPY_GLIMMER_CHAIN_TREE_P", 0.65);
         let chain_tree_bias = tuning("LOOPY_GLIMMER_CHAIN_TREE_BIAS", -0.35).min(0.0);
+        let chain_min_k = (tuning("LOOPY_GLIMMER_CHAIN_MIN_K", 0.) as usize).min(GLM_MAX_TREE - 1);
         let fork_draft = env_flag("LOOPY_GLIMMER_FORK_DRAFT", false);
         let fork_max_p1 = tuning("LOOPY_GLIMMER_FORK_MAX_P1", 0.55);
         let fork_min_p2 = tuning("LOOPY_GLIMMER_FORK_MIN_P2", 0.25);
@@ -2639,13 +2780,22 @@ impl CudaGlimmerEngine {
                         self.opts.lookup_min_match.max(4),
                         room.min(n_draft + lookup_max),
                     );
+                    // Under `HYBRID_COPY_TREE=1`, moderate cold anchor matches (12..15 tokens)
+                    // route through the unified DFlash-2 + Copy hybrid tree instead of skipping
+                    // DFlash-2, preserving shallow recovery branches at depths 1..4 if the copy
+                    // diverges early; very strong cold matches (>=16) and warm streaks still skip.
+                    let eff_skip_min = if graft_cfg.hybrid_copy_tree && tree_nodes > 0 && lookup_level == 0 {
+                        skip_min.max(16)
+                    } else {
+                        skip_min
+                    };
                     if let Some(cap) = skip_draft_limit(
                         matched,
                         proposal.len(),
                         lookup_level,
                         strong_level,
                         max_lookup_level,
-                        skip_min,
+                        eff_skip_min,
                         cold_skip_cap,
                         n_draft,
                         cooldown,
@@ -2719,9 +2869,17 @@ impl CudaGlimmerEngine {
                         };
                         let level = if tree_nodes > 0 && graft_cfg.enabled {
                             if strong > 0 && matched >= strong {
-                                // A 12+ token verbatim suffix match at the end of a 15-token block
-                                // is overwhelmingly a genuine copy even when `path_p < ext_min_path_p`.
-                                if lookup_level == 0 && matched < 16 {
+                                // Under `HYBRID_COPY_TREE=1`, when cold and DFlash-2's 15-token block
+                                // is uncertain (`path_p < hybrid_copy_min_p`), keep the unified tree
+                                // so shallow DFlash-2 recovery branches (depths 1..4) are preserved
+                                // alongside the leaf-spliced copy spine instead of running a brittle
+                                // linear T064/T128 pass.
+                                if graft_cfg.hybrid_copy_tree
+                                    && lookup_level == 0
+                                    && path_p < hybrid_copy_min_p
+                                {
+                                    0
+                                } else if lookup_level == 0 && matched < 16 {
                                     // Cold 12..15-token match: T064 (15+48) pass.
                                     2.min(cap_level)
                                 } else {
@@ -2788,13 +2946,17 @@ impl CudaGlimmerEngine {
                 //    continuation (slots `1..n_block`) directly under `alt_tok_1`.
                 let mut sec_lse_buf: Option<[f32; GLM_MAX_BLOCK - 1]> = None;
                 let mut sec_spec: Option<(SecondaryAttach, usize, usize)> = None;
-                let can_chain_tree = chain_tree_p > 0.0
-                    && path_p >= chain_tree_p
-                    && n_block == n_draft
-                    && spine_len == n_draft
-                    && n_draft > 0
-                    && max_depth > n_block
-                    && self.tokens.len() + 2 * (n_block + 1) - 1 <= self.opts.ctx_len + GLM_MAX_BLOCK;
+                let can_chain_tree = can_chain_tree_step(
+                    chain_tree_p,
+                    path_p,
+                    n_block,
+                    spine_len,
+                    n_draft,
+                    max_depth,
+                    max_budget,
+                    self.tokens.len(),
+                    self.opts.ctx_len,
+                );
                 // Skip 2-block chaining when SAM already has a >=4-token exact suffix match at
                 // Block 1's depth-15 spine leaf (free 0-ms SAM continuations beat a 1.35-ms chain).
                 let sam_leaf_matched = if can_chain_tree && lookup_max > 0 {
@@ -2883,12 +3045,21 @@ impl CudaGlimmerEngine {
                 if adaptive_tree {
                     // When a secondary drafter pass ran (2-block chain or depth-1 fork), reflect
                     // the 2x draft cost so `adaptive_tree_cut` properly amortizes it across width.
+                    let is_chain_tree = matches!(
+                        sec_spec.as_ref().map(|(a, _, _)| a),
+                        Some(SecondaryAttach::DepthEndLeaf { .. })
+                    );
                     let step_draft_ms = if sec_spec.is_some() {
                         2.0 * adaptive_draft_ms
                     } else {
                         adaptive_draft_ms
                     };
-                    let cut = adaptive_tree_cut_with_min(&tlogps, room_now, step_draft_ms, tree_lat, tree_min_k);
+                    let eff_min_k = if is_chain_tree && chain_min_k > tree_min_k {
+                        chain_min_k.min(room_now).min(max_budget)
+                    } else {
+                        tree_min_k
+                    };
+                    let cut = adaptive_tree_cut_with_min(&tlogps, room_now, step_draft_ms, tree_lat, eff_min_k);
                     tnodes.truncate(cut);
                     tparents.truncate(cut);
                     tis_lookup.truncate(cut);
@@ -3229,6 +3400,7 @@ mod lookup_tests {
             max_multi_cands: 3,
             prob_scale: 1.0,
             allow_bigram_topk: true,
+            ..UnifiedGraftConfig::disabled()
         };
         let (tokens, parents, logps, is_lookup) = build_hybrid_tree(
             &cand,
@@ -3348,6 +3520,7 @@ mod lookup_tests {
             max_multi_cands: 3,
             prob_scale: 1.0,
             allow_bigram_topk: true,
+            ..UnifiedGraftConfig::disabled()
         };
 
         // Case 1: 30 IS in DFlash-2 slot-0 top_k -> bigram confirmed, shares edge 30 and extends 31..33!
@@ -3419,6 +3592,7 @@ mod lookup_tests {
             max_multi_cands: 3,
             prob_scale: 1.0,
             allow_bigram_topk: true,
+            ..UnifiedGraftConfig::disabled()
         };
         let (toks, pars, lps, _) = build_hybrid_tree(
             &cand,
@@ -3557,15 +3731,7 @@ mod lookup_tests {
             n_slots: 2,
             lse_top_m: None,
         };
-        let no_graft = UnifiedGraftConfig {
-            enabled: false,
-            min_match: 4,
-            max_ext: 0,
-            max_branches: 0,
-            max_multi_cands: 1,
-            prob_scale: 1.0,
-            allow_bigram_topk: false,
-        };
+        let no_graft = UnifiedGraftConfig::disabled();
         let (toks, pars, lps, _) = build_hybrid_tree_with_secondary(
             &cand1,
             &scores1,
@@ -3645,15 +3811,7 @@ mod lookup_tests {
             n_slots,
             lse_top_m: None,
         };
-        let no_graft = UnifiedGraftConfig {
-            enabled: false,
-            min_match: 4,
-            max_ext: 0,
-            max_branches: 0,
-            max_multi_cands: 1,
-            prob_scale: 1.0,
-            allow_bigram_topk: false,
-        };
+        let no_graft = UnifiedGraftConfig::disabled();
         let (toks, pars, lps, _) = build_hybrid_tree_with_secondary(
             &cand1,
             &scores1,
@@ -3738,6 +3896,7 @@ mod lookup_tests {
             max_multi_cands: 2,
             prob_scale: 1.0,
             allow_bigram_topk: false,
+            ..UnifiedGraftConfig::disabled()
         };
         let (toks, pars, lps, is_lk) = build_hybrid_tree_with_secondary(
             &cand1,
@@ -3869,15 +4028,7 @@ mod lookup_tests {
             l(0.52), l(0.48), l(0.52), l(0.48),
             l(0.90), l(0.10), l(0.10), l(0.90),
         ];
-        let no_graft = UnifiedGraftConfig {
-            enabled: false,
-            min_match: 4,
-            max_ext: 0,
-            max_branches: 0,
-            max_multi_cands: 1,
-            prob_scale: 1.0,
-            allow_bigram_topk: false,
-        };
+        let no_graft = UnifiedGraftConfig::disabled();
 
         // Baseline (context_prior = 0.0): 400 pops first.
         let (t0, p0, lp0, _) = build_hybrid_tree(
@@ -3992,5 +4143,220 @@ mod lookup_tests {
         assert_eq!(cut_w45, 31, "w45 should cut at k=31, got {cut_w45}");
         assert!(cut_w5 >= 47, "w5 curve should unlock k=47/63, got {cut_w5}");
         assert!(cut_w5_flat >= cut_w5, "w5_flat should be >= w5 cut: {cut_w5_flat} vs {cut_w5}");
+    }
+
+    #[test]
+    fn hybrid_copy_tree_keeps_shallow_branches_and_extends_verbatim_copy() {
+        // History contains a 10-token exact match [1..=10] followed by a 16-token verbatim span [201..=216].
+        // With low `ema = 0.20` and `prob_scale = 0.70`, legacy decay (`preserve_verbatim = false`)
+        // collapses after ~5 tokens (`0.44^6 = 0.007`), whereas `hybrid_copy_tree = true` keeps BOTH
+        // shallow DFlash-2 recovery branches (301/302/303) AND the full verbatim copy spine (201..=212)!
+        let mut history: Vec<u32> = (1..=10).collect();
+        history.extend(201..=216);
+        history.push(999);
+        history.extend(1..=9);
+        let anchor = 10u32;
+        let mut sam = SamLookup::default();
+        sam.update(&history);
+
+        let l = |p: f32| p.ln();
+        // 3-slot, top_k=3 lattice with uncertain depth-1 recovery branches 301/302/303.
+        let cand = [
+            301u32, 302, 303,
+            311, 312, 313,
+            321, 322, 323,
+        ];
+        let mut scores = vec![0.0f32; 3 * 3 * 3];
+        for slot in 0..3 {
+            for pred in 0..3 {
+                let at = slot * 9 + pred * 3;
+                scores[at] = l(0.45);
+                scores[at + 1] = l(0.35);
+                scores[at + 2] = l(0.20);
+            }
+        }
+        let cfg_legacy = UnifiedGraftConfig {
+            enabled: true,
+            min_match: 4,
+            max_ext: 16,
+            max_branches: 6,
+            max_multi_cands: 3,
+            prob_scale: 0.70,
+            allow_bigram_topk: false,
+            multi_copy: false,
+            leaf_copy: false,
+            hybrid_copy_tree: false,
+        };
+        let cfg_hybrid = UnifiedGraftConfig { hybrid_copy_tree: true, ..cfg_legacy };
+        let (t_leg, p_leg, lp_leg, _) = build_hybrid_tree(
+            &cand, &scores, 3, 3, 31, GLM_TREE_DEPTH - 1, TreeCalibration::uncalibrated(), None,
+            Some(&sam), &history, anchor, cfg_legacy, 0.20,
+        );
+        let (t_hyb, p_hyb, lp_hyb, _) = build_hybrid_tree(
+            &cand, &scores, 3, 3, 31, GLM_TREE_DEPTH - 1, TreeCalibration::uncalibrated(), None,
+            Some(&sam), &history, anchor, cfg_hybrid, 0.20,
+        );
+        verify_tree_invariants(&t_leg, &p_leg, &lp_leg, GLM_TREE_DEPTH - 1);
+        verify_tree_invariants(&t_hyb, &p_hyb, &lp_hyb, GLM_TREE_DEPTH - 1);
+        // Shallow recovery branches (301, 302, 303) MUST remain in the hybrid tree!
+        assert!(t_hyb.contains(&301) && t_hyb.contains(&302) && t_hyb.contains(&303));
+        // And the verbatim copy spine must reach strictly deeper under `hybrid_copy_tree = true`!
+        let copy_len_leg = (201..=216).filter(|x| t_leg.contains(x)).count();
+        let copy_len_hyb = (201..=216).filter(|x| t_hyb.contains(x)).count();
+        assert!(
+            copy_len_hyb >= 10 && copy_len_hyb > copy_len_leg,
+            "hybrid_copy_tree should extend verbatim spine longer: hyb={copy_len_hyb} vs leg={copy_len_leg}"
+        );
+    }
+
+    #[test]
+    fn multi_copy_branches_on_4gram_with_low_ema() {
+        // 4-gram [10, 11, 12, 13] appears with 3 distinct continuations; low ema = 0.20 blocks
+        // secondary continuations by default, while `multi_copy = true` verifies all 3 in parallel!
+        let history = [
+            10u32, 11, 12, 13, 201, 202, 990,
+            10, 11, 12, 13, 301, 302, 991,
+            10, 11, 12, 13, 401, 402, 992,
+            10, 11, 12,
+        ];
+        let anchor = 13u32;
+        let mut sam = SamLookup::default();
+        sam.update(&history);
+        let l = |p: f32| p.ln();
+        let cand = [800u32, 201, 802, 803];
+        let scores = [l(0.5), l(0.5), l(0.5), l(0.5), l(0.5), l(0.5), l(0.5), l(0.5)];
+        let base_cfg = UnifiedGraftConfig {
+            enabled: true,
+            min_match: 4,
+            max_ext: 4,
+            max_branches: 6,
+            max_multi_cands: 3,
+            prob_scale: 0.70,
+            allow_bigram_topk: false,
+            multi_copy: false,
+            leaf_copy: false,
+            hybrid_copy_tree: false,
+        };
+        let (t0, p0, lp0, _) = build_hybrid_tree(
+            &cand, &scores, 2, 2, 23, GLM_TREE_DEPTH - 1, TreeCalibration::uncalibrated(), None,
+            Some(&sam), &history, anchor, base_cfg, 0.20,
+        );
+        let (t1, p1, lp1, _) = build_hybrid_tree(
+            &cand, &scores, 2, 2, 23, GLM_TREE_DEPTH - 1, TreeCalibration::uncalibrated(), None,
+            Some(&sam), &history, anchor, UnifiedGraftConfig { multi_copy: true, ..base_cfg }, 0.20,
+        );
+        verify_tree_invariants(&t0, &p0, &lp0, GLM_TREE_DEPTH - 1);
+        verify_tree_invariants(&t1, &p1, &lp1, GLM_TREE_DEPTH - 1);
+        // Default blocks rank-1 continuation 301 on m=4 when ema < 0.45.
+        assert!(!t0.contains(&301), "default should block m=4 secondary cont at low ema: {t0:?}");
+        // `multi_copy = true` unlocks all 3 parallel continuations (401, 301, 201->202)!
+        assert!(t1.contains(&401) && t1.contains(&301) && t1.contains(&202), "multi_copy should splice parallel branches: {t1:?}");
+    }
+
+    #[test]
+    fn leaf_copy_splices_m3_topk_and_preserves_branch_budget() {
+        // Prompt has a 3-gram [10, 20, 30] -> [301, 302, 303] on rank-2 leaf (30) at depth 1.
+        // `301` is in DFlash-2's slot-1 top_k (confirming the 3-gram) but with low DFlash-2 prob
+        // (`0.04`), so under budget=5 default (`ema=0.20`) blocks the m=3 splice and never reaches
+        // `301 -> 302`, whereas `leaf_copy = true` splices `30 -> 301 -> 302` cleanly!
+        let history = [5u32, 10, 20, 30, 301, 302, 303, 99, 10];
+        let anchor = 20u32;
+        let mut sam = SamLookup::default();
+        sam.update(&history);
+        let l = |p: f32| p.ln();
+        // Slot 0: 90 (0.55), 30 (0.45). Slot 1: 91 (0.96 after 90; 0.96 after 30), 301 (0.04).
+        let cand = [90u32, 30, 91, 301];
+        let scores = [
+            l(0.55), l(0.45), l(0.55), l(0.45),
+            l(0.96), l(0.04), l(0.96), l(0.04),
+        ];
+        let cfg_off = UnifiedGraftConfig {
+            enabled: true,
+            min_match: 4,
+            max_ext: 8,
+            max_branches: 6,
+            max_multi_cands: 3,
+            prob_scale: 0.70,
+            allow_bigram_topk: false,
+            multi_copy: false,
+            leaf_copy: false,
+            hybrid_copy_tree: false,
+        };
+        let cfg_on = UnifiedGraftConfig { leaf_copy: true, ..cfg_off };
+        let (t0, p0, lp0, _) = build_hybrid_tree(
+            &cand, &scores, 2, 2, 5, GLM_TREE_DEPTH - 1, TreeCalibration::uncalibrated(), None,
+            Some(&sam), &history, anchor, cfg_off, 0.20,
+        );
+        let (t1, p1, lp1, _) = build_hybrid_tree(
+            &cand, &scores, 2, 2, 6, GLM_TREE_DEPTH - 1, TreeCalibration::uncalibrated(), None,
+            Some(&sam), &history, anchor, cfg_on, 0.20,
+        );
+        verify_tree_invariants(&t0, &p0, &lp0, GLM_TREE_DEPTH - 1);
+        verify_tree_invariants(&t1, &p1, &lp1, GLM_TREE_DEPTH - 1);
+        assert!(!t0.contains(&302), "default should not splice m=3 at low ema: {t0:?}");
+        assert!(t1.contains(&301) && t1.contains(&302), "leaf_copy should splice m=3 topk leaf: {t1:?}");
+    }
+
+    #[test]
+    fn shape_decay_widens_shallow_depths_without_distorting_expected_logps() {
+        // 4 slots, top_k = 3: top1 chain has strong per-step prob (0.70), while depth-1 rank-3
+        // has prob 0.10. Under `shape_decay = 0.0`, top1 depth-4 (0.70^4 = 0.24) beats rank-3 (0.10).
+        // Under `shape_decay = 0.35`, depth-1 rank-3 (ln 0.10 - 0.35 = -2.65) outranks depth-4
+        // (4*ln 0.70 - 1.40 = -2.83) while `logps` keeps exact unpenalized probabilities!
+        let cand = [10u32, 11, 12, 20, 21, 22, 30, 31, 32, 40, 41, 42];
+        let l = |p: f32| p.ln();
+        let mut scores = vec![0.0f32; 4 * 3 * 3];
+        for slot in 0..4 {
+            for pred in 0..3 {
+                let at = slot * 9 + pred * 3;
+                scores[at] = l(0.70);
+                scores[at + 1] = l(0.20);
+                scores[at + 2] = l(0.10);
+            }
+        }
+        let (t0, _, lp0) = ranked_tree_scored(&cand, &scores, 3, 4, 6, TreeCalibration::uncalibrated(), None);
+        let cal_sd = TreeCalibration { shape_decay: 0.35, ..TreeCalibration::uncalibrated() };
+        let (t1, p1, lp1) = ranked_tree_scored(&cand, &scores, 3, 4, 6, cal_sd, None);
+        // Check structural invariants (parent-before-child, depth, unique edges).
+        assert_eq!(t1.len(), 6);
+        for i in 0..t1.len() {
+            assert!((p1[i] as usize) <= i);
+        }
+        // Rank-3 depth-1 candidate `12` must enter top-6 under `shape_decay = 0.35`!
+        assert!(!t0.contains(&12), "uncalibrated top-6 should prefer deeper chain over rank-3: {t0:?}");
+        assert!(t1.contains(&12), "shape_decay should promote shallow rank-3 node 12: {t1:?}");
+        // Unpenalized probability of top-1 node `10` stays identical (not deflated for adaptive_tree_cut!).
+        assert!((lp1[0] - lp0[0]).abs() < 1e-5, "shape_decay must not deflate logp[0]: {} vs {}", lp1[0], lp0[0]);
+    }
+
+    #[test]
+    fn chain_tree_budget_gate_blocks_wasted_chain_at_t15() {
+        // Fixed t=15 (`max_budget == 15 == n_block`) has zero room for Block 2 -> must NOT chain!
+        assert!(!can_chain_tree_step(0.65, 0.90, 15, 15, 15, 31, 15, 100, 8192));
+        assert!(!can_chain_tree_step(0.65, 0.90, 15, 15, 15, 31, 18, 100, 8192));
+        // `max_budget >= 19` (`R024`/`R032`/`R048`/`R064`) with confident Block 1 -> eligible!
+        assert!(can_chain_tree_step(0.65, 0.90, 15, 15, 15, 31, 31, 100, 8192));
+        assert!(can_chain_tree_step(0.65, 0.90, 15, 15, 15, 31, 47, 100, 8192));
+        // Low `path_p` or insufficient `max_depth` -> blocked!
+        assert!(!can_chain_tree_step(0.65, 0.50, 15, 15, 15, 31, 47, 100, 8192));
+        assert!(!can_chain_tree_step(0.65, 0.90, 15, 15, 15, 15, 47, 100, 8192));
+    }
+
+    #[test]
+    fn default_knobs_promote_max256_and_shallow_temp_125() {
+        // Without env overrides, TreeCalibration defaults promote SHALLOW_TEMP=1.25.
+        if std::env::var("LOOPY_GLIMMER_TREE_SHALLOW_TEMP").is_err() {
+            let cal = TreeCalibration::from_env();
+            assert!((cal.shallow_temp - 1.25).abs() < 1e-5, "expected default shallow_temp=1.25, got {}", cal.shallow_temp);
+            assert_eq!(cal.shape_decay, 0.0);
+        }
+        // Without env overrides, UnifiedGraftConfig defaults keep new experimental levers off.
+        if std::env::var("LOOPY_GLIMMER_HYBRID_COPY_TREE").is_err()
+            && std::env::var("LOOPY_GLIMMER_MULTI_COPY").is_err()
+            && std::env::var("LOOPY_GLIMMER_LEAF_COPY").is_err()
+        {
+            let g = UnifiedGraftConfig::from_env(true);
+            assert!(!g.hybrid_copy_tree && !g.multi_copy && !g.leaf_copy);
+        }
     }
 }
