@@ -22,7 +22,7 @@
 
 #define GLM_V5_GU_EPILOGUE_SMEM(noct) (8u * static_cast<uint32_t>(noct) * 512u + 8192u + 512u)
 
-template <int NOCT, bool GU, bool PIPE, bool F16S = false, bool PDL = false>
+template <int NOCT, bool GU, bool PIPE, bool F16S = false, bool PDL = false, bool COALESCE_EPI = true>
 __global__ void __launch_bounds__(512, 1) glm_gemm_v5_w16_kernel(GemmArgs a) {
     static_assert(NOCT == 2 || NOCT == 4 || NOCT == 6 || NOCT == 8, "NOCT must be 2, 4, 6, or 8");
     constexpr uint32_t kWarps = 16u;
@@ -283,11 +283,8 @@ __global__ void __launch_bounds__(512, 1) glm_gemm_v5_w16_kernel(GemmArgs a) {
     }
 
     if constexpr (GU) {
-        // 2-octet batched coalesced float4 SMEM-transposed SwiGLU + CTA-reduced filtered atomicMax.
         __syncthreads();
         float* const gates_base = reinterpret_cast<float*>(gsm);
-        float* const sm_out = gates_base + 8u * static_cast<uint32_t>(NOCT) * 128u;
-        float* const sm_amax = sm_out + 2048u;
         const uint32_t lp = warp >> 1;
         if (live && !(warp & 1u)) {
             float* gdst = gates_base + lp * static_cast<uint32_t>(NOCT) * 128u + lane * 4u;
@@ -300,6 +297,65 @@ __global__ void __launch_bounds__(512, 1) glm_gemm_v5_w16_kernel(GemmArgs a) {
             }
         }
         const uint32_t out_cols = a.out_stride >> 1;
+        if constexpr (!COALESCE_EPI) {
+            // Fast 2-barrier direct SwiGLU epilogue with filtered warp-reduced atomicMax.
+            __syncthreads();
+            if (live && (warp & 1u)) {
+                const float* gsrc_base = gates_base + lp * static_cast<uint32_t>(NOCT) * 128u + lane * 4u;
+                const uint32_t pair = rt_base + lp;
+                #pragma unroll
+                for (uint32_t o = 0u; o < static_cast<uint32_t>(NOCT); ++o) {
+                    if (o * 8u < a.n_tok) {
+                        const uint32_t ta = o * 8u + 2u * tig;
+                        const uint32_t tb = ta + 1u;
+                        const float sa = ta < a.n_tok ? loopy_ld_act(a.scale + ta) : 0.0f;
+                        const float sb = tb < a.n_tok ? loopy_ld_act(a.scale + tb) : 0.0f;
+                        float ma = 0.0f;
+                        float mb = 0.0f;
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            const uint32_t tok = (i & 1) ? tb : ta;
+                            if (tok < a.n_tok) {
+                                const uint32_t row = pair * 16u + grp + (i >= 2 ? 8u : 0u);
+                                const float sc = (i & 1) ? sb : sa;
+                                const float gate = gsrc_base[o * 128u + i] * sc;
+                                const float v = gate * sigmoidf(gate) * (acc[o][i] * sc);
+                                a.out[static_cast<uint64_t>(tok) * out_cols + row] = v;
+                                const float av = fabsf(v);
+                                if (i & 1) mb = fmaxf(mb, av);
+                                else ma = fmaxf(ma, av);
+                            }
+                        }
+                        if (a.amax != nullptr) {
+                            ma = fmaxf(ma, __shfl_xor_sync(0xFFFFFFFFu, ma, 4));
+                            ma = fmaxf(ma, __shfl_xor_sync(0xFFFFFFFFu, ma, 8));
+                            ma = fmaxf(ma, __shfl_xor_sync(0xFFFFFFFFu, ma, 16));
+                            mb = fmaxf(mb, __shfl_xor_sync(0xFFFFFFFFu, mb, 4));
+                            mb = fmaxf(mb, __shfl_xor_sync(0xFFFFFFFFu, mb, 8));
+                            mb = fmaxf(mb, __shfl_xor_sync(0xFFFFFFFFu, mb, 16));
+                            if (grp == 0u) {
+                                if (ta < a.n_tok) {
+                                    const uint32_t ua = __float_as_uint(ma);
+                                    if (ua > *reinterpret_cast<const volatile uint32_t*>(a.amax + ta)) {
+                                        atomicMax(a.amax + ta, ua);
+                                    }
+                                }
+                                if (tb < a.n_tok) {
+                                    const uint32_t ub = __float_as_uint(mb);
+                                    if (ub > *reinterpret_cast<const volatile uint32_t*>(a.amax + tb)) {
+                                        atomicMax(a.amax + tb, ub);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        // 2-octet batched coalesced float4 SMEM-transposed SwiGLU + CTA-reduced filtered atomicMax.
+        float* const sm_out = gates_base + 8u * static_cast<uint32_t>(NOCT) * 128u;
+        float* const sm_amax = sm_out + 2048u;
         #pragma unroll
         for (uint32_t o0 = 0u; o0 < static_cast<uint32_t>(NOCT); o0 += 2u) {
             if (o0 * 8u < a.n_tok) {
@@ -373,46 +429,25 @@ __global__ void __launch_bounds__(512, 1) glm_gemm_v5_w16_kernel(GemmArgs a) {
         return;
     }
 
-    // 2-octet batched coalesced float4 SMEM-transposed epilogue for qkvg / o / down (16 KB <= gsm).
-    float* const sm_out = reinterpret_cast<float*>(gsm);
+    // 0-barrier direct epilogue for qkvg / o / down (eliminates 6-8 SMEM transpose barriers).
+    if (!live) {
+        return;
+    }
     float* const out_seg = a.out + seg * a.out_seg_stride;
     #pragma unroll
-    for (uint32_t o0 = 0u; o0 < static_cast<uint32_t>(NOCT); o0 += 2u) {
-        if (o0 * 8u < a.n_tok) {
-            __syncthreads();
-            if (live) {
-                #pragma unroll
-                for (uint32_t d = 0u; d < 2u; ++d) {
-                    const uint32_t o = o0 + d;
-                    if (o * 8u < a.n_tok) {
-                        const uint32_t ta = o * 8u + 2u * tig;
-                        const uint32_t tb = ta + 1u;
-                        const float sa = ta < a.n_tok ? loopy_ld_act(a.scale + ta) : 0.0f;
-                        const float sb = tb < a.n_tok ? loopy_ld_act(a.scale + tb) : 0.0f;
-                        #pragma unroll
-                        for (int i = 0; i < 4; ++i) {
-                            const uint32_t t8 = 2u * tig + (i & 1);
-                            const uint32_t tok = o * 8u + t8;
-                            if (tok < a.n_tok) {
-                                const float sc = (i & 1) ? sb : sa;
-                                const uint32_t r_loc = warp * 16u + grp + (i >= 2 ? 8u : 0u);
-                                sm_out[(d * 8u + t8) * 256u + r_loc] = acc[o][i] * sc;
-                            }
-                        }
-                    }
-                }
-            }
-            __syncthreads();
-            const uint32_t t8 = threadIdx.x >> 6;
-            const uint32_t f4_i = threadIdx.x & 63u;
-            if (f4_i < n_local * 4u) {
-                #pragma unroll
-                for (uint32_t d = 0u; d < 2u; ++d) {
-                    const uint32_t tok = (o0 + d) * 8u + t8;
-                    if (tok < a.n_tok) {
-                        const float4 v4 = reinterpret_cast<const float4*>(sm_out + (d * 8u + t8) * 256u)[f4_i];
-                        reinterpret_cast<float4*>(out_seg + static_cast<uint64_t>(tok) * a.out_stride + rt_base * 16u)[f4_i] = v4;
-                    }
+    for (uint32_t o = 0u; o < static_cast<uint32_t>(NOCT); ++o) {
+        if (o * 8u < a.n_tok) {
+            const uint32_t ta = o * 8u + 2u * tig;
+            const uint32_t tb = ta + 1u;
+            const float sa = ta < a.n_tok ? loopy_ld_act(a.scale + ta) : 0.0f;
+            const float sb = tb < a.n_tok ? loopy_ld_act(a.scale + tb) : 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t tok = (i & 1) ? tb : ta;
+                if (tok < a.n_tok) {
+                    const uint32_t row = rt * 16u + grp + (i >= 2 ? 8u : 0u);
+                    const float sc = (i & 1) ? sb : sa;
+                    out_seg[static_cast<uint64_t>(tok) * a.out_stride + row] = acc[o][i] * sc;
                 }
             }
         }
