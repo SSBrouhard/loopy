@@ -4476,26 +4476,30 @@ struct Launcher {
             tag = nullptr;
             return cudaSuccess;
         }
-        // Wave 5.1: 170-SM wave-balanced WARPS=16 GEMM (NOCT=4|6|8, zero-bank-conflict SMEM weights,
-        // STACK == 0, coalesced float4 SMEM-transposed epilogue + CTA-reduced filtered amax).
+        // Wave 5.2: Tensor-Core-saturated WARPS=16 GEMM (NOCT=2|4|6|8, kSub=2|4|3|4 inner MMA block
+        // eliminating TC RAW stalls & halving INT4 unpack ALU, STACK == 0, 2-octet batched coalesced
+        // float4 SMEM-transposed epilogue + CTA-reduced filtered amax).
         // Knobs:
-        //   LOOPY_GLIMMER_V5_W16_GU=1|2|0    (default 1: PIPE=true; 2: PIPE=false; 0: legacy)
-        //   LOOPY_GLIMMER_V5_W16_OTHER=1|2|0 (default 1: PIPE=true; 2: PIPE=false; 0: legacy)
-        //   LOOPY_GLIMMER_V5_W16_MIN_N=16|32 (default 16: min n_tok for qkvg/o/down)
-        //   LOOPY_GLIMMER_V5_W16_BAL=1|0     (default 1: 170/168-SM balanced grid)
+        //   LOOPY_GLIMMER_V5_W16_GU=2|1|0       (default 2: !PIPE rolling; 1: contiguous PIPE; 0: legacy)
+        //   LOOPY_GLIMMER_V5_W16_GU_MIN_N=16    (default 16; sweep 8|16|32)
+        //   LOOPY_GLIMMER_V5_W16_OTHER=2|1|0    (default 2: !PIPE rolling; 1: contiguous PIPE; 0: legacy)
+        //   LOOPY_GLIMMER_V5_W16_OTHER_MIN_N=32 (default 32; sweep 16|32)
+        //   LOOPY_GLIMMER_V5_W16_BAL=0|1        (default 0: full 16-warp CTAs; 1: 170/168-SM balanced)
         if (!act16 && !is_dfl && !pdl && tiled && head_best == nullptr && m.n_rt < 4096u && n_tok <= 64u) {
+            const uint32_t gu_min_n = env_u32("LOOPY_GLIMMER_V5_W16_GU_MIN_N", 16u);
+            const uint32_t oth_min_n = env_u32("LOOPY_GLIMMER_V5_W16_OTHER_MIN_N", 32u);
             const uint32_t v5_mode = fuse_gu
-                ? (m.split == 1u && n_tok > tiled_min ? env_u32("LOOPY_GLIMMER_V5_W16_GU", 1u) : 0u)
-                : (n_tok > env_u32("LOOPY_GLIMMER_V5_W16_MIN_N", 16u) ? env_u32("LOOPY_GLIMMER_V5_W16_OTHER", 1u) : 0u);
+                ? (m.split == 1u && n_tok > gu_min_n ? env_u32("LOOPY_GLIMMER_V5_W16_GU", 2u) : 0u)
+                : (n_tok > oth_min_n ? env_u32("LOOPY_GLIMMER_V5_W16_OTHER", 2u) : 0u);
             if (v5_mode == 1u || v5_mode == 2u) {
-                const uint32_t noct = n_tok <= 32u ? 4u : (n_tok <= 48u ? 6u : 8u);
+                const uint32_t noct = n_tok <= 16u ? 2u : (n_tok <= 32u ? 4u : (n_tok <= 48u ? 6u : 8u));
                 const bool use_pipe_v5 = (v5_mode == 1u);
                 const uint32_t base_smem = 2u * (use_pipe_v5 ? GLM_TILED_PIPE_SLAB(noct, 16u) : GLM_TILED_SLAB(noct));
-                const uint32_t epi_smem = fuse_gu ? GLM_V5_GU_EPILOGUE_SMEM(noct) : 8192u;
+                const uint32_t epi_smem = fuse_gu ? GLM_V5_GU_EPILOGUE_SMEM(noct) : 16384u;
                 const uint32_t smem_v5 = base_smem > epi_smem ? base_smem : epi_smem;
                 if (smem_v5 <= max_smem_optin()) {
                     const GemmArgs a = args(0u, n_tok);
-                    const bool bal = env_u32("LOOPY_GLIMMER_V5_W16_BAL", 1u) != 0u;
+                    const bool bal = env_u32("LOOPY_GLIMMER_V5_W16_BAL", 0u) != 0u;
                     dim3 v5_grid;
                     if (fuse_gu) {
                         const uint32_t half_rt = m.n_rt >> 1;
@@ -4527,6 +4531,7 @@ struct Launcher {
                             : run_v5_w16(noct_c, std::false_type{}, std::false_type{}, f16_c);
                     };
                     const auto disp_v5 = [&](auto f16_c) -> cudaError_t {
+                        if (noct == 2u) return disp_v5_gp(std::integral_constant<int, 2>{}, f16_c);
                         if (noct == 4u) return disp_v5_gp(std::integral_constant<int, 4>{}, f16_c);
                         if (noct == 6u) return disp_v5_gp(std::integral_constant<int, 6>{}, f16_c);
                         return disp_v5_gp(std::integral_constant<int, 8>{}, f16_c);
@@ -6776,8 +6781,8 @@ int32_t loopy_glm_finalize(uint64_t handle) {
     GLM_TRY(reg_pipe_pair(std::integral_constant<int, 8>{}, std::true_type{},  std::integral_constant<int, 8>{},  std::integral_constant<int, 2>{}));
     GLM_TRY(reg_pipe_pair(std::integral_constant<int, 8>{}, std::false_type{}, std::integral_constant<int, 8>{},  std::integral_constant<int, 3>{}));
     GLM_TRY(reg_pipe_pair(std::integral_constant<int, 8>{}, std::true_type{},  std::integral_constant<int, 8>{},  std::integral_constant<int, 3>{}));
-    // Opt-in dynamic SMEM (>48 KB) for Wave 5.1 170-SM balanced WARPS=16 piped GEMM
-    // (NOCT=4: 82176 B, NOCT=6: 90496 B, NOCT=8: 98816 B <= 101376 B on RTX 5090).
+    // Opt-in dynamic SMEM (>48 KB) for Wave 5.2 WARPS=16 piped GEMM
+    // (NOCT=2: 73856 B, NOCT=4: 82176 B, NOCT=6: 90496 B, NOCT=8: 98816 B <= 101376 B on RTX 5090).
     const auto reg_v5_w16 = [&](auto noct_c, auto gu_c) -> cudaError_t {
         constexpr int NC = decltype(noct_c)::value;
         constexpr bool G = decltype(gu_c)::value;
@@ -6786,6 +6791,8 @@ int32_t loopy_glm_finalize(uint64_t handle) {
         GLM_TRY(allow_pipe(reinterpret_cast<const void*>(glm_gemm_v5_w16_kernel<NC, G, true, true, false>), bytes));
         return cudaSuccess;
     };
+    GLM_TRY(reg_v5_w16(std::integral_constant<int, 2>{}, std::false_type{}));
+    GLM_TRY(reg_v5_w16(std::integral_constant<int, 2>{}, std::true_type{}));
     GLM_TRY(reg_v5_w16(std::integral_constant<int, 4>{}, std::false_type{}));
     GLM_TRY(reg_v5_w16(std::integral_constant<int, 4>{}, std::true_type{}));
     GLM_TRY(reg_v5_w16(std::integral_constant<int, 6>{}, std::false_type{}));
