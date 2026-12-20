@@ -521,14 +521,16 @@ impl SamLookup {
 
 /// Cold-skip ramp decision for bypassing DFlash-2 when a strong suffix match exists at the anchor.
 ///
-/// Cold (`lookup_level == 0`) probes cheaply (`cold_cap`, default 31 -> T032 pass, or 63 on very
-/// long matches `>= 2 * skip_min`) instead of jumping directly to a 127-token T128 pass. Warm
-/// verified streaks (`lookup_level >= 1`) ramp through `LOOKUP_STEPS[lookup_level]`.
+/// Cold (`lookup_level == 0`) probes cheaply (`cold_cap`, default 47 -> T048 pass) on moderate
+/// matches (`skip_min <= matched < 18`) instead of jumping to T128, while very long verbatim
+/// matches (`matched >= 18`) or warm verified copy streaks (`lookup_level >= 1`) unlock the full
+/// `strong_level` (`127`-token) pass without chopping verbatim spans into extra steps.
 #[allow(clippy::too_many_arguments)]
 fn skip_draft_limit(
     matched: usize,
     proposal_len: usize,
     lookup_level: usize,
+    strong_level: usize,
     max_lookup_level: usize,
     skip_min: usize,
     cold_cap: usize,
@@ -538,12 +540,13 @@ fn skip_draft_limit(
     if cooldown || skip_min == 0 || proposal_len < n_draft {
         return None;
     }
+    let full_cap = n_draft + LOOKUP_STEPS[lookup_level.max(strong_level).min(max_lookup_level)];
     if lookup_level == 0 {
         if matched < skip_min || cold_cap < n_draft {
             return None;
         }
-        let probe = if matched >= skip_min.saturating_mul(2) {
-            cold_cap.max(63)
+        let probe = if matched >= 18.max(skip_min + 4) {
+            full_cap
         } else {
             cold_cap
         };
@@ -553,9 +556,7 @@ fn skip_draft_limit(
     if matched < warm_min {
         return None;
     }
-    let level = lookup_level.min(max_lookup_level);
-    let cap = n_draft + LOOKUP_STEPS[level];
-    Some(cap.min(proposal_len))
+    Some(full_cap.min(proposal_len))
 }
 
 /// Legacy graft helper retained for unit tests.
@@ -708,14 +709,13 @@ impl UnifiedGraftConfig {
         };
         Self {
             enabled: lookup_enabled && env_flag("LOOPY_GLIMMER_UNIFIED_GRAFT", true),
-            // v4.1 eval showed m=2/3/4 unconfirmed flooded MT-Bench trees (13.3% hit rate) and
-            // evicted shallow DFlash-2 branches. Default to m>=5 (or m==4 when top_k-confirmed),
-            // conservative prob_scale=0.55 so lookup fills tail/depth-15+ slots cleanly.
-            min_match: (tuning("LOOPY_GLIMMER_GRAFT_MIN_MATCH", 5.0) as usize).max(2),
+            // Default to m>=4 (blocking noisy 2-grams & unconfirmed 3-grams) with calibrated
+            // prob_scale=0.70 so lookup recovers genuine copy grafts without evicting shallow prose.
+            min_match: (tuning("LOOPY_GLIMMER_GRAFT_MIN_MATCH", 4.0) as usize).max(2),
             max_ext: (tuning("LOOPY_GLIMMER_GRAFT_LEN", 16.0) as usize).min(GLM_TREE_DEPTH - 1),
-            max_branches: (tuning("LOOPY_GLIMMER_GRAFT_BRANCHES", 4.0) as usize).min(32),
+            max_branches: (tuning("LOOPY_GLIMMER_GRAFT_BRANCHES", 6.0) as usize).min(32),
             max_multi_cands,
-            prob_scale: tuning("LOOPY_GLIMMER_GRAFT_SCALE", 0.55).clamp(0.1, 2.0),
+            prob_scale: tuning("LOOPY_GLIMMER_GRAFT_SCALE", 0.70).clamp(0.1, 2.0),
             allow_bigram_topk: env_flag("LOOPY_GLIMMER_GRAFT_BIGRAM", false),
         }
     }
@@ -2007,7 +2007,7 @@ impl CudaGlimmerEngine {
         let mut lookup_level = 0usize;
         let strong_level = self.opts.lookup_strong_level.min(max_lookup_level);
         let mut index = SamLookup::default();
-        let skip_min = tuning("LOOPY_GLIMMER_LOOKUP_SKIP_MATCH", 14.) as usize;
+        let skip_min = tuning("LOOPY_GLIMMER_LOOKUP_SKIP_MATCH", 12.) as usize;
         let cold_skip_cap = tuning("LOOPY_GLIMMER_LOOKUP_COLD_SKIP_CAP", 47.) as usize;
         let adaptive_tree = env_flag("LOOPY_GLIMMER_ADAPTIVE_TREE", true);
         let adaptive_draft_ms = tuning("LOOPY_GLIMMER_ADAPTIVE_DRAFT_MS", 1.60);
@@ -2017,7 +2017,8 @@ impl CudaGlimmerEngine {
         let graft_cfg = UnifiedGraftConfig::from_env(lookup_max > 0);
         let chain_p = tuning("LOOPY_GLIMMER_CHAIN_MIN_P", 0.);
         let chain_path_p = tuning("LOOPY_GLIMMER_CHAIN_PATH_P", 0.);
-        let mut ema = 0.30f32;
+        let ext_min_path_p = tuning("LOOPY_GLIMMER_LOOKUP_EXT_PATH_P", 0.20);
+        let mut ema = 0.35f32;
         let mut cooldown = false;
         let tree_nodes = self.opts.tree_nodes.min(self.opts.max_tok.saturating_sub(1));
         let (mut tree_cand, mut tree_scores) = (Vec::new(), Vec::new());
@@ -2046,6 +2047,7 @@ impl CudaGlimmerEngine {
                         matched,
                         proposal.len(),
                         lookup_level,
+                        strong_level,
                         max_lookup_level,
                         skip_min,
                         cold_skip_cap,
@@ -2089,17 +2091,14 @@ impl CudaGlimmerEngine {
                     stats.draft_secs += td.elapsed().as_secs_f64();
                     n_block = draft.len();
                     let strong = self.opts.lookup_strong_match;
-                    // Only switch to a linear post-block extension (disabling trees) on an active
-                    // copy streak or very strong match; normal steps stay in the unified tree where
-                    // SAM grafts onto ALL top leaves up to depth 31.
+                    // Switch to a linear post-block lookup extension when DFlash-2 is confident
+                    // in its 15-token block (`path_p >= ext_min_path_p`) AND enters a strong/warm
+                    // suffix match (swallowing 48-112 copied tokens in one pass instead of trapping
+                    // them inside a 31-node tree). Uncertain prose steps stay in the unified tree.
                     let want_linear_ext = lookup_max > 0
                         && n_block == n_draft
                         && room > n_block
-                        && (if tree_nodes > 0 && graft_cfg.enabled {
-                            lookup_level >= 2 || strong > 0
-                        } else {
-                            lookup_level > 0 || strong > 0
-                        });
+                        && (lookup_level > 0 || strong > 0);
                     if want_linear_ext {
                         window.clear();
                         window.push(anchor);
@@ -2111,22 +2110,25 @@ impl CudaGlimmerEngine {
                         };
                         let (mut more, matched) =
                             index.query(&self.tokens, &window, min, lookup_max.min(room - n_block));
+                        let confident_block = path_p >= ext_min_path_p || tree_nodes == 0;
                         let level = if tree_nodes > 0 && graft_cfg.enabled {
-                            if lookup_level >= 2 && matched >= 6 {
-                                lookup_level.min(max_lookup_level)
-                            } else if strong > 0 && matched >= strong.max(16) {
-                                // Cold strong match: probe at level 1 (T032) unless already warm.
-                                if lookup_level == 0 {
-                                    1.min(max_lookup_level)
+                            if !confident_block {
+                                0
+                            } else if strong > 0 && matched >= strong {
+                                if lookup_level == 0 && matched < 16 {
+                                    // Cold 12..15-token match on confident block: T064 (15+48) pass.
+                                    2.min(max_lookup_level)
                                 } else {
                                     lookup_level.max(strong_level).min(max_lookup_level)
                                 }
+                            } else if lookup_level >= 1 && matched >= 6 {
+                                lookup_level.min(max_lookup_level)
                             } else {
                                 0
                             }
                         } else if strong > 0 && matched >= strong {
-                            if lookup_level == 0 {
-                                1.min(max_lookup_level)
+                            if lookup_level == 0 && matched < 16 {
+                                2.min(max_lookup_level)
                             } else {
                                 lookup_level.max(strong_level).min(max_lookup_level)
                             }
@@ -2473,19 +2475,20 @@ mod lookup_tests {
     #[test]
     fn cold_skip_ramp_prevents_t128_explosions() {
         // Cold (lookup_level = 0): matched=10 (< skip_min=12) does not skip.
-        assert_eq!(skip_draft_limit(10, 127, 0, 3, 12, 31, 15, false), None);
-        // Cold (lookup_level = 0): matched=12 probes cheaply at cold_cap=31 (T032), NOT 127!
-        assert_eq!(skip_draft_limit(12, 127, 0, 3, 12, 31, 15, false), Some(31));
-        // Cold with huge 24+ token match probes at 63 (T064), still never jumping straight to 127.
-        assert_eq!(skip_draft_limit(24, 127, 0, 3, 12, 31, 15, false), Some(63));
+        assert_eq!(skip_draft_limit(10, 127, 0, 3, 3, 12, 47, 15, false), None);
+        // Cold (lookup_level = 0): moderate match=12..17 probes cheaply at cold_cap=47 (T048), NOT 127.
+        assert_eq!(skip_draft_limit(12, 127, 0, 3, 3, 12, 47, 15, false), Some(47));
+        assert_eq!(skip_draft_limit(17, 127, 0, 3, 3, 12, 47, 15, false), Some(47));
+        // Cold with very strong 18+ token verbatim match jumps straight to 127 without chopping the run.
+        assert_eq!(skip_draft_limit(18, 127, 0, 3, 3, 12, 47, 15, false), Some(127));
         // Cooldown blocks skipping completely.
-        assert_eq!(skip_draft_limit(30, 127, 3, 3, 12, 31, 15, true), None);
-        // Warm level 1 -> 15 + LOOKUP_STEPS[1] = 31; level 2 -> 63; level 3 -> 127.
-        assert_eq!(skip_draft_limit(10, 127, 1, 3, 12, 31, 15, false), Some(31));
-        assert_eq!(skip_draft_limit(6, 127, 2, 3, 12, 31, 15, false), Some(63));
-        assert_eq!(skip_draft_limit(6, 127, 3, 3, 12, 31, 15, false), Some(127));
+        assert_eq!(skip_draft_limit(30, 127, 3, 3, 3, 12, 47, 15, true), None);
+        // Warm verified copy streaks (lookup_level >= 1) unlock full 127-token pass.
+        assert_eq!(skip_draft_limit(8, 127, 1, 3, 3, 12, 47, 15, false), Some(127));
+        assert_eq!(skip_draft_limit(6, 127, 2, 3, 3, 12, 47, 15, false), Some(127));
+        assert_eq!(skip_draft_limit(6, 127, 3, 3, 3, 12, 47, 15, false), Some(127));
         // Proposal shorter than n_draft never skips.
-        assert_eq!(skip_draft_limit(20, 10, 3, 3, 12, 31, 15, false), None);
+        assert_eq!(skip_draft_limit(20, 10, 3, 3, 3, 12, 47, 15, false), None);
     }
 
     #[test]
