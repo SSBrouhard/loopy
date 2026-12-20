@@ -4381,7 +4381,7 @@ struct Launcher {
         }
         if (a.mode == 0u && a.conv_dyn == nullptr && a.wide == nullptr && a.k <= 8192u && a.k % 256u == 0u
             && env_u32("LOOPY_GLIMMER_VEC_REG", 1u)) {
-            if (env_u32("LOOPY_GLIMMER_VEC_REG_V5", 1u)) {
+            if (env_u32("LOOPY_GLIMMER_VEC_REG_V5", 0u)) {
                 const bool seg1 = a.raw_seg <= 1u;
                 const dim3 blk((a.k / 256u) * 32u);
                 if (seg1) {
@@ -4436,48 +4436,15 @@ struct Launcher {
             return run(glm_fp4::product, dim3((m.n_rt + 7) / 8, (n_tok + 63) / 64), dim3(256), 0, p);
         }
         // Vocab LM head (n_rt >= 4096) and fused GU use SMEM-tiled kernels for n_tok > 16;
-        // o/qkvg/down use zero-spill intra-CTA split-K (y_seg=1) for n <= LOOPY_GLIMMER_INTRA_MAX_N
-        // (default 64): glm_gemm_intra_split_kernel for n <= 16 and SMEM-staged
-        // glm_gemm_smem_intra_kernel for n = 17..64, matching external split-K at n > 64 (0 ULP).
+        // o/qkvg/down use zero-spill glm_gemm_intra_split_kernel (y_seg=1) when pass_matrix
+        // activates intra_k (n <= LOOPY_GLIMMER_INTRA_MAX_N, default 16), and exact matching
+        // external split-K with 170-SM balanced WARPS=16 glm_gemm_v5_w16_kernel for n = 17..64.
         const uint32_t tiled_min = m.n_rt >= 4096u
             ? env_u32("LOOPY_GLIMMER_TILED_MIN_HEAD", 16u)
             : (fuse_gu ? env_u32("LOOPY_GLIMMER_TILED_MIN_GU", 16u) : gemm_tiled_min());
         const bool use_intra = !act16 && !is_dfl && !fuse_gu && head_best == nullptr && m.split == 1u && m.intra_k > 1u;
         if (use_intra) {
             const uint32_t wk = m.intra_k;
-            const uint32_t max_smem = max_smem_optin();
-            const bool smem_intra_ok = !pdl && env_u32("LOOPY_GLIMMER_SMEM_INTRA", 1u) != 0u
-                && GLM_SMEM_INTRA_BYTES(wk) <= max_smem;
-            const uint32_t wn_env = env_u32("LOOPY_GLIMMER_SMEM_INTRA_WN", 0u);
-            const uint32_t wn = (wk == 4u || wk == 6u)
-                ? ((wn_env == 1u || wn_env == 2u) ? wn_env : (m.n_rt >= 512u ? 2u : 1u))
-                : 1u;
-            const auto run_smem_intra = [&](auto noct_c, auto wn_c, auto wk_c, auto f16_c, const GemmArgs& a) {
-                constexpr int NC = decltype(noct_c)::value;
-                constexpr int WN = decltype(wn_c)::value;
-                constexpr int WK = decltype(wk_c)::value;
-                constexpr bool F = decltype(f16_c)::value;
-                const dim3 grid((m.n_rt + static_cast<uint32_t>(WN) - 1u) / static_cast<uint32_t>(WN));
-                const dim3 block(static_cast<uint32_t>(WN * WK) * 32u);
-                return run(glm_gemm_smem_intra_kernel<NC, WN, WK, F, false>, grid, block, GLM_SMEM_INTRA_BYTES(WK), a);
-            };
-            const auto disp_smem_wk = [&](auto noct_c, auto f16_c, const GemmArgs& a) -> cudaError_t {
-                if (wk == 2u) return run_smem_intra(noct_c, std::integral_constant<int, 1>{}, std::integral_constant<int, 2>{}, f16_c, a);
-                if (wk == 6u) {
-                    return wn == 2u
-                        ? run_smem_intra(noct_c, std::integral_constant<int, 2>{}, std::integral_constant<int, 6>{}, f16_c, a)
-                        : run_smem_intra(noct_c, std::integral_constant<int, 1>{}, std::integral_constant<int, 6>{}, f16_c, a);
-                }
-                if (wk == 8u) return run_smem_intra(noct_c, std::integral_constant<int, 1>{}, std::integral_constant<int, 8>{}, f16_c, a);
-                return wn == 2u
-                    ? run_smem_intra(noct_c, std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{}, f16_c, a)
-                    : run_smem_intra(noct_c, std::integral_constant<int, 1>{}, std::integral_constant<int, 4>{}, f16_c, a);
-            };
-            const auto disp_smem_intra = [&](uint32_t ntg, auto f16_c, const GemmArgs& a) -> cudaError_t {
-                if (ntg == 4u) return disp_smem_wk(std::integral_constant<int, 4>{}, f16_c, a);
-                if (ntg == 6u) return disp_smem_wk(std::integral_constant<int, 6>{}, f16_c, a);
-                return disp_smem_wk(std::integral_constant<int, 8>{}, f16_c, a);
-            };
             const auto run_intra = [&](auto ntg_c, auto wk_c, auto f16_c, const GemmArgs& a) {
                 constexpr int N = decltype(ntg_c)::value;
                 constexpr int WK = decltype(wk_c)::value;
@@ -4504,61 +4471,67 @@ struct Launcher {
                 const GemmArgs a = args(off, n);
                 const uint32_t ntg = n <= 8u ? 1u : (n <= 16u ? 2u : (n <= 32u ? 4u : (n <= 48u ? 6u : 8u)));
                 tag = label;
-                if (n > 16u && smem_intra_ok) {
-                    GLM_TRY(m.f16_scales ? disp_smem_intra(ntg, std::true_type{}, a) : disp_smem_intra(ntg, std::false_type{}, a));
-                } else {
-                    GLM_TRY(m.f16_scales ? disp_intra(ntg, std::true_type{}, a) : disp_intra(ntg, std::false_type{}, a));
-                }
+                GLM_TRY(m.f16_scales ? disp_intra(ntg, std::true_type{}, a) : disp_intra(ntg, std::false_type{}, a));
             }
             tag = nullptr;
             return cudaSuccess;
         }
-        // Wave-balanced fused Gate+Up v5 GEMM for n_tok = 17..64 (NOCT = 4, 6, 8; k_split = 1).
-        // Modes (LOOPY_GLIMMER_GU_V5_MODE):
-        //   0 = off (legacy glm_gemm_tiled_kernel)
-        //   1 = WARPS=4, PIPE=true (default: 624 CTAs, 2-stage cp.async weight+act, 3/2/2 CTAs/SM)
-        //   2 = WARPS=8, PIPE=false (312 CTAs, 2-3 CTAs/SM, rolling weight prefetch, 2x less L2 act)
-        //   3 = WARPS=4, PIPE=false (624 CTAs, 3-4 CTAs/SM, rolling weight prefetch)
-        //   4 = hybrid (NOCT=4 -> WARPS=4 PIPE=true; NOCT=6/8 -> WARPS=8 PIPE=false)
-        if (!act16 && !is_dfl && !pdl && tiled && fuse_gu && m.split == 1u && n_tok > tiled_min && n_tok <= 64u) {
-            const uint32_t gu_v5_mode = env_u32("LOOPY_GLIMMER_GU_V5_MODE", 1u);
-            if (gu_v5_mode >= 1u && gu_v5_mode <= 4u) {
+        // Wave 5.1: 170-SM wave-balanced WARPS=16 GEMM (NOCT=4|6|8, zero-bank-conflict SMEM weights,
+        // STACK == 0, coalesced float4 SMEM-transposed epilogue + CTA-reduced filtered amax).
+        // Knobs:
+        //   LOOPY_GLIMMER_V5_W16_GU=1|2|0    (default 1: PIPE=true; 2: PIPE=false; 0: legacy)
+        //   LOOPY_GLIMMER_V5_W16_OTHER=1|2|0 (default 1: PIPE=true; 2: PIPE=false; 0: legacy)
+        //   LOOPY_GLIMMER_V5_W16_MIN_N=16|32 (default 16: min n_tok for qkvg/o/down)
+        //   LOOPY_GLIMMER_V5_W16_BAL=1|0     (default 1: 170/168-SM balanced grid)
+        if (!act16 && !is_dfl && !pdl && tiled && head_best == nullptr && m.n_rt < 4096u && n_tok <= 64u) {
+            const uint32_t v5_mode = fuse_gu
+                ? (m.split == 1u && n_tok > tiled_min ? env_u32("LOOPY_GLIMMER_V5_W16_GU", 1u) : 0u)
+                : (n_tok > env_u32("LOOPY_GLIMMER_V5_W16_MIN_N", 16u) ? env_u32("LOOPY_GLIMMER_V5_W16_OTHER", 1u) : 0u);
+            if (v5_mode == 1u || v5_mode == 2u) {
                 const uint32_t noct = n_tok <= 32u ? 4u : (n_tok <= 48u ? 6u : 8u);
-                const bool use_pipe_v5 = (gu_v5_mode == 1u) || (gu_v5_mode == 4u && noct == 4u);
-                const uint32_t wf = (gu_v5_mode == 2u || (gu_v5_mode == 4u && noct >= 6u)) ? 8u : 4u;
-                const uint32_t smem_v5 = 2u * (use_pipe_v5 ? GLM_TILED_PIPE_SLAB(noct, wf) : GLM_TILED_SLAB(noct));
+                const bool use_pipe_v5 = (v5_mode == 1u);
+                const uint32_t base_smem = 2u * (use_pipe_v5 ? GLM_TILED_PIPE_SLAB(noct, 16u) : GLM_TILED_SLAB(noct));
+                const uint32_t epi_smem = fuse_gu ? GLM_V5_GU_EPILOGUE_SMEM(noct) : 8192u;
+                const uint32_t smem_v5 = base_smem > epi_smem ? base_smem : epi_smem;
                 if (smem_v5 <= max_smem_optin()) {
                     const GemmArgs a = args(0u, n_tok);
-                    const uint32_t half_rt = m.n_rt >> 1;
-                    const uint32_t pairs = wf >> 1;
-                    const uint32_t n_pblk = (half_rt + pairs - 1u) / pairs;
-                    const uint32_t persist = env_u32("LOOPY_GLIMMER_GU_V5_PERSIST", 0u);
-                    const uint32_t cap = (persist > 0u && n_sm > 0u) ? (persist * n_sm) : n_pblk;
-                    const uint32_t n_ctas = n_pblk < cap ? n_pblk : (cap > 0u ? cap : 1u);
-                    const dim3 ggrid(n_ctas);
-                    const dim3 gblock(wf * 32u);
+                    const bool bal = env_u32("LOOPY_GLIMMER_V5_W16_BAL", 1u) != 0u;
+                    dim3 v5_grid;
+                    if (fuse_gu) {
+                        const uint32_t half_rt = m.n_rt >> 1;
+                        const uint32_t min_ctas = (half_rt + 7u) / 8u;
+                        const uint32_t g_ctas = (bal && n_sm > 0u && half_rt >= n_sm && min_ctas <= n_sm) ? n_sm : min_ctas;
+                        v5_grid = dim3(g_ctas, 1u);
+                    } else {
+                        const uint32_t min_rb = (m.n_rt + 15u) / 16u;
+                        const uint32_t target_rb = (n_sm > 0u) ? (n_sm / m.split) : min_rb;
+                        const uint32_t n_rb = (bal && target_rb > 0u && m.n_rt >= target_rb && min_rb <= target_rb) ? target_rb : min_rb;
+                        v5_grid = dim3(n_rb, m.split);
+                    }
                     tag = label;
-                    const auto run_gu_v5 = [&](auto noct_c, auto w_c, auto pipe_c, auto f16_c) {
+                    const auto run_v5_w16 = [&](auto noct_c, auto gu_c, auto pipe_c, auto f16_c) {
                         constexpr int NC = decltype(noct_c)::value;
-                        constexpr int W = decltype(w_c)::value;
+                        constexpr bool G = decltype(gu_c)::value;
                         constexpr bool P = decltype(pipe_c)::value;
                         constexpr bool F = decltype(f16_c)::value;
-                        return run(glm_gemm_gu_v5_kernel<NC, W, P, F, false>, ggrid, gblock, smem_v5, a);
+                        return run(glm_gemm_v5_w16_kernel<NC, G, P, F, false>, v5_grid, dim3(512), smem_v5, a);
                     };
-                    const auto disp_gu_v5_nc = [&](auto noct_c, auto f16_c) -> cudaError_t {
-                        if (use_pipe_v5) {
-                            return run_gu_v5(noct_c, std::integral_constant<int, 4>{}, std::true_type{}, f16_c);
+                    const auto disp_v5_gp = [&](auto noct_c, auto f16_c) -> cudaError_t {
+                        if (fuse_gu) {
+                            return use_pipe_v5
+                                ? run_v5_w16(noct_c, std::true_type{}, std::true_type{}, f16_c)
+                                : run_v5_w16(noct_c, std::true_type{}, std::false_type{}, f16_c);
                         }
-                        return wf == 8u
-                            ? run_gu_v5(noct_c, std::integral_constant<int, 8>{}, std::false_type{}, f16_c)
-                            : run_gu_v5(noct_c, std::integral_constant<int, 4>{}, std::false_type{}, f16_c);
+                        return use_pipe_v5
+                            ? run_v5_w16(noct_c, std::false_type{}, std::true_type{}, f16_c)
+                            : run_v5_w16(noct_c, std::false_type{}, std::false_type{}, f16_c);
                     };
-                    const auto disp_gu_v5 = [&](auto f16_c) -> cudaError_t {
-                        if (noct == 4u) return disp_gu_v5_nc(std::integral_constant<int, 4>{}, f16_c);
-                        if (noct == 6u) return disp_gu_v5_nc(std::integral_constant<int, 6>{}, f16_c);
-                        return disp_gu_v5_nc(std::integral_constant<int, 8>{}, f16_c);
+                    const auto disp_v5 = [&](auto f16_c) -> cudaError_t {
+                        if (noct == 4u) return disp_v5_gp(std::integral_constant<int, 4>{}, f16_c);
+                        if (noct == 6u) return disp_v5_gp(std::integral_constant<int, 6>{}, f16_c);
+                        return disp_v5_gp(std::integral_constant<int, 8>{}, f16_c);
                     };
-                    return m.f16_scales ? disp_gu_v5(std::true_type{}) : disp_gu_v5(std::false_type{});
+                    return m.f16_scales ? disp_v5(std::true_type{}) : disp_v5(std::false_type{});
                 }
             }
         }
@@ -5198,7 +5171,7 @@ VecArgs vec_base(const Ctx* c, const ActBufs& b, uint32_t k, bool act16) {
 Mat pass_matrix(Mat m, uint32_t prefill_n, uint32_t n, const char* override_name) {
     if (prefill_n >= 128u && env_u32("LOOPY_GLIMMER_PF_FP4", 0u)) m.split = 1u;
     if (prefill_n >= 32u && env_u32("LOOPY_GLIMMER_DYNAMIC_SPLIT", 0u) && !getenv(override_name)) m.split = 1u;
-    const uint32_t intra_max = env_u32("LOOPY_GLIMMER_INTRA_MAX_N", 64u);
+    const uint32_t intra_max = env_u32("LOOPY_GLIMMER_INTRA_MAX_N", 16u);
     if (n <= intra_max && m.intra_k > 1u && m.intra_k == m.split) {
         // Use zero-external-traffic intra-CTA split-K (y_seg = 1) with identical K partitions.
         m.split = 1u;
@@ -7022,28 +6995,22 @@ int32_t loopy_glm_finalize(uint64_t handle) {
     GLM_TRY(reg_pipe_pair(std::integral_constant<int, 8>{}, std::true_type{},  std::integral_constant<int, 8>{},  std::integral_constant<int, 2>{}));
     GLM_TRY(reg_pipe_pair(std::integral_constant<int, 8>{}, std::false_type{}, std::integral_constant<int, 8>{},  std::integral_constant<int, 3>{}));
     GLM_TRY(reg_pipe_pair(std::integral_constant<int, 8>{}, std::true_type{},  std::integral_constant<int, 8>{},  std::integral_constant<int, 3>{}));
-    // Opt-in dynamic SMEM (>48 KB) for Wave 5 SMEM-staged intra-CTA Split-K (WK=6: 49920 B, WK=8: 66560 B)
-    // and Wave 5 piped GU (NOCT=8, WARPS=4: 49664 B).
-    const auto reg_smem_intra = [&](auto noct_c, auto wn_c, auto wk_c) -> cudaError_t {
+    // Opt-in dynamic SMEM (>48 KB) for Wave 5.1 170-SM balanced WARPS=16 piped GEMM
+    // (NOCT=4: 82176 B, NOCT=6: 90496 B, NOCT=8: 98816 B <= 101376 B on RTX 5090).
+    const auto reg_v5_w16 = [&](auto noct_c, auto gu_c) -> cudaError_t {
         constexpr int NC = decltype(noct_c)::value;
-        constexpr int WN = decltype(wn_c)::value;
-        constexpr int WK = decltype(wk_c)::value;
-        constexpr uint32_t bytes = GLM_SMEM_INTRA_BYTES(WK);
-        GLM_TRY(allow_pipe(reinterpret_cast<const void*>(glm_gemm_smem_intra_kernel<NC, WN, WK, false, false>), bytes));
-        GLM_TRY(allow_pipe(reinterpret_cast<const void*>(glm_gemm_smem_intra_kernel<NC, WN, WK, true, false>), bytes));
+        constexpr bool G = decltype(gu_c)::value;
+        constexpr uint32_t bytes = 2u * GLM_TILED_PIPE_SLAB(NC, 16u);
+        GLM_TRY(allow_pipe(reinterpret_cast<const void*>(glm_gemm_v5_w16_kernel<NC, G, true, false, false>), bytes));
+        GLM_TRY(allow_pipe(reinterpret_cast<const void*>(glm_gemm_v5_w16_kernel<NC, G, true, true, false>), bytes));
         return cudaSuccess;
     };
-    GLM_TRY(reg_smem_intra(std::integral_constant<int, 4>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 6>{}));
-    GLM_TRY(reg_smem_intra(std::integral_constant<int, 6>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 6>{}));
-    GLM_TRY(reg_smem_intra(std::integral_constant<int, 8>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 6>{}));
-    GLM_TRY(reg_smem_intra(std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 6>{}));
-    GLM_TRY(reg_smem_intra(std::integral_constant<int, 6>{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 6>{}));
-    GLM_TRY(reg_smem_intra(std::integral_constant<int, 8>{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 6>{}));
-    GLM_TRY(reg_smem_intra(std::integral_constant<int, 4>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 8>{}));
-    GLM_TRY(reg_smem_intra(std::integral_constant<int, 6>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 8>{}));
-    GLM_TRY(reg_smem_intra(std::integral_constant<int, 8>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 8>{}));
-    GLM_TRY(allow_pipe(reinterpret_cast<const void*>(glm_gemm_gu_v5_kernel<8, 4, true, false, false>), 2u * GLM_TILED_PIPE_SLAB(8, 4)));
-    GLM_TRY(allow_pipe(reinterpret_cast<const void*>(glm_gemm_gu_v5_kernel<8, 4, true, true, false>),  2u * GLM_TILED_PIPE_SLAB(8, 4)));
+    GLM_TRY(reg_v5_w16(std::integral_constant<int, 4>{}, std::false_type{}));
+    GLM_TRY(reg_v5_w16(std::integral_constant<int, 4>{}, std::true_type{}));
+    GLM_TRY(reg_v5_w16(std::integral_constant<int, 6>{}, std::false_type{}));
+    GLM_TRY(reg_v5_w16(std::integral_constant<int, 6>{}, std::true_type{}));
+    GLM_TRY(reg_v5_w16(std::integral_constant<int, 8>{}, std::false_type{}));
+    GLM_TRY(reg_v5_w16(std::integral_constant<int, 8>{}, std::true_type{}));
     std::vector<LayerKV> table;
     for (const Layer& l : c->layers) table.push_back({l.node_k, l.node_v, l.kv_k, l.kv_v});
     GLM_TRY(ar.upload(&c->kv_table, table.data(), table.size()));
