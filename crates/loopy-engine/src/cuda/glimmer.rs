@@ -609,6 +609,15 @@ fn skip_draft_limit(
     Some(cap.min(proposal_len))
 }
 
+/// Resolves `(max_lookup_level, lookup_cap)` respecting `lookup == 0` (lookup disabled).
+#[inline]
+fn effective_lookup_limits(lookup: usize, want_max_256: bool, max_tok: usize) -> (usize, usize) {
+    let max_256 = lookup > 0 && want_max_256 && max_tok >= 256;
+    let max_level = if max_256 { LOOKUP_STEPS.len() - 1 } else { (LOOKUP_STEPS.len() - 1).min(3) };
+    let cap = if max_256 { lookup.max(240) } else { lookup };
+    (max_level, cap)
+}
+
 /// Promotes `lookup_level` after a 100%-accepted lookup skip or linear extension.
 /// Only a fully verified `T128` pass (`used >= 3`) may unlock `T256` (`level == 4`); shorter
 /// cold probes (`T048`/`T064`, `used <= 2`) cap at `T128` (`level == 3`).
@@ -2721,11 +2730,10 @@ impl CudaGlimmerEngine {
         out.push(anchor);
         let mut keep_going = on_token(anchor);
         let mut window = Vec::with_capacity(GLM_MAX_BLOCK);
-        let max_256 = (env_flag("LOOPY_GLIMMER_LOOKUP_MAX_256", true)
-            || env_flag("LOOPY_GLIMMER_LOOKUP_EXT240", false))
-            && self.opts.max_tok >= 256;
-        let max_lookup_level = if max_256 { LOOKUP_STEPS.len() - 1 } else { (LOOKUP_STEPS.len() - 1).min(3) };
-        let lookup_cap = if max_256 { self.opts.lookup.max(240) } else { self.opts.lookup };
+        let want_max_256 = env_flag("LOOPY_GLIMMER_LOOKUP_MAX_256", true)
+            || env_flag("LOOPY_GLIMMER_LOOKUP_EXT240", false);
+        let (max_lookup_level, lookup_cap) =
+            effective_lookup_limits(self.opts.lookup, want_max_256, self.opts.max_tok);
         let lookup_max = lookup_cap.min(self.opts.max_tok.saturating_sub(n_draft + 1));
         let mut lookup_level = 0usize;
         let strong_level = self.opts.lookup_strong_level.min(3).min(max_lookup_level);
@@ -4358,5 +4366,10 @@ mod lookup_tests {
             let g = UnifiedGraftConfig::from_env(true);
             assert!(!g.hybrid_copy_tree && !g.multi_copy && !g.leaf_copy);
         }
+        // `LOOPY_GLIMMER_LOOKUP=0` must strictly disable lookup even when `MAX_256=1` is default!
+        assert_eq!(effective_lookup_limits(0, true, 2048), (3, 0));
+        assert_eq!(effective_lookup_limits(112, true, 2048), (4, 240));
+        assert_eq!(effective_lookup_limits(112, false, 2048), (3, 112));
+        assert_eq!(effective_lookup_limits(112, true, 128), (3, 112));
     }
 }
