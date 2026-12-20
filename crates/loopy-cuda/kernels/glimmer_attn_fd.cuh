@@ -1,5 +1,5 @@
 #pragma once
-// Wave 5.1 Zero-Spill High-Occupancy Target Attention + Vectorized KV + Fast 1-Pass Merge
+// Wave 5.2 Zero-Spill High-Occupancy Target Attention + Vectorized KV + Fast 1-Pass Merge
 // (0-ULP bit-exact with W4.5 at default SWA=2, GLOBAL=2; supports SWA/GLOBAL slices 1..16).
 // Included inside the anonymous namespace of glimmer.cu right before attn_slices().
 
@@ -111,13 +111,16 @@ __global__ void __launch_bounds__(32, 8) glm_kv_v5_kernel(KvArgs a) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// 1. Zero-spill high-occupancy target attention (8 warps/CTA, 0-ULP exact with W4.5):
-//    - Eliminates 96-reg STAGE arrays -> STACK == 0 + 2 CTAs/SM (__launch_bounds__(256, 2))
-//    - 1-step K & 2-step V software pipelining (only 6 regs) hides DRAM/L2 latency
+// 1. Wave 5.2 Zero-Spill Target Attention (8 warps/CTA, 0-ULP exact with W4.5):
+//    - STAGE=true (__launch_bounds__(256, 1), T001..R032): in-place kc/vv full-tile K+V overlap
+//      (drops kn[8][2] -> -32 regs -> ~164 regs << 255 -> STACK == 0!) hiding long-ctx DRAM/L2
+//      latency behind all 32 QK MMAs + all 32 PV MMAs!
+//    - STAGE=false (__launch_bounds__(256, 2), R048..T2048): zero staging/lookahead arrays ->
+//      <= 124 regs -> STACK == 0 + 2 CTAs/SM (16 warps/SM)!
 //    - Split branch-free committed KV loop vs tail tree SMEM/direct loop
 //    - Vectorized 128-bit uint4 tree SMEM build (8x fewer transactions)
 //    - Parallel bank-conflict-free 4-chunk exact warp-order merge direct to `part`
-//      (cuts 9 barriers -> 4, eliminates tot->part copy, overlays qf when spc==1 -> 33 KB tree SMEM)
+//      (cuts 9 barriers -> 4, eliminates tot->part copy, overlays qf when spc==1 -> 33.8 KB SMEM)
 //    - Empty-slice early exit before Q load/RoPE
 // ---------------------------------------------------------------------------------------------
 
@@ -130,69 +133,56 @@ __host__ __forceinline__ size_t attn_v5_smem(uint32_t head_dim, bool tree, bool 
     const size_t merge_bytes = kFdV5MergeFloats * sizeof(float);   // 16,896 B
     const size_t tree_bytes = (tree && !direct) ? attn_tree_smem(head_dim) : 0u;
     if (spc == 1u) {
-        // Phase 1 uses [qf | tree]; Phase 2 overlays [sm_merge] right after [mrow | lrow].
         const size_t phase1 = qf_bytes + tree_bytes;
         const size_t body = phase1 > merge_bytes ? phase1 : merge_bytes;
         return kFdV5MetaBytes + body;
     }
-    // spc > 1 keeps qf alive across slices: [mrow | lrow | qf | sm_merge | tree].
     return kFdV5MetaBytes + qf_bytes + merge_bytes + tree_bytes;
 }
 
-template <int HD, int PREC, typename GetK, typename GetV>
-__device__ __forceinline__ void attn_v5_tile_step(
-    uint32_t tile, uint32_t lane, uint32_t tig,
-    uint32_t fa, uint32_t la, uint32_t fb, uint32_t lb,
-    float kq_scale, const uint32_t* qf,
-    GetK&& get_k, GetV&& get_v,
-    float o[HD / 8][4], float& m0, float& m1, float& l0, float& l1
+// QK MMA body for one step `st`.
+template <int PREC>
+__device__ __forceinline__ void attn_v5_qk_mma(
+    float sc[2][4], const uint32_t* qf, uint32_t st, uint32_t lane,
+    unsigned long long b0, unsigned long long b1
 ) {
-    using u64 = unsigned long long;
-    constexpr uint32_t n_step = static_cast<uint32_t>(HD) / 16u;
-    constexpr uint32_t n_oct = static_cast<uint32_t>(HD) / 8u;
-
-    // QK with 1-step K lookahead (4 extra regs instead of 64-reg kc+kn arrays).
-    float sc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
-    u64 b0 = get_k(0u, 0u);
-    u64 b1 = get_k(0u, 1u);
-    #pragma unroll 1
-    for (uint32_t st = 0u; st < n_step; ++st) {
-        u64 nb0 = 0ull, nb1 = 0ull;
-        if (st + 1u < n_step) {
-            nb0 = get_k(st + 1u, 0u);
-            nb1 = get_k(st + 1u, 1u);
+    const uint4 ah = *reinterpret_cast<const uint4*>(qf + (st * 32u + lane) * 4u);
+    if constexpr (PREC == 2) {
+        const uint4 ao = *reinterpret_cast<const uint4*>(qf + kAttnQf + (st * 32u + lane) * 4u);
+        const uint32_t b0_lo_u = static_cast<uint32_t>(b0);
+        const uint32_t b0_hi_u = static_cast<uint32_t>(b0 >> 32);
+        const float2 k0_lo = __half22float2(*reinterpret_cast<const __half2*>(&b0_lo_u));
+        const float2 k0_hi = __half22float2(*reinterpret_cast<const __half2*>(&b0_hi_u));
+        mma_tf32(sc[0], ah.x, ah.y, ah.z, ah.w, __float_as_uint(k0_lo.x), __float_as_uint(k0_hi.x));
+        mma_tf32(sc[0], ao.x, ao.y, ao.z, ao.w, __float_as_uint(k0_lo.y), __float_as_uint(k0_hi.y));
+        const uint32_t b1_lo_u = static_cast<uint32_t>(b1);
+        const uint32_t b1_hi_u = static_cast<uint32_t>(b1 >> 32);
+        const float2 k1_lo = __half22float2(*reinterpret_cast<const __half2*>(&b1_lo_u));
+        const float2 k1_hi = __half22float2(*reinterpret_cast<const __half2*>(&b1_hi_u));
+        mma_tf32(sc[1], ah.x, ah.y, ah.z, ah.w, __float_as_uint(k1_lo.x), __float_as_uint(k1_hi.x));
+        mma_tf32(sc[1], ao.x, ao.y, ao.z, ao.w, __float_as_uint(k1_lo.y), __float_as_uint(k1_hi.y));
+    } else if constexpr (PREC == 3) {
+        mma_bf16(sc[0], ah.x, ah.y, ah.z, ah.w, h2_to_bf2(static_cast<uint32_t>(b0)), h2_to_bf2(static_cast<uint32_t>(b0 >> 32)));
+        mma_bf16(sc[1], ah.x, ah.y, ah.z, ah.w, h2_to_bf2(static_cast<uint32_t>(b1)), h2_to_bf2(static_cast<uint32_t>(b1 >> 32)));
+    } else {
+        mma_f16(sc[0], ah.x, ah.y, ah.z, ah.w, static_cast<uint32_t>(b0), static_cast<uint32_t>(b0 >> 32));
+        mma_f16(sc[1], ah.x, ah.y, ah.z, ah.w, static_cast<uint32_t>(b1), static_cast<uint32_t>(b1 >> 32));
+        if constexpr (PREC == 0 || PREC == 4) {
+            const uint4 al = *reinterpret_cast<const uint4*>(qf + kAttnQf + (st * 32u + lane) * 4u);
+            mma_f16(sc[0], al.x, al.y, al.z, al.w, static_cast<uint32_t>(b0), static_cast<uint32_t>(b0 >> 32));
+            mma_f16(sc[1], al.x, al.y, al.z, al.w, static_cast<uint32_t>(b1), static_cast<uint32_t>(b1 >> 32));
         }
-        const uint4 ah = *reinterpret_cast<const uint4*>(qf + (st * 32u + lane) * 4u);
-        if constexpr (PREC == 2) {
-            const uint4 ao = *reinterpret_cast<const uint4*>(qf + kAttnQf + (st * 32u + lane) * 4u);
-            const uint32_t b0_lo_u = static_cast<uint32_t>(b0);
-            const uint32_t b0_hi_u = static_cast<uint32_t>(b0 >> 32);
-            const float2 k0_lo = __half22float2(*reinterpret_cast<const __half2*>(&b0_lo_u));
-            const float2 k0_hi = __half22float2(*reinterpret_cast<const __half2*>(&b0_hi_u));
-            mma_tf32(sc[0], ah.x, ah.y, ah.z, ah.w, __float_as_uint(k0_lo.x), __float_as_uint(k0_hi.x));
-            mma_tf32(sc[0], ao.x, ao.y, ao.z, ao.w, __float_as_uint(k0_lo.y), __float_as_uint(k0_hi.y));
-            const uint32_t b1_lo_u = static_cast<uint32_t>(b1);
-            const uint32_t b1_hi_u = static_cast<uint32_t>(b1 >> 32);
-            const float2 k1_lo = __half22float2(*reinterpret_cast<const __half2*>(&b1_lo_u));
-            const float2 k1_hi = __half22float2(*reinterpret_cast<const __half2*>(&b1_hi_u));
-            mma_tf32(sc[1], ah.x, ah.y, ah.z, ah.w, __float_as_uint(k1_lo.x), __float_as_uint(k1_hi.x));
-            mma_tf32(sc[1], ao.x, ao.y, ao.z, ao.w, __float_as_uint(k1_lo.y), __float_as_uint(k1_hi.y));
-        } else if constexpr (PREC == 3) {
-            mma_bf16(sc[0], ah.x, ah.y, ah.z, ah.w, h2_to_bf2(static_cast<uint32_t>(b0)), h2_to_bf2(static_cast<uint32_t>(b0 >> 32)));
-            mma_bf16(sc[1], ah.x, ah.y, ah.z, ah.w, h2_to_bf2(static_cast<uint32_t>(b1)), h2_to_bf2(static_cast<uint32_t>(b1 >> 32)));
-        } else {
-            mma_f16(sc[0], ah.x, ah.y, ah.z, ah.w, static_cast<uint32_t>(b0), static_cast<uint32_t>(b0 >> 32));
-            mma_f16(sc[1], ah.x, ah.y, ah.z, ah.w, static_cast<uint32_t>(b1), static_cast<uint32_t>(b1 >> 32));
-            if constexpr (PREC == 0 || PREC == 4) {
-                const uint4 al = *reinterpret_cast<const uint4*>(qf + kAttnQf + (st * 32u + lane) * 4u);
-                mma_f16(sc[0], al.x, al.y, al.z, al.w, static_cast<uint32_t>(b0), static_cast<uint32_t>(b0 >> 32));
-                mma_f16(sc[1], al.x, al.y, al.z, al.w, static_cast<uint32_t>(b1), static_cast<uint32_t>(b1 >> 32));
-            }
-        }
-        b0 = nb0;
-        b1 = nb1;
     }
+}
 
+// Softmax mask + rescale + P-fragment pack (0-ULP identical to glm_attn_mma_kernel).
+template <int HD, int PREC>
+__device__ __forceinline__ void attn_v5_softmax_pack(
+    uint32_t tile, uint32_t tig, uint32_t kmin, uint32_t p, bool row0_ok, bool row1_ok,
+    float kq_scale, float sc[2][4], float o[HD / 8][4],
+    float& m0, float& m1, float& l0, float& l1, uint32_t ph[4], uint32_t pl[4]
+) {
+    constexpr uint32_t n_oct = static_cast<uint32_t>(HD) / 8u;
     float t0m = -INFINITY;
     float t1m = -INFINITY;
     #pragma unroll
@@ -200,8 +190,8 @@ __device__ __forceinline__ void attn_v5_tile_step(
         #pragma unroll
         for (uint32_t i = 0u; i < 4u; ++i) {
             const uint32_t key = tile * 16u + oc * 8u + 2u * tig + (i & 1u);
-            const bool in = i < 2u ? (key >= fa && key <= la) : (key >= fb && key <= lb);
-            const float v = in ? sc[oc][i] * kq_scale : -INFINITY;
+            const bool ok = (i < 2u ? row0_ok : row1_ok) && (key >= kmin && key <= p);
+            const float v = ok ? sc[oc][i] * kq_scale : -INFINITY;
             sc[oc][i] = v;
             if (i < 2u) t0m = fmaxf(t0m, v);
             else t1m = fmaxf(t1m, v);
@@ -228,9 +218,6 @@ __device__ __forceinline__ void attn_v5_tile_step(
         m0 = n0;
         m1 = n1;
     }
-
-    uint32_t ph[4];
-    uint32_t pl[4];
     #pragma unroll
     for (uint32_t oc = 0u; oc < 2u; ++oc) {
         const float pr0 = sc[oc][0] == -INFINITY ? 0.0f : expf(sc[oc][0] - m0);
@@ -264,33 +251,57 @@ __device__ __forceinline__ void attn_v5_tile_step(
             pl[oc * 2u + 1u] = pack_h2(lw2, lw3);
         }
     }
+}
 
-    // PV with 1-step V lookahead (2 extra regs instead of 32-reg vv[16] array).
-    u64 b = get_v(0u);
-    #pragma unroll
-    for (uint32_t oc = 0u; oc < n_oct; ++oc) {
-        const u64 nb = (oc + 1u < n_oct) ? get_v(oc + 1u) : 0ull;
-        if constexpr (PREC == 2) {
-            const uint32_t b_lo_u = static_cast<uint32_t>(b);
-            const uint32_t b_hi_u = static_cast<uint32_t>(b >> 32);
-            const float2 v_lo = __half22float2(*reinterpret_cast<const __half2*>(&b_lo_u));
-            const float2 v_hi = __half22float2(*reinterpret_cast<const __half2*>(&b_hi_u));
-            mma_tf32(o[oc], ph[0], ph[1], ph[2], ph[3], __float_as_uint(v_lo.x), __float_as_uint(v_hi.x));
-            mma_tf32(o[oc], pl[0], pl[1], pl[2], pl[3], __float_as_uint(v_lo.y), __float_as_uint(v_hi.y));
-        } else if constexpr (PREC == 3 || PREC == 4) {
-            mma_bf16(o[oc], ph[0], ph[1], ph[2], ph[3], h2_to_bf2(static_cast<uint32_t>(b)), h2_to_bf2(static_cast<uint32_t>(b >> 32)));
-        } else {
-            mma_f16(o[oc], ph[0], ph[1], ph[2], ph[3], static_cast<uint32_t>(b), static_cast<uint32_t>(b >> 32));
-            if constexpr (PREC == 0) {
-                mma_f16(o[oc], pl[0], pl[1], pl[2], pl[3], static_cast<uint32_t>(b), static_cast<uint32_t>(b >> 32));
-            }
+// PV MMA body for one octet `oc`.
+template <int PREC>
+__device__ __forceinline__ void attn_v5_pv_mma(
+    float o_oc[4], const uint32_t ph[4], const uint32_t pl[4], unsigned long long b
+) {
+    if constexpr (PREC == 2) {
+        const uint32_t b_lo_u = static_cast<uint32_t>(b);
+        const uint32_t b_hi_u = static_cast<uint32_t>(b >> 32);
+        const float2 v_lo = __half22float2(*reinterpret_cast<const __half2*>(&b_lo_u));
+        const float2 v_hi = __half22float2(*reinterpret_cast<const __half2*>(&b_hi_u));
+        mma_tf32(o_oc, ph[0], ph[1], ph[2], ph[3], __float_as_uint(v_lo.x), __float_as_uint(v_hi.x));
+        mma_tf32(o_oc, pl[0], pl[1], pl[2], pl[3], __float_as_uint(v_lo.y), __float_as_uint(v_hi.y));
+    } else if constexpr (PREC == 3 || PREC == 4) {
+        mma_bf16(o_oc, ph[0], ph[1], ph[2], ph[3], h2_to_bf2(static_cast<uint32_t>(b)), h2_to_bf2(static_cast<uint32_t>(b >> 32)));
+    } else {
+        mma_f16(o_oc, ph[0], ph[1], ph[2], ph[3], static_cast<uint32_t>(b), static_cast<uint32_t>(b >> 32));
+        if constexpr (PREC == 0) {
+            mma_f16(o_oc, pl[0], pl[1], pl[2], pl[3], static_cast<uint32_t>(b), static_cast<uint32_t>(b >> 32));
         }
-        b = nb;
     }
 }
 
-template <int HD, int PREC, bool DIRECT, bool APPEND, bool PDL = false>
-__global__ void __launch_bounds__(256, 2) glm_attn_mma_v5_kernel(AttnMmaArgs a) {
+// Direct (zero staging) tile step used for STAGE=false (<=124 regs, 2 CTAs/SM) and tree tail tiles.
+template <int HD, int PREC, typename GetK, typename GetV>
+__device__ __forceinline__ void attn_v5_tile_direct(
+    uint32_t tile, uint32_t lane, uint32_t tig,
+    uint32_t kmin, uint32_t p, bool row0_ok, bool row1_ok,
+    float kq_scale, const uint32_t* qf,
+    GetK&& get_k, GetV&& get_v,
+    float o[HD / 8][4], float& m0, float& m1, float& l0, float& l1
+) {
+    constexpr uint32_t n_step = static_cast<uint32_t>(HD) / 16u;
+    constexpr uint32_t n_oct = static_cast<uint32_t>(HD) / 8u;
+    float sc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+    #pragma unroll 1
+    for (uint32_t st = 0u; st < n_step; ++st) {
+        attn_v5_qk_mma<PREC>(sc, qf, st, lane, get_k(st, 0u), get_k(st, 1u));
+    }
+    uint32_t ph[4];
+    uint32_t pl[4];
+    attn_v5_softmax_pack<HD, PREC>(tile, tig, kmin, p, row0_ok, row1_ok, kq_scale, sc, o, m0, m1, l0, l1, ph, pl);
+    #pragma unroll
+    for (uint32_t oc = 0u; oc < n_oct; ++oc) {
+        attn_v5_pv_mma<PREC>(o[oc], ph, pl, get_v(oc));
+    }
+}
+
+template <int HD, bool STAGE, int PREC, bool DIRECT, bool APPEND, bool PDL = false>
+__global__ void __launch_bounds__(256, STAGE ? 1 : 2) glm_attn_mma_v5_kernel(AttnMmaArgs a) {
     extern __shared__ __align__(16) uint32_t smu[];
     float* mrow = reinterpret_cast<float*>(smu);                     // [8][16] (512 B)
     float* lrow = mrow + kAttnWarps * 16u;                           // [8][16] (512 B)
@@ -300,6 +311,7 @@ __global__ void __launch_bounds__(256, 2) glm_attn_mma_v5_kernel(AttnMmaArgs a) 
     using u64 = unsigned long long;
     constexpr uint32_t hd = static_cast<uint32_t>(HD);
     constexpr uint32_t epl = hd / 32u;
+    constexpr uint32_t n_step = hd / 16u;
     constexpr uint32_t n_oct = hd / 8u;
     const uint32_t stride = attn_part_stride(hd);
 
@@ -313,8 +325,10 @@ __global__ void __launch_bounds__(256, 2) glm_attn_mma_v5_kernel(AttnMmaArgs a) 
     const uint32_t pos0 = loopy_ld_act(&a.st->pos0);
     const bool tree = !APPEND && a.tree != nullptr;
     const uint32_t dep = tree ? loopy_ld_act(&a.tree->depth[tg]) : 0u;
-    if (APPEND && blockIdx.z + 1u == gridDim.z && warp == 0u) {
-        fd_write_kv<HD>(a.append, c, 0u, lane);
+    if constexpr (APPEND) {
+        if (blockIdx.z + 1u == gridDim.z && warp == 0u) {
+            fd_write_kv<HD>(a.append, c, 0u, lane);
+        }
     }
 
     const uint32_t p = tree ? (pos0 + dep) : (pos0 + tg);
@@ -356,7 +370,7 @@ __global__ void __launch_bounds__(256, 2) glm_attn_mma_v5_kernel(AttnMmaArgs a) 
     if (need_sm) {
         __half* sk = reinterpret_cast<__half*>(qf + 2u * kAttnQf);
         __half* sv = sk + (kTreeTiles * 16u) * HD;
-        constexpr uint32_t kRowVec = hd / 8u; // 16 for HD=128, 8 for HD=64
+        constexpr uint32_t kRowVec = hd / 8u;
         const uint32_t sm_vec = n_tree_tiles * 16u * kRowVec;
         for (uint32_t i = threadIdx.x; i < sm_vec; i += 256u) {
             const uint32_t lk = i / kRowVec;
@@ -445,10 +459,8 @@ __global__ void __launch_bounds__(256, 2) glm_attn_mma_v5_kernel(AttnMmaArgs a) 
     }
     __syncthreads();
 
-    const uint32_t fa = grp < group ? kmin : 1u;
-    const uint32_t la = grp < group ? p : 0u;
-    const uint32_t fb = (grp + 8u) < group ? kmin : 1u;
-    const uint32_t lb = (grp + 8u) < group ? p : 0u;
+    const bool row0_ok = grp < group;
+    const bool row1_ok = (grp + 8u) < group;
     const uint64_t k_oct = static_cast<uint64_t>(8u) * a.n_kv_heads * hd;
 
     for (uint32_t sl = sl_first; sl < sl_end; ++sl) {
@@ -468,16 +480,59 @@ __global__ void __launch_bounds__(256, 2) glm_attn_mma_v5_kernel(AttnMmaArgs a) 
 
         // 1. Branch-free committed KV cache loop (98%+ of tiles).
         const uint32_t fast_end = min(run1, tile_sm);
-        for (uint32_t tile = run0; tile < fast_end; ++tile) {
-            const __half* k0 = a.kv_k + (static_cast<uint64_t>(tile * 16u + grp) * a.n_kv_heads + c) * hd + tig * 4u;
-            const __half* vt = a.kv_v + (static_cast<uint64_t>(tile) * a.n_kv_heads + c) * hd * 16u + grp * 16u + tig * 4u;
-            const auto get_k = [&](uint32_t st, uint32_t h) -> u64 {
-                return loopy_ld_act(reinterpret_cast<const u64*>(k0 + h * k_oct + st * 16u));
-            };
-            const auto get_v = [&](uint32_t oc) -> u64 {
-                return loopy_ld_act(reinterpret_cast<const u64*>(vt + oc * 128u));
-            };
-            attn_v5_tile_step<HD, PREC>(tile, lane, tig, fa, la, fb, lb, a.kq_scale, qf, get_k, get_v, o, m0, m1, l0, l1);
+        if constexpr (STAGE) {
+            // In-place kc/vv full-tile K+V overlap: 0 kn[8][2] regs (-32 regs -> STACK == 0!).
+            u64 kc[n_step][2];
+            if (run0 < fast_end) {
+                const __half* k0 = a.kv_k + (static_cast<uint64_t>(run0 * 16u + grp) * a.n_kv_heads + c) * hd + tig * 4u;
+                #pragma unroll
+                for (uint32_t st = 0u; st < n_step; ++st) {
+                    kc[st][0] = loopy_ld_act(reinterpret_cast<const u64*>(k0 + st * 16u));
+                    kc[st][1] = loopy_ld_act(reinterpret_cast<const u64*>(k0 + k_oct + st * 16u));
+                }
+            }
+            for (uint32_t tile = run0; tile < fast_end; ++tile) {
+                // Issue V loads BEFORE QK -> overlapped with all 32 QK MMAs + softmax.
+                u64 vv[n_oct];
+                const __half* vt = a.kv_v + (static_cast<uint64_t>(tile) * a.n_kv_heads + c) * hd * 16u + grp * 16u + tig * 4u;
+                #pragma unroll
+                for (uint32_t oc = 0u; oc < n_oct; ++oc) {
+                    vv[oc] = loopy_ld_act(reinterpret_cast<const u64*>(vt + oc * 128u));
+                }
+                float sc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+                #pragma unroll
+                for (uint32_t st = 0u; st < n_step; ++st) {
+                    attn_v5_qk_mma<PREC>(sc, qf, st, lane, kc[st][0], kc[st][1]);
+                }
+                uint32_t ph[4];
+                uint32_t pl[4];
+                attn_v5_softmax_pack<HD, PREC>(tile, tig, kmin, p, row0_ok, row1_ok, a.kq_scale, sc, o, m0, m1, l0, l1, ph, pl);
+                // kc is DEAD: overwrite in-place with tile+1 K loads -> overlapped with all 32 PV MMAs!
+                if (tile + 1u < fast_end) {
+                    const __half* kn0 = a.kv_k + (static_cast<uint64_t>((tile + 1u) * 16u + grp) * a.n_kv_heads + c) * hd + tig * 4u;
+                    #pragma unroll
+                    for (uint32_t st = 0u; st < n_step; ++st) {
+                        kc[st][0] = loopy_ld_act(reinterpret_cast<const u64*>(kn0 + st * 16u));
+                        kc[st][1] = loopy_ld_act(reinterpret_cast<const u64*>(kn0 + k_oct + st * 16u));
+                    }
+                }
+                #pragma unroll
+                for (uint32_t oc = 0u; oc < n_oct; ++oc) {
+                    attn_v5_pv_mma<PREC>(o[oc], ph, pl, vv[oc]);
+                }
+            }
+        } else {
+            for (uint32_t tile = run0; tile < fast_end; ++tile) {
+                const __half* k0 = a.kv_k + (static_cast<uint64_t>(tile * 16u + grp) * a.n_kv_heads + c) * hd + tig * 4u;
+                const __half* vt = a.kv_v + (static_cast<uint64_t>(tile) * a.n_kv_heads + c) * hd * 16u + grp * 16u + tig * 4u;
+                const auto get_k = [&](uint32_t st, uint32_t h) -> u64 {
+                    return loopy_ld_act(reinterpret_cast<const u64*>(k0 + h * k_oct + st * 16u));
+                };
+                const auto get_v = [&](uint32_t oc) -> u64 {
+                    return loopy_ld_act(reinterpret_cast<const u64*>(vt + oc * 128u));
+                };
+                attn_v5_tile_direct<HD, PREC>(tile, lane, tig, kmin, p, row0_ok, row1_ok, a.kq_scale, qf, get_k, get_v, o, m0, m1, l0, l1);
+            }
         }
 
         // 2. Tree tail loop (only 1..3 tiles >= tile_sm on the final slice).
@@ -515,7 +570,7 @@ __global__ void __launch_bounds__(256, 2) glm_attn_mma_v5_kernel(AttnMmaArgs a) 
                         }
                         return word;
                     };
-                    attn_v5_tile_step<HD, PREC>(tile, lane, tig, fa, la, fb, lb, a.kq_scale, qf, get_k, get_v, o, m0, m1, l0, l1);
+                    attn_v5_tile_direct<HD, PREC>(tile, lane, tig, kmin, p, row0_ok, row1_ok, a.kq_scale, qf, get_k, get_v, o, m0, m1, l0, l1);
                 } else {
                     const __half* sk = reinterpret_cast<const __half*>(qf + 2u * kAttnQf);
                     const __half* sv = sk + (kTreeTiles * 16u) * HD;
@@ -527,7 +582,7 @@ __global__ void __launch_bounds__(256, 2) glm_attn_mma_v5_kernel(AttnMmaArgs a) 
                     const auto get_v = [&](uint32_t oc) -> u64 {
                         return *reinterpret_cast<const u64*>(sv_t + grp * 16u + tig * 4u + oc * 128u);
                     };
-                    attn_v5_tile_step<HD, PREC>(tile, lane, tig, fa, la, fb, lb, a.kq_scale, qf, get_k, get_v, o, m0, m1, l0, l1);
+                    attn_v5_tile_direct<HD, PREC>(tile, lane, tig, kmin, p, row0_ok, row1_ok, a.kq_scale, qf, get_k, get_v, o, m0, m1, l0, l1);
                 }
             }
         }
@@ -562,8 +617,6 @@ __global__ void __launch_bounds__(256, 2) glm_attn_mma_v5_kernel(AttnMmaArgs a) 
             : reinterpret_cast<float*>(qf + 2u * kAttnQf);
 
         // Parallel bank-conflict-free exact 0..7 warp merge directly to `part` in 4-octet (32-dim) chunks.
-        // 0-ULP identical to the serial warp loop: ((v0 + v1) + ... + v7), with 4 barriers instead of 9
-        // and zero tot->part copy!
         constexpr uint32_t kChunks = n_oct / 4u; // 4 for HD=128, 2 for HD=64
         const uint32_t out_row = threadIdx.x >> 4;
         const uint32_t out_col2 = (threadIdx.x & 15u) * 2u;
@@ -668,7 +721,6 @@ __global__ void __launch_bounds__(FUSED ? 512 : 256) glm_attn_merge_v5_kernel(At
         float lsum = 0.0f;
         float v[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
         if constexpr (NS == 2) {
-            // Only lanes oct==0 and oct==1 load m/l for slices 0 and 1, then broadcast.
             float m_my = -INFINITY;
             float l_my = 0.0f;
             if (active && oct < 2u) {
@@ -847,7 +899,7 @@ __global__ void __launch_bounds__(FUSED ? 512 : 256) glm_attn_merge_v5_kernel(At
 }
 
 // ---------------------------------------------------------------------------------------------
-// 3. Host launch helpers for Wave 5.1 target KV, zero-spill attention, and fast merge.
+// 3. Host launch helpers for Wave 5.2 target KV, zero-spill attention, and fast merge.
 // ---------------------------------------------------------------------------------------------
 
 bool target_attn_fd_enabled() {
@@ -875,7 +927,7 @@ cudaError_t launch_attn_v5(
     at.single_out = out;
     at.gate = gate_off;
 
-    // 33 KB tree SMEM allows up to 3 CTAs/SM on RTX 5090 (sm_120, 100 KB SMEM) before collapsing spc.
+    // 33.8 KB tree SMEM allows up to 3 CTAs/SM on RTX 5090 (sm_120, 100 KB SMEM) before collapsing spc.
     // Keep spc == 1 for SMEM-tree passes so dynamic SMEM stays <= 33.8 KB (< 48 KB default limit).
     const uint32_t max_cta_per_sm = env_u32("LOOPY_GLIMMER_ATTN_MAX_CTA_PER_SM", 3u);
     at.spc = 1u;
@@ -885,6 +937,10 @@ cudaError_t launch_attn_v5(
         }
     }
     const uint32_t nz = (at.n_slice + at.spc - 1u) / at.spc;
+    const uint32_t stage_mode = env_u32("LOOPY_GLIMMER_ATTN_V5_STAGE", 0u);
+    const bool stage = (stage_mode == 1u) ? true
+                     : (stage_mode == 2u) ? false
+                     : (at.n_kv_heads * at.n_tok * nz <= ln.n_sm);
     const dim3 grid(at.n_kv_heads, at.n_tok, nz);
     const size_t smem = attn_v5_smem(at.head_dim, at.tree != nullptr, at.direct, at.spc);
     ln.tag = tag;
@@ -894,12 +950,14 @@ cudaError_t launch_attn_v5(
         constexpr bool P = decltype(pdl_c)::value;
         constexpr int PR = decltype(prec_c)::value;
         if (at.append.st != nullptr) {
-            return ln.run(glm_attn_mma_v5_kernel<HD, PR, false, true, P>, grid, dim3(256), smem, at);
+            return ln.run(glm_attn_mma_v5_kernel<HD, true, PR, false, true, P>, grid, dim3(256), smem, at);
         }
         if (at.direct) {
-            return ln.run(glm_attn_mma_v5_kernel<HD, PR, true, false, P>, grid, dim3(256), smem, at);
+            return ln.run(glm_attn_mma_v5_kernel<HD, true, PR, true, false, P>, grid, dim3(256), smem, at);
         }
-        return ln.run(glm_attn_mma_v5_kernel<HD, PR, false, false, P>, grid, dim3(256), smem, at);
+        return stage
+            ? ln.run(glm_attn_mma_v5_kernel<HD, true, PR, false, false, P>, grid, dim3(256), smem, at)
+            : ln.run(glm_attn_mma_v5_kernel<HD, false, PR, false, false, P>, grid, dim3(256), smem, at);
     };
     const auto dispatch = [&](auto dim, auto pdl_c) {
         constexpr int HD = decltype(dim)::value;
