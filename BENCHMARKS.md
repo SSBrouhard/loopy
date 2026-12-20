@@ -103,33 +103,33 @@ The Base GGUF runs `Inkling-2-Mini-Base-NVFP4.gguf` at `22.9 GB`, with native NV
 ### Muse Glimmer 1.5 30B on one RTX 5090
 
 <picture>
-  <source media="(prefers-color-scheme: light)" srcset="bench/results/loopy_glimmer_5090_v45_light.png">
-  <img src="bench/results/loopy_glimmer_5090_v45.png" alt="Muse Glimmer 1.5 30B — sustained on one RTX 5090. Loopy reaches 411.9 tok/s sustained DFlash-2 decode across 120 prompts, 6,818 tok/s pp2048 prefill, and 99.5 tok/s plain decode (104.3 tg128).">
+  <source media="(prefers-color-scheme: light)" srcset="bench/results/loopy_glimmer_5090_v56_light.png">
+  <img src="bench/results/loopy_glimmer_5090_v56.png" alt="Muse Glimmer 1.5 30B — sustained on one RTX 5090. Loopy reaches 433.8 tok/s sustained DFlash-2 decode across 120 prompts, 6,890 tok/s pp2048 prefill, and 101.8 tok/s plain decode (105.7 tg128).">
 </picture>
 
-On December 20, 2026, the updated [RTX 5090 preset](scripts/glimmer_5090.sh) (`Wave 4.5`) reached **411.9 tok/s** sustained across the [120-prompt suite](bench/results/glimmer_loopy_5090_v45_eval.json) (`+23.0%` over the initial port, `+5.6%` over `v3` at `390.1 tok/s`, **`1.77x`** over saved `llama.cpp`), **286.4 tok/s** on the 3×3,000-token orbital simulator (**`1.81x`** over `llama.cpp`), **99.5 tok/s** plain decode on the 4-prompt suite (`104.3 tok/s` `tg128`, **`1.18x`**), and **6,818 tok/s** `pp2048` prefill (**`1.43x`**).
+On December 20, 2026, the updated [RTX 5090 preset](scripts/glimmer_5090.sh) (`Wave 5.6`) reached **433.8 tok/s** sustained across the [120-prompt suite](bench/results/glimmer_loopy_5090_eval_w56.json) (`+29.5%` over the initial port, `+5.3%` over `Wave 4.5` at `411.9 tok/s`, **`1.86x`** over saved `llama.cpp`), **302.6 tok/s** on the [3×3,000-token orbital simulator](bench/results/glimmer_loopy_5090_orbital_w56.json) (**`1.92x`** over `llama.cpp`), **101.8 tok/s** plain decode on the 4-prompt suite (`105.7 tok/s` `tg128`, **`1.19x`**), and **6,890 tok/s** `pp2048` prefill (**`1.45x`**).
 
-| Metric | `loopy` (Wave 4.5) | `llama.cpp` | Speedup |
+| Metric | `loopy` (Wave 5.6) | `llama.cpp` | Speedup |
 | --- | ---: | ---: | ---: |
-| DFlash-2, all 120 prompts (sustained) | **`411.9 tok/s`** | `233.2 tok/s` | **`1.77x`** |
-| MT-Bench, 80 | `358.0 tok/s` | `209.7 tok/s` | `1.71x` |
-| CanItEdit code edits, 20 | `507.9 tok/s` | `273.2 tok/s` | `1.86x` |
-| CNN/DailyMail summaries, 20 | `666.8 tok/s` | `326.8 tok/s` | `2.04x` |
-| DFlash-2, orbital (3×3,000) | **`286.4 tok/s`** | `157.9 tok/s` | **`1.81x`** |
-| DFlash-2, 4-prompt peak suite mean | `1,782 tok/s` | `352 tok/s` | `5.06x` |
-| Plain decode, 4-prompt mean | `99.5 tok/s` | `88.6 tok/s` | `1.12x` |
-| Plain decode, orbital | `97.4 tok/s` | `87.4 tok/s` | `1.11x` |
-| Synthetic `tg128` (target-only) | **`104.3 tok/s`** | `88.6 tok/s` | **`1.18x`** |
-| Prefill `pp2048` | **`6,818.5 tok/s`** | `4,766 tok/s` | **`1.43x`** |
-| Prefill `pp512` / `pp128` | `7,002` / `5,781 tok/s` | — | — |
+| DFlash-2, all 120 prompts (sustained) | **`433.8 tok/s`** | `233.2 tok/s` | **`1.86x`** |
+| MT-Bench, 80 | `378.3 tok/s` | `209.7 tok/s` | `1.80x` |
+| CanItEdit code edits, 20 | `530.1 tok/s` | `273.2 tok/s` | `1.94x` |
+| CNN/DailyMail summaries, 20 | `693.8 tok/s` | `326.8 tok/s` | `2.12x` |
+| DFlash-2, orbital (3×3,000) | **`302.6 tok/s`** | `157.9 tok/s` | **`1.92x`** |
+| DFlash-2, 4-prompt peak suite mean | `1,922 tok/s` | `352 tok/s` | `5.46x` |
+| Plain decode, 4-prompt mean | `101.8 tok/s` | `88.6 tok/s` | `1.15x` |
+| Plain decode, orbital | `98.8 tok/s` | `87.4 tok/s` | `1.13x` |
+| Synthetic `tg128` (target-only) | **`105.7 tok/s`** | `88.6 tok/s` | **`1.19x`** |
+| Prefill `pp2048` | **`6,890.0 tok/s`** | `4,766 tok/s` | **`1.45x`** |
+| Prefill `pp512` / `pp128` | `7,219` / `5,915 tok/s` | — | — |
 | Bonus `v3 int16` orbital (PPL `8.89769`) | `213.7 tok/s` | `157.9 tok/s` | `1.35x` |
 
-- **Exactness and quality:** `loopy` matched its own fresh plain greedy output on **120/120** eval prompts (`114,403/114,403` tokens; per-prompt median `444.5 tok/s`, p10 `273.2`, p90 `684.8`, faster than `llama.cpp` on `119/120`) and **9,000/9,000** orbital tokens. On WikiText-2 (`32,704` tokens), Wave 4.5 `int8` scores PPL **`9.00165`** (better than `v3`'s `9.00551` and the original `9.00979`). The `v3 int16` (`F16_SCALES=0`) parity run in [glimmer_ppl_v3.json](bench/results/glimmer_ppl_v3.json) scores PPL **`8.89769`** (≤ `llama.cpp` `8.90105`, `99.07%` top-1 agreement).
+- **Exactness and quality:** `loopy` matched its own fresh plain greedy output on **120/120** eval prompts (`114,403/114,403` tokens; per-prompt median `467.7 tok/s`, p10 `280.8`, p90 `716.8`, faster than `llama.cpp` on `119/120`) and **9,000/9,000** orbital tokens. On WikiText-2 (`32,704` tokens), Wave 5.6 `int8` scores PPL **`9.00165`** (0-ULP bit-exact to Wave 4.5, better than `v3`'s `9.00551` and the original `9.00979`). The `v3 int16` (`F16_SCALES=0`) parity run in [glimmer_ppl_v3.json](bench/results/glimmer_ppl_v3.json) scores PPL **`8.89769`** (≤ `llama.cpp` `8.90105`, `99.07%` top-1 agreement).
 - **What changed:**
-  - *Target CUDA kernels:* nibble-half interleaved W4A8 GEMMs (`1.5`-op unpack), 2-stage `cp.async` pipelining, 0-ULP hybrid intra-CTA split-K (`T001` at `9.60 ms`), compact `f16` G256 scales, `FUSE_GU_MAX=64`, 2-slice exact attention merge, and a 2-stage SMEM-tiled 1-bit coarse → exact 4-bit G256 refine target LM head (`M=1024`, 100% bit-exact across all 114,403 tokens).
-  - *DFlash-2 drafter:* cut real draft latency from `2.81 ms` (orig) / `1.85 ms` (`v3`) → **`1.35 ms/step`**, using native FP8 Tensor Core `mma.m16n8k32.e4m3` conv projections, signed `Q3_G64` 3-bit FFN, SMEM-staged coalesced 1-bit drafter LM head, branchless fused-KV attention, and `lse_topM` tail-mass export.
-  - *Speculative decoding:* depth-32 adaptive expected-value trees calibrated to the measured 5090 verify curve, unlimited-length Suffix Automaton (`SamLookup`) with multi-branch leaf grafting, cold-skip ramp protection, and tree-preserving 2-block chaining.
-- **Details and artifacts:** full 120-prompt Wave 4.5 results are in [glimmer_loopy_5090_v45_eval.json](bench/results/glimmer_loopy_5090_v45_eval.json). Earlier `v3` (`390.1 tok/s`) stage-by-stage progression, roofline analysis, timing controls, WikiText-2 protocol, and reproduction commands live in [bench/results/glimmer_stages.md](bench/results/glimmer_stages.md), [glimmer_loopy_5090_v3_eval.json](bench/results/glimmer_loopy_5090_v3_eval.json), [glimmer_loopy_5090_v3_orbital.json](bench/results/glimmer_loopy_5090_v3_orbital.json), [glimmer_loopy_5090_v3_prefill.json](bench/results/glimmer_loopy_5090_v3_prefill.json), [glimmer_loopy_5090_v3_prefill_after.json](bench/results/glimmer_loopy_5090_v3_prefill_after.json), [glimmer_loopy_5090_v3_prefill_target.json](bench/results/glimmer_loopy_5090_v3_prefill_target.json), and [glimmer_loopy_5090_v3_int16.json](bench/results/glimmer_loopy_5090_v3_int16.json).
+  - *Target CUDA kernels:* 170-SM wave-balanced `WARPS=16` `glm_gemm_v5_w16_kernel` (`STACK=0` across all 24 templates) with contiguous `cp.async` weight staging, single-pass INT4 unpack feeding `kSub=4/3` independent `mma_s8` accumulators, 1-group-ahead scale prefetch, and 2/4-barrier coalesced `float4` epilogue (`R048` `13.60 → 11.88 ms`, `R064` `16.01 → 12.89 ms`); zero-SMEM single-pass `glm_gemm4_v5_kernel` for `R024`/`R032` (`T001` `9.30 ms`, `R032` `10.94 ms`); in-place half-V pipelined `glm_attn_mma_v5_kernel` with XOR-swizzled 64-dim warp merge (`8 → 4` barriers), hoisted RoPE `sincosf`, vectorized `glm_kv_v5_kernel`, and specialized `NS=2` `glm_attn_merge_v5_kernel` (0-ULP exact); 2-stage SMEM-tiled 1-bit coarse → exact 4-bit G256 refine target LM head (`M=1024`, ~100% INT8 TC peak).
+  - *DFlash-2 drafter:* cut real draft latency from `2.81 ms` (orig) / `1.85 ms` (`v3`) → **`1.34 ms/step`** (`100% STACK=0`), using 3-stage `cp.async.cg` `Q3_G64` 3-bit FFN GEMMs, native FP8 Tensor Core `mma.m16n8k32.e4m3` conv projections, half-V staged fused-KV `dfl_attn`, parallel-MLP `vec_conv_reg`, and single-kernel 1-unit exact 4096-bin Top-M + SMEM-staged coalesced 1-bit drafter LM head.
+  - *Speculative decoding:* depth-32 adaptive expected-value trees calibrated to the measured 5090 verify curve (`SHALLOW_TEMP=1.35`, `SHAPE_DECAY=0.15`), `T256` verbatim copy passes, hybrid copy+tree verification preserving shallow DFlash-2 recovery branches, unlimited-length Suffix Automaton (`SamLookup`) with multi-branch and leaf copy-splicing, cold-skip ramp protection, and tree-preserving 2-block chaining (`5.70 tok/step` overall; CanItEdit `7.11`, CNN/DM `9.85`).
+- **Details and artifacts:** full 120-prompt Wave 5.6 results are in [glimmer_loopy_5090_eval_w56.json](bench/results/glimmer_loopy_5090_eval_w56.json) and orbital in [glimmer_loopy_5090_orbital_w56.json](bench/results/glimmer_loopy_5090_orbital_w56.json). Earlier Wave 4.5 (`411.9 tok/s`) and `v3` (`390.1 tok/s`) results, stage-by-stage progression, roofline analysis, timing controls, WikiText-2 protocol, and reproduction commands live in [glimmer_loopy_5090_v45_eval.json](bench/results/glimmer_loopy_5090_v45_eval.json), [bench/results/glimmer_stages.md](bench/results/glimmer_stages.md), [glimmer_loopy_5090_v3_eval.json](bench/results/glimmer_loopy_5090_v3_eval.json), [glimmer_loopy_5090_v3_orbital.json](bench/results/glimmer_loopy_5090_v3_orbital.json), [glimmer_loopy_5090_v3_prefill.json](bench/results/glimmer_loopy_5090_v3_prefill.json), [glimmer_loopy_5090_v3_prefill_after.json](bench/results/glimmer_loopy_5090_v3_prefill_after.json), [glimmer_loopy_5090_v3_prefill_target.json](bench/results/glimmer_loopy_5090_v3_prefill_target.json), and [glimmer_loopy_5090_v3_int16.json](bench/results/glimmer_loopy_5090_v3_int16.json).
 
 #### Original benchmark
 
