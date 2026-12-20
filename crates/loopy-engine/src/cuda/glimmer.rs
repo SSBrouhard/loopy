@@ -932,18 +932,20 @@ fn can_chain_tree_step(
         && committed_len + 2 * (n_block + 1) - 1 <= ctx_len + GLM_MAX_BLOCK
 }
 
-fn adaptive_tree_cut_with_min(
+fn adaptive_tree_cut_damped(
     logps: &[f32],
     room: usize,
     draft_ms: f32,
     lat: TreeLatencyCurve,
     min_k: usize,
+    tail_scale: f32,
 ) -> usize {
     let limit = logps.len().min(room);
     let floor_k = min_k.max(15).min(limit);
     if limit <= floor_k {
         return limit;
     }
+    let ts = tail_scale.clamp(0.05, 2.0);
     let cands = [15usize, 23, 31, 47, 63, 95, 127];
     let mut best_k = floor_k;
     let mut best_rate = 0.0f32;
@@ -952,7 +954,16 @@ fn adaptive_tree_cut_with_min(
         if k < floor_k {
             continue;
         }
-        let expected: f32 = 1.0 + logps[..k].iter().map(|&lp| lp.exp()).sum::<f32>();
+        // Optional marginal damping for tail nodes (`i >= 31`) to account for DFlash-2's
+        // parallel-draft conditional correlation when R048/R064 latency flattens.
+        let head_n = k.min(31);
+        let head_exp: f32 = logps[..head_n].iter().map(|&lp| lp.exp()).sum();
+        let tail_exp: f32 = if k > head_n {
+            ts * logps[head_n..k].iter().map(|&lp| lp.exp()).sum::<f32>()
+        } else {
+            0.0
+        };
+        let expected: f32 = 1.0 + head_exp + tail_exp;
         let rate = expected / (draft_ms + lat.target_ms(k + 1));
         if rate > best_rate {
             best_rate = rate;
@@ -963,6 +974,17 @@ fn adaptive_tree_cut_with_min(
         }
     }
     best_k
+}
+
+#[cfg(test)]
+fn adaptive_tree_cut_with_min(
+    logps: &[f32],
+    room: usize,
+    draft_ms: f32,
+    lat: TreeLatencyCurve,
+    min_k: usize,
+) -> usize {
+    adaptive_tree_cut_damped(logps, room, draft_ms, lat, min_k, 1.0)
 }
 
 #[cfg(test)]
@@ -2744,6 +2766,7 @@ impl CudaGlimmerEngine {
         let adaptive_draft_ms = tuning("LOOPY_GLIMMER_ADAPTIVE_DRAFT_MS", 1.35);
         let tree_min_k = (tuning("LOOPY_GLIMMER_TREE_MIN_K", 15.) as usize).clamp(15, GLM_MAX_TREE - 1);
         let tree_max = (tuning("LOOPY_GLIMMER_TREE_MAX", (GLM_MAX_TREE - 1) as f32) as usize).min(GLM_MAX_TREE - 1);
+        let cut_tail_scale = tuning("LOOPY_GLIMMER_CUT_TAIL_SCALE", 1.0).clamp(0.05, 2.0);
         let tree_lat = TreeLatencyCurve::from_env();
         let tree_cal = TreeCalibration::from_env();
         let graft_cfg = UnifiedGraftConfig::from_env(lookup_max > 0);
@@ -3067,7 +3090,7 @@ impl CudaGlimmerEngine {
                     } else {
                         tree_min_k
                     };
-                    let cut = adaptive_tree_cut_with_min(&tlogps, room_now, step_draft_ms, tree_lat, eff_min_k);
+                    let cut = adaptive_tree_cut_damped(&tlogps, room_now, step_draft_ms, tree_lat, eff_min_k, cut_tail_scale);
                     tnodes.truncate(cut);
                     tparents.truncate(cut);
                     tis_lookup.truncate(cut);
@@ -4371,5 +4394,13 @@ mod lookup_tests {
         assert_eq!(effective_lookup_limits(112, true, 2048), (4, 240));
         assert_eq!(effective_lookup_limits(112, false, 2048), (3, 112));
         assert_eq!(effective_lookup_limits(112, true, 128), (3, 112));
+
+        // Tail damping (`LOOPY_GLIMMER_CUT_TAIL_SCALE`) curbs over-optimistic R048/R064 picks
+        // when tail nodes `i >= 31` have correlated parallel-draft probabilities.
+        let flat_logps: Vec<f32> = (0..63).map(|i| -0.65 - 0.048 * (i as f32)).collect();
+        let w52 = TreeLatencyCurve::parse("10.40,10.68,11.06,12.05,13.18");
+        let cut_undamped = adaptive_tree_cut_damped(&flat_logps, 63, 1.33, w52, 15, 1.0);
+        let cut_damped = adaptive_tree_cut_damped(&flat_logps, 63, 1.33, w52, 15, 0.35);
+        assert!(cut_undamped >= 47 && cut_damped <= 31, "tail damping should curb R048: undamped={cut_undamped}, damped={cut_damped}");
     }
 }
