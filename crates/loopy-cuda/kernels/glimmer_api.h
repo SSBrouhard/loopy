@@ -29,13 +29,13 @@ extern "C" {
 #endif
 
 #define GLM_TILE_BYTES 2176u
-#define GLM_MAX_TOK 512u   // tokens per forward pass
+#define GLM_MAX_TOK 2048u   // tokens per forward pass
 #define GLM_MAX_TAPS 8u
 #define GLM_MAX_SPLIT 8u
 #define GLM_MAX_TOPK 16u
 #define GLM_MAX_BLOCK 16u  // drafter block tokens
 #define GLM_MAX_TREE 64u   // tokens of a tree pass, the anchor included
-#define GLM_TREE_DEPTH 16u // tokens on a root path of a tree pass, the anchor included
+#define GLM_TREE_DEPTH 32u // tokens on a root path of a tree pass, the anchor included
 
 // Matrix slots of the target (loopy_glm_set_matrix).
 #define GLM_MAT_QKVG 0u  // rows: attn_q, attn_k, attn_v, attn_gate. K = d
@@ -54,6 +54,7 @@ extern "C" {
 #define GLM_VEC_OUT_NORM 6u  // layer ignored
 
 // LM head modes of loopy_glm_forward.
+#define GLM_HEAD_SCORE 3u // prefill with all logits for teacher-forced evaluation
 #define GLM_HEAD_NONE 0u
 #define GLM_HEAD_ALL 1u   // greedy token after every pass token
 #define GLM_HEAD_LAST 2u  // greedy token after the last pass token only, returned in slot 0
@@ -102,6 +103,9 @@ int32_t loopy_glm_set_vector(
 int32_t loopy_glm_finalize(uint64_t handle);
 int32_t loopy_glm_seq_len(uint64_t handle, uint32_t* out);
 // Drops every position at or past `len`.
+// Save or append a complete 64-token prefix page (all target and optional drafter layers).
+int32_t loopy_glm_prefix_page(uint64_t handle, uint64_t drafter, uint32_t pos,
+                              uint16_t* data, uint64_t elements, uint32_t restore);
 int32_t loopy_glm_truncate(uint64_t handle, uint32_t len);
 // Runs `n` tokens at the next positions. out_tok / out_val receive `n` entries (HEAD_ALL) or one
 // (HEAD_LAST): the greedy next token and its logit after scale and soft cap.
@@ -192,11 +196,17 @@ int32_t loopy_glm_dfl_set_bf16(
 int32_t loopy_glm_dfl_finalize(uint64_t handle);
 int32_t loopy_glm_dfl_ctx_len(uint64_t handle, uint32_t* out);
 int32_t loopy_glm_dfl_truncate(uint64_t handle, uint32_t len);
+// Refresh optional prompt-specific draft candidates on the target stream.
+int32_t loopy_glm_dfl_prompt(uint64_t handle, const uint32_t* tokens, uint32_t n);
 // Injects the context of the first `n` tokens of the target's last pass at the next positions.
 int32_t loopy_glm_dfl_inject(uint64_t handle, uint32_t n);
 // Runs the block [anchor, <mask> * (n_block - 1)] and walks the selector. Writes up to
 // n_block - 1 tokens and their probabilities.
 int32_t loopy_glm_dfl_draft(
+    uint64_t handle, uint32_t anchor, uint32_t n_block, float p_min, uint32_t* out_tok,
+    float* out_conf, uint32_t* n_out);
+// Continue a complete draft using its temporary KV rows. Does not advance context.
+int32_t loopy_glm_dfl_chain(
     uint64_t handle, uint32_t anchor, uint32_t n_block, float p_min, uint32_t* out_tok,
     float* out_conf, uint32_t* n_out);
 // Candidates and selector scores of the first n_slots slots of the last draft, without a device

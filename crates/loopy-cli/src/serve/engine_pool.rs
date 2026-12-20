@@ -1,4 +1,4 @@
-//! Inference scheduling backends (Gemma 4, Qwen4, and Inkling 2 single/batch workers).
+//! Inference scheduling backends for single-request and batched engines.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -213,6 +213,8 @@ pub enum ServeBackend {
         tx: mpsc::Sender<InferenceJob>,
     },
     #[cfg(not(target_os = "macos"))]
+    Glimmer { tx: mpsc::Sender<InferenceJob> },
+    #[cfg(not(target_os = "macos"))]
     Qwen4Hybrid {
         tx: mpsc::Sender<InferenceJob>,
     },
@@ -280,6 +282,15 @@ pub fn dispatch_job(
                 metrics.queued_requests.fetch_sub(1, Ordering::AcqRel);
                 metrics.total_errors.fetch_add(1, Ordering::Relaxed);
                 return Err(DispatchError::Unavailable("batch inference worker unavailable"));
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        ServeBackend::Glimmer { tx } => {
+            if tx.send(job).is_err() {
+                metrics.queued_requests.fetch_sub(1, Ordering::AcqRel);
+                metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                return Err(DispatchError::Unavailable("glimmer inference worker unavailable"));
             }
             Ok(())
         }
@@ -1736,4 +1747,93 @@ fn run_inkling2_batch_drain(
             }
         }
     }
+}
+
+/// A single engine owns the live prefix and its bounded host cache. Request
+/// cancellation is checked on every emitted token, including inside a tree.
+#[cfg(not(target_os = "macos"))]
+pub fn spawn_glimmer_worker(
+    mut engine: loopy_engine::CudaGlimmerEngine,
+    tokenizer: Arc<Tokenizer>,
+    stop_ids: Vec<u32>,
+    draft_len: usize,
+    metrics: Arc<ServerMetrics>,
+) -> mpsc::Sender<InferenceJob> {
+    let (tx, rx) = mpsc::channel::<InferenceJob>();
+    std::thread::spawn(move || {
+        for job in rx {
+            let _guard = ActiveMetricGuard::acquire_from_queue(&metrics);
+            if job.tx.is_closed() {
+                continue;
+            }
+            let start = Instant::now();
+            let mut decoder = make_decoder(&tokenizer, job.preserve_special_tags);
+            let mut stops = StopBuffer::new(job.stop_sequences);
+            let mut matched = None;
+            let mut ttft_ms = None;
+            let mut emitted = 0;
+            let mut push = |piece: &str| {
+                let (delta, hit) = stops.push(piece);
+                matched = hit;
+                (delta.is_empty() || job.tx.send(StreamEvent::Delta(delta)).is_ok()) && matched.is_none()
+            };
+            let result = crate::glimmer::cuda::start_prompt(&mut engine, &job.prompt_tokens).and_then(|cached| {
+                if cached > 0 && std::env::var("LOOPY_GLIMMER_CACHE_TRACE").as_deref() == Ok("1") {
+                    eprintln!("[glimmer] reused {cached} tokens");
+                }
+                Ok(engine.generate_until(
+                    &job.prompt_tokens[cached..], job.max_tokens, &stop_ids, draft_len, |tok| {
+                        ttft_ms.get_or_insert_with(|| start.elapsed().as_secs_f64() * 1000.);
+                        if job.tx.is_closed() || stop_ids.contains(&tok) {
+                            return false;
+                        }
+                        emitted += 1;
+                        let piece = decoder.push(tok);
+                        piece.is_empty() || push(&piece)
+                    },
+                )?)
+            });
+            let (tokens, stats) = match result {
+                Ok(out) => out,
+                Err(err) => {
+                    let _ = engine.reset();
+                    metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                    let _ = job.tx.send(StreamEvent::Error(err.to_string()));
+                    continue;
+                }
+            };
+            if job.tx.is_closed() {
+                continue;
+            }
+            if matched.is_none() {
+                let (mut tail, hit) = stops.push(&decoder.finish());
+                matched = hit;
+                if matched.is_none() {
+                    tail.push_str(&stops.finish());
+                }
+                if !tail.is_empty() {
+                    let _ = job.tx.send(StreamEvent::Delta(tail));
+                }
+            }
+            let reason = if matched.is_some() {
+                StopReason::Stop
+            } else if tokens.last().is_some_and(|t| stop_ids.contains(t)) {
+                StopReason::Eos
+            } else {
+                StopReason::Length
+            };
+            let ttft_ms = ttft_ms.unwrap_or_default();
+            let rate = stats.decode_tok_per_sec();
+            metrics.record_completion(job.prompt_tokens.len(), emitted, ttft_ms, rate);
+            let _ = job.tx.send(StreamEvent::Done {
+                finish_reason: reason,
+                prompt_tokens: job.prompt_tokens.len(),
+                completion_tokens: emitted,
+                ttft_ms,
+                decode_tok_s: rate,
+                stop_sequence: matched,
+            });
+        }
+    });
+    tx
 }

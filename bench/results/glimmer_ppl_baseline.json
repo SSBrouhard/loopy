@@ -1,0 +1,72 @@
+{
+  "dataset": "WikiText-2 raw test",
+  "chunks": 64,
+  "block_size": 512,
+  "positions_per_block": 511,
+  "ordering": "First 64 non-overlapping chunks, labels at positions 1 to 511",
+  "results": {
+    "int8": {
+      "ppl": 9.009793652095505,
+      "tokens": 32704,
+      "top1_accuracy": 0.5308219178082192,
+      "top1_agreement": 1.0,
+      "delta_ppl_vs_int8": 0.0
+    },
+    "int16": {
+      "ppl": 8.897571904516434,
+      "tokens": 32704,
+      "top1_accuracy": 0.5336961839530333,
+      "top1_agreement": 0.9304672211350293,
+      "delta_ppl_vs_int8": -0.11222174757907055
+    },
+    "llama": {
+      "tokens": 32704,
+      "ppl": 8.901046138,
+      "top1_accuracy": 0.53342099,
+      "top1_agreement": 0.93068126,
+      "delta_ppl_vs_int8": -0.10874751409550498
+    },
+    "verified": {
+      "ppl": 9.009793652095505,
+      "tokens": 32704,
+      "top1_accuracy": 0.5308219178082192,
+      "top1_agreement": 1.0,
+      "delta_ppl_vs_int8": 0.0
+    },
+    "fast": {
+      "ppl": 9.000479294079721,
+      "tokens": 32704,
+      "top1_accuracy": 0.5313723091976517,
+      "top1_agreement": 0.9207742172211351,
+      "delta_ppl_vs_int8": -0.009314358015783952
+    },
+    "attention": {
+      "ppl": 9.017327492926329,
+      "tokens": 32704,
+      "top1_accuracy": 0.530179794520548,
+      "top1_agreement": 0.9212328767123288,
+      "delta_ppl_vs_int8": 0.00753384083082409
+    },
+    "fp4": {
+      "ppl": 9.696379389360224,
+      "tokens": 32704,
+      "top1_accuracy": 0.522168542074364,
+      "top1_agreement": 0.8530149217221135,
+      "delta_ppl_vs_int8": 0.6865857372647195
+    },
+    "fmad": {
+      "ppl": 9.030000795040813,
+      "tokens": 32704,
+      "top1_accuracy": 0.5318921232876712,
+      "top1_agreement": 0.922578277886497,
+      "delta_ppl_vs_int8": 0.02020714294530812
+    },
+    "dynamic": {
+      "ppl": 8.993160599972644,
+      "tokens": 32704,
+      "top1_accuracy": 0.5312805772994129,
+      "top1_agreement": 0.9203461350293543,
+      "delta_ppl_vs_int8": -0.016633052122861258
+    }
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "ppl_int8": {
+    "ppl": 9.005505214897665,
+    "tokens": 32704,
+    "top1_accuracy": 0.532687133072407
+  },
+  "ppl_int8_vs_llama": {
+    "tokens": 32704,
+    "ppl": 8.901046138,
+    "top1_accuracy": 0.53342099,
+    "top1_agreement": 0.93172089
+  },
+  "ppl_int16": {
+    "ppl": 8.897689675850282,
+    "tokens": 32704,
+    "top1_accuracy": 0.5336656066536204
+  },
+  "ppl_int16_vs_llama": {
+    "tokens": 32704,
+    "ppl": 8.901046138,
+    "top1_accuracy": 0.53342099,
+    "top1_agreement": 0.9907045
+  }
+}

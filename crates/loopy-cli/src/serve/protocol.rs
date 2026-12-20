@@ -301,8 +301,12 @@ struct Submitted {
 fn submit(state: &AppState, request: Generation) -> Result<Submitted, Problem> {
     let Generation { prompt, limit, sampling, stops, chat } = request;
     if state.greedy_only() && !sampling.is_greedy() {
-        return Err(Problem::new(StatusCode::BAD_REQUEST, "unsupported_sampling",
-            "Gemma batch mode uses greedy decoding. Set temperature to 0 and omit penalties, or restart with --parallel 1."));
+        let message = if state.arch == ModelArch::Glimmer {
+            "Glimmer uses greedy decoding. Set temperature to 0 and omit penalties."
+        } else {
+            "Gemma batch mode uses greedy decoding. Set temperature to 0 and omit penalties, or restart with --parallel 1."
+        };
+        return Err(Problem::new(StatusCode::BAD_REQUEST, "unsupported_sampling", message));
     }
     if limit == Some(0) {
         return Err(Problem::field("max_tokens", "invalid_value", "max_tokens must be positive."));

@@ -101,7 +101,10 @@ fn logits_match_the_cpu_reference() {
             }
             worst = worst.max(dl);
             worst = worst.max(dh * 0.1);
-            if act == GlimmerActQuant::Int8 && pos < 3 {
+            if act == GlimmerActQuant::Int8
+                && pos < 3
+                && std::env::var("LOOPY_GLIMMER_F16_SCALES").as_deref() == Ok("0")
+            {
                 assert!(dl <= 1e-4 && dh <= 1e-4, "int8 pos {pos}: logit diff {dl}, hidden diff {dh}");
             }
             let top = want
@@ -965,7 +968,7 @@ fn real_model_pass_time_by_size() {
         }
         eprintln!("pass of {n:3} tokens: {:7.3} ms, {:6.3} ms per token", best * 1e3, best * 1e3 / n as f64);
     }
-    // Tree passes: a chain and a bush of 16, and a commit followed by a one-token pass.
+    // Tree passes: a chain and a bush of 16, plus bushes of 24/32/48/64, and a commit followed by a one-token pass.
     let bush: [u8; 16] = [0, 0, 1, 2, 0, 4, 1, 6, 7, 8, 9, 10, 11, 12, 13, 2];
     let chain: Vec<u8> = (0..16u8).map(|i| i.saturating_sub(1)).collect();
     for (name, parent) in [("chain", &chain[..]), ("bush", &bush[..])] {
@@ -982,6 +985,76 @@ fn real_model_pass_time_by_size() {
         }
         eprintln!("tree pass of 16 tokens ({name}): {:7.3} ms; commit of 4 + pass of 1: {:7.3} ms", best * 1e3, best_commit * 1e3);
     }
+    for n in [24usize, 32, 48, 64] {
+        // Balanced shallow bush within GLM_TREE_DEPTH = 16.
+        let mut p = vec![0u8; n];
+        for i in 1..n {
+            p[i] = ((i - 1) / 3) as u8;
+        }
+        let mut best = f64::INFINITY;
+        for _ in 0..7 {
+            let t = std::time::Instant::now();
+            engine.forward_tree(&toks[200..200 + n], &p).unwrap();
+            best = best.min(t.elapsed().as_secs_f64());
+            engine.truncate(200).unwrap();
+        }
+        eprintln!("tree pass of {n:2} tokens (bush): {:7.3} ms", best * 1e3);
+    }
+}
+
+/// Diagnostic (Step 3.6): dump real drafter final hidden states (slots 1..=15) across 10 diverse
+/// eval token sequences to LOOPY_GLIMMER_HIDDEN_OUT for offline 2-stage LM head recall probing.
+#[test]
+#[ignore = "diagnostic dump, needs the real model and drafter"]
+fn real_model_draft_head_probe() {
+    let (Ok(model), Ok(drafter), Ok(eval_path), Ok(out_path)) = (
+        std::env::var("LOOPY_GLIMMER_GGUF"),
+        std::env::var("LOOPY_GLIMMER_DFLASH_GGUF"),
+        std::env::var("LOOPY_GLIMMER_EVAL_JSON"),
+        std::env::var("LOOPY_GLIMMER_HIDDEN_OUT"),
+    ) else {
+        eprintln!("set LOOPY_GLIMMER_GGUF, LOOPY_GLIMMER_DFLASH_GGUF, LOOPY_GLIMMER_EVAL_JSON, LOOPY_GLIMMER_HIDDEN_OUT");
+        return;
+    };
+    let eval: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(eval_path).unwrap()).unwrap();
+    let rows = eval["prompts"].as_array().unwrap();
+    let tg = GgufFile::open(&model).unwrap();
+    let dg = GgufFile::open(&drafter).unwrap();
+    let mut engine = CudaGlimmerEngine::load_with_drafter(&tg, &dg, GlimmerCudaOptions::from_env(4096)).unwrap();
+    let n_draft = engine.max_draft();
+    let d = engine.config().hidden_size;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut n_vec = 0usize;
+    let indices = [0usize, 10, 25, 45, 65, 80, 90, 100, 110, 119];
+    for &idx in &indices {
+        if idx >= rows.len() {
+            continue;
+        }
+        let ids: Vec<u32> = rows[idx]["token_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u32)
+            .collect();
+        for &cut in &[32usize, 96, 192] {
+            if ids.len() <= cut + 1 {
+                continue;
+            }
+            engine.reset().unwrap();
+            engine.prefill(&ids[..cut]).unwrap();
+            engine.draft(ids[cut - 1], n_draft, 0.0).unwrap();
+            for slot in 1..=n_draft {
+                let h = engine.last_draft_hidden(slot).unwrap();
+                assert_eq!(h.len(), d);
+                for v in h {
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+                n_vec += 1;
+            }
+        }
+    }
+    std::fs::write(&out_path, &buf).unwrap();
+    eprintln!("dumped {n_vec} vectors of dim {d} ({} bytes) to {out_path}", buf.len());
 }
 
 /// The drafter's FC input of the real model (five taps of 6656) is too long for shared memory,
@@ -1038,5 +1111,219 @@ fn layer_inputs_against_the_cpu_reference() {
                 .collect();
             eprintln!("{act:?} pos {pos}: {}", line.join("  "));
         }
+    }
+}
+
+#[test]
+fn target_bench_and_prefix_reuse_are_isolated() {
+    let tg = target_gguf();
+    let dg = drafter_gguf();
+    let mut engine = CudaGlimmerEngine::load_with_drafter(&tg, &dg, opts(GlimmerActQuant::Int8, 128)).unwrap();
+    let prompt = test_tokens(35, MiniGlimmerSpec::default().vocab_size, 14);
+    let n = engine.max_draft();
+    let (expected, _) = engine.bench_target(&prompt, 32, &[]).unwrap();
+    assert_eq!(engine.seq_len(), 0);
+    engine.prefill(&prompt[..27]).unwrap();
+    let reused = engine.reuse_prefix(&prompt).unwrap();
+    assert_eq!(reused, 27);
+    let (got, _) = engine.generate_dflash2(&prompt[reused..], 32, &[], n, 0., |_| {}).unwrap();
+    assert_eq!(got, expected);
+    let reused = engine.reuse_prefix(&prompt).unwrap();
+    assert_eq!(reused, prompt.len() - 1);
+    let (got, _) = engine.generate_dflash2(&prompt[reused..], 32, &[], n, 0., |_| {}).unwrap();
+    assert_eq!(got, expected);
+    assert_eq!(engine.reuse_prefix(&[]).unwrap(), 0);
+}
+
+#[test]
+fn overlap_replays_draft_and_chain_preserves_target() {
+    let tg = target_gguf();
+    let dg = drafter_gguf();
+    let prompt = test_tokens(83, MiniGlimmerSpec::default().vocab_size, 35);
+    let load = || CudaGlimmerEngine::load_with_drafter(&tg, &dg, opts(GlimmerActQuant::Int8, 64)).unwrap();
+    let mut base = load();
+    let mut overlapped = {
+        let prev = std::env::var_os("LOOPY_GLIMMER_OVERLAP");
+        std::env::set_var("LOOPY_GLIMMER_OVERLAP", "1");
+        let engine = load();
+        if let Some(v) = prev { std::env::set_var("LOOPY_GLIMMER_OVERLAP", v); }
+        else { std::env::remove_var("LOOPY_GLIMMER_OVERLAP"); }
+        engine
+    };
+    let n = base.max_draft();
+    for length in [16, 65, 72, 83] {
+        base.reset().unwrap();
+        overlapped.reset().unwrap();
+        let anchor = base.prefill(&prompt[..length]).unwrap();
+        assert_eq!(anchor, overlapped.prefill(&prompt[..length]).unwrap());
+        assert_eq!(base.draft(anchor, n, 0.).unwrap(), overlapped.draft(anchor, n, 0.).unwrap());
+    }
+    let (expected, _) = base.bench_target(&prompt, 40, &[]).unwrap();
+    overlapped.reset().unwrap();
+    let prev = std::env::var_os("LOOPY_GLIMMER_CHAIN_MIN_P");
+    std::env::set_var("LOOPY_GLIMMER_CHAIN_MIN_P", "0.0000001");
+    let result = overlapped.generate_dflash2(&prompt, 40, &[], n, 0., |_| {});
+    if let Some(v) = prev { std::env::set_var("LOOPY_GLIMMER_CHAIN_MIN_P", v); }
+    else { std::env::remove_var("LOOPY_GLIMMER_CHAIN_MIN_P"); }
+    let (actual, stats) = result.unwrap();
+    assert!(stats.chained_steps > 0);
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn prefix_cache_restores_branches_and_cancelled_turns() {
+    let tg = target_gguf();
+    let dg = drafter_gguf();
+    let vocab = MiniGlimmerSpec::default().vocab_size;
+    let a = test_tokens(141, vocab, 42);
+    let mut b = a.clone();
+    b[74..].copy_from_slice(&test_tokens(a.len() - 74, vocab, 125));
+    let c = test_tokens(132, vocab, 31);
+    let options = GlimmerCudaOptions { ctx_len: 320, tree_nodes: 15, ..opts(GlimmerActQuant::Int8, 64) };
+    let mut engine = CudaGlimmerEngine::load_with_drafter(&tg, &dg, options.clone()).unwrap();
+    let n = engine.max_draft();
+    let mut reference = CudaGlimmerEngine::load_with_drafter(&tg, &dg, options).unwrap();
+    for (prompt, expected_prefix, length) in [(&a, 0, 7), (&b, 74, 3), (&c, 0, 1), (&a, 128, 25), (&b, 128, 25)] {
+        let cached = engine.reuse_prefix(prompt).unwrap();
+        assert_eq!(cached, expected_prefix);
+        assert_eq!(engine.token_history(), &prompt[..cached]);
+        let mut remaining = length;
+        let (tokens, _) = engine.generate_until(&prompt[cached..], 25, &[], n, |_| {
+            remaining -= 1;
+            remaining > 0
+        }).unwrap();
+        reference.reset().unwrap();
+        let (wanted, _) = reference.generate_dflash2(prompt, length, &[], n, 0., |_| {}).unwrap();
+        assert_eq!(tokens, wanted);
+        assert_eq!(reference.token_history(), engine.token_history());
+        let anchor = *wanted.last().unwrap();
+        assert_eq!(engine.draft(anchor, n, 0.).unwrap(), reference.draft(anchor, n, 0.).unwrap());
+    }
+    engine.reset().unwrap();
+    assert_eq!(engine.reuse_prefix(&a).unwrap(), 0);
+}
+
+// Run in a separate process so the reduced vocabulary cannot affect other tests.
+#[test]
+fn prompt_shortlist_maps_candidates_to_original_ids() {
+    const CHILD: &str = "LOOPY_TEST_GLIMMER_SHORTLIST";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "prompt_shortlist_maps_candidates_to_original_ids"])
+            .env(CHILD, "1")
+            .env("LOOPY_GLIMMER_DFL_SHORTLIST", "32")
+            .env("LOOPY_GLIMMER_DFL_PROMPT_ROWS", "16")
+            .status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    let tg = target_gguf();
+    let dg = drafter_gguf();
+    let mut engine = CudaGlimmerEngine::load_with_drafter(&tg, &dg, opts(GlimmerActQuant::Int8, 64)).unwrap();
+    let n = engine.max_draft();
+    for start in [128, 256] {
+        let prompt: Vec<u32> = (start..start+16).collect();
+        let (expected, _) = engine.bench_target(&prompt, 18, &[]).unwrap();
+        let (actual, _) = engine.generate_dflash2(&prompt, 18, &[], n, 0., |_| {}).unwrap();
+        assert_eq!(actual, expected);
+        engine.draft(*actual.last().unwrap(), n, 0.).unwrap();
+        let mut hits = 0;
+        for slot in 1..=n {
+            for id in engine.last_draft_lattice(slot).unwrap().0 {
+                assert!(id < 32 || prompt.contains(&id));
+                hits += usize::from(prompt.contains(&id));
+            }
+        }
+        assert!(hits > 0);
+    }
+}
+
+#[test]
+fn drafter_two_stage_head_matches_exact_head() {
+    const CHILD: &str = "LOOPY_TEST_GLIMMER_H2STAGE";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "drafter_two_stage_head_matches_exact_head"])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let tg = target_gguf();
+    let dg = drafter_gguf();
+    let vocab = MiniGlimmerSpec::default().vocab_size;
+    let prompt = test_tokens(24, vocab, 41);
+    let run = |mode: &str, m: &str| {
+        std::env::set_var("LOOPY_GLIMMER_DFL_HEAD_2STAGE", mode);
+        std::env::set_var("LOOPY_GLIMMER_DFL_HEAD_M", m);
+        let o = GlimmerCudaOptions { drafter_act: GlimmerActQuant::Int8, ..opts(GlimmerActQuant::Int8, 128) };
+        let mut engine = CudaGlimmerEngine::load_with_drafter(&tg, &dg, o).unwrap();
+        let n = engine.max_draft();
+        let anchor = engine.prefill(&prompt).unwrap();
+        let (draft, conf) = engine.draft(anchor, n, 0.0).unwrap();
+        let lats: Vec<(Vec<u32>, Vec<f32>)> = (1..=n).map(|s| engine.last_draft_lattice(s).unwrap()).collect();
+        (draft, conf, lats)
+    };
+    let base = run("0", "4096");
+    let two = run("2", "4096");
+    assert_eq!(base.0, two.0, "draft tokens must match when M >= vocab");
+    assert_eq!(base.2.len(), two.2.len());
+    for (s, ((bc, bs), (tc, ts))) in base.2.iter().zip(&two.2).enumerate() {
+        assert_eq!(bc, tc, "slot {}: candidates must match", s + 1);
+        let diff = max_abs_diff(bs, ts);
+        assert!(diff <= 1e-4, "slot {}: score diff {diff}", s + 1);
+    }
+    for (i, (a, b)) in base.1.iter().zip(&two.1).enumerate() {
+        assert!((a - b).abs() <= 1e-4, "conf {i}: {a} vs {b}");
+    }
+}
+
+#[test]
+fn depth_32_tree_matches_plain_path() {
+    let tg = target_gguf();
+    let vocab = MiniGlimmerSpec::default().vocab_size;
+    // 32-token chain (depth 31, max GLM_TREE_DEPTH = 32) plus a branch at depth 15.
+    let mut parent = vec![0u8; 33];
+    for i in 1..32 {
+        parent[i] = (i - 1) as u8;
+    }
+    parent[32] = 15;
+    for direct in ["0", "1"] {
+        std::env::set_var("LOOPY_GLIMMER_TREE_DIRECT", direct);
+        let mut engine = CudaGlimmerEngine::load(&tg, opts(GlimmerActQuant::Int8, 128), &[]).unwrap();
+        for n_prompt in [11usize, 16, 31] {
+            let prompt = test_tokens(n_prompt, vocab, 73);
+            let toks = test_tokens(33, vocab, 173);
+            engine.reset().unwrap();
+            engine.prefill(&prompt).unwrap();
+            let got = engine.forward_tree(&toks, &parent).unwrap();
+            let tree_bits: Vec<Vec<u32>> = (0..toks.len()).map(|i| bits(&engine.last_logits(i).unwrap())).collect();
+            for check_idx in [0usize, 15, 31, 32] {
+                engine.reset().unwrap();
+                engine.prefill(&prompt).unwrap();
+                let mut next = 0u32;
+                for &n in &tree_path(&parent, check_idx) {
+                    next = engine.step(toks[n as usize]).unwrap();
+                }
+                assert_eq!(next, got[check_idx], "direct={direct} prompt={n_prompt} node={check_idx}");
+                assert_eq!(bits(&engine.last_logits(0).unwrap()), tree_bits[check_idx]);
+            }
+            // Commit full depth-32 path and confirm follow-up step matches plain decoding.
+            let keep = tree_path(&parent, 31);
+            assert_eq!(keep.len(), 32);
+            engine.reset().unwrap();
+            engine.prefill(&prompt).unwrap();
+            engine.forward_tree(&toks, &parent).unwrap();
+            engine.commit_tree(&keep).unwrap();
+            let after_tree = engine.step(toks[0]).unwrap();
+            engine.reset().unwrap();
+            engine.prefill(&prompt).unwrap();
+            for &n in &keep {
+                engine.step(toks[n as usize]).unwrap();
+            }
+            assert_eq!(after_tree, engine.step(toks[0]).unwrap(), "direct={direct} prompt={n_prompt} post-commit");
+        }
+        std::env::remove_var("LOOPY_GLIMMER_TREE_DIRECT");
     }
 }

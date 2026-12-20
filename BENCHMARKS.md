@@ -103,9 +103,31 @@ The Base GGUF runs `Inkling-2-Mini-Base-NVFP4.gguf` at `22.9 GB`, with native NV
 ### Muse Glimmer 1.5 30B on one RTX 5090
 
 <picture>
-  <source media="(prefers-color-scheme: light)" srcset="bench/results/loopy_glimmer_5090_eval_light.png">
-  <img src="bench/results/loopy_glimmer_5090_eval.png" alt="Muse Glimmer 1.5 30B on one RTX 5090. Decode with the DFlash-2 drafter is 335 tok/s for loopy and 233 for llama.cpp over 120 prompts. Prefill is 5,363 against 4,766 tok/s. Decode with no drafter is 85 against 89 tok/s.">
+  <source media="(prefers-color-scheme: light)" srcset="bench/results/loopy_glimmer_5090_v3_light.png">
+  <img src="bench/results/loopy_glimmer_5090_v3.png" alt="Muse Glimmer 1.5 30B on one RTX 5090. Loopy v3 reaches 390.1 tok/s mixed DFlash-2 decode, 270.6 tok/s orbital decode, 96.1 tok/s plain decode, and 6,829 tok/s pp2048 prefill.">
 </picture>
+
+On December 20, 2026, the updated [RTX 5090 preset](scripts/glimmer_5090.sh) (`v3`) reached **390.1 tok/s** across the [120-prompt suite](bench/results/glimmer_loopy_5090_v3_eval.json) (`+16.5%` over the initial port, **`1.67x`** over saved `llama.cpp`), **270.6 tok/s** on the 3×3,000-token [orbital simulator](bench/results/glimmer_loopy_5090_v3_orbital.json) (`270.71`, `270.74` and `270.37 tok/s`, **`1.71x`** over `llama.cpp`), **96.1 tok/s** plain mixed decode (**`1.08x`**), and **6,829 tok/s** `pp2048` prefill (**`1.43x`**).
+
+| Metric | `loopy` v3 | `llama.cpp` | Speedup |
+| --- | ---: | ---: | ---: |
+| DFlash-2, all 120 prompts | **`390.1 tok/s`** | `233.2 tok/s` | **`1.67x`** |
+| MT-Bench, 80 | `337.8 tok/s` | `209.7 tok/s` | `1.61x` |
+| CanItEdit code edits, 20 | `484.2 tok/s` | `273.2 tok/s` | `1.77x` |
+| CNN/DailyMail summaries, 20 | `632.9 tok/s` | `326.8 tok/s` | `1.94x` |
+| DFlash-2, orbital (3×3,000) | **`270.6 tok/s`** | `157.9 tok/s` | **`1.71x`** |
+| Plain decode, all 120 prompts | `96.1 tok/s` | `88.6 tok/s` | `1.08x` |
+| Plain decode, orbital | `93.9 tok/s` | `87.4 tok/s` | `1.07x` |
+| Synthetic `tg128` (target-only) | `98.9 tok/s` | `88.6 tok/s` | `1.12x` |
+| Prefill `pp2048` (mean before/after) | **`6,829.5 tok/s`** | `4,766 tok/s` | **`1.43x`** |
+| Prefill `pp512` (mean before/after) | `6,975.0 tok/s` | — | — |
+| Bonus `int16` orbital (PPL `8.89769`) | `213.7 tok/s` | `157.9 tok/s` | `1.35x` |
+
+- **Exactness and quality:** `loopy` matched its own fresh plain greedy output on **120/120** eval prompts (`114,649` tokens; per-prompt median `416.6 tok/s`, faster than `llama.cpp` on `119/120`) and **9,000/9,000** orbital tokens. On WikiText-2 (`32,704` tokens, [glimmer_ppl_v3.json](bench/results/glimmer_ppl_v3.json)), `v3 int8` (`F16_SCALES=1`) scores PPL **`9.00551`** (≤ original `9.00979`, `93.17%` top-1 agreement with `llama.cpp`), and `v3 int16` (`F16_SCALES=0`) scores PPL **`8.89769`** (≤ `llama.cpp` `8.90105`, `99.07%` top-1 agreement).
+- **What changed:** compact `f16` G256 scales (keeping the LM head in `f32` scales), 4-op `__byte_perm` `spread4`, 0-spill `WARPS=8` W4A8 GEMM + auto-selected tiled prefill kernels, register-resident vector norms, fused `SwiGLU + amax`, 2-slice exact attention merge, a 2-stage 1-bit coarse → exact G256 refine drafter LM head (cutting real `draft_ms` from `2.81` to `1.85 ms`), and depth-32 adaptive expected-value draft trees.
+- **Details and artifacts:** see [bench/results/glimmer_stages.md](bench/results/glimmer_stages.md) for the stage-by-stage progression, roofline analysis, timing controls, WikiText-2 protocol and reproduction commands, and [scripts/render_glimmer_v3.py](scripts/render_glimmer_v3.py) to recreate both charts. Target-only prefill (`6,872.6 tok/s` `pp2048`) and before/after runs live in [glimmer_loopy_5090_v3_prefill.json](bench/results/glimmer_loopy_5090_v3_prefill.json), [glimmer_loopy_5090_v3_prefill_after.json](bench/results/glimmer_loopy_5090_v3_prefill_after.json), [glimmer_loopy_5090_v3_prefill_target.json](bench/results/glimmer_loopy_5090_v3_prefill_target.json) and [glimmer_loopy_5090_v3_int16.json](bench/results/glimmer_loopy_5090_v3_int16.json).
+
+#### Original benchmark
 
 The CUDA backend runs `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (15.69 GB, a dense 30B model) with its DFlash-2 drafter `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (1.88 GB), both from [meta-models/Muse-Glimmer-1.5-30B-GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF). All runs are from 2026-12-19 on one RTX 5090 with greedy decoding and 15 draft tokens per step. `llama.cpp` is commit `e922afc` with the same two files.
 
@@ -120,7 +142,7 @@ The CUDA backend runs `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (15.69 GB, a dense 3
 
 - Per prompt, `loopy` has a median of `351.6 tok/s` with a 10th to 90th percentile range of `221.6` to `587.9`. `llama.cpp` has a median of `246.1` with a range of `158.5` to `364.2`. `loopy` is faster on 118 of 120 prompts.
 - `loopy`'s DFlash-2 output equals its own plain greedy output on 120 of 120 prompts. `llama.cpp`'s DFlash-2 output equals its own plain output on 3 of 120.
-- `loopy`'s plain output equals `llama.cpp`'s plain output token for token on 1 of 120 prompts. `loopy` runs 8-bit activations, as the model's quantization spec describes, and `llama.cpp` keeps activations in float. No perplexity or task evaluation has been run on either engine.
+- `loopy`'s plain output equals `llama.cpp`'s plain output token for token on 1 of 120 prompts. `loopy` runs 8-bit activations, as the model's quantization spec describes, and `llama.cpp` keeps activations in float. The follow-up above measures perplexity separately.
 - About 14% of `loopy`'s generated tokens were accepted from a copy lookup, which verifies text the answer repeats from earlier context in the same pass as the draft. Without a drafter, both engines are bound by reading all 30B weights for each token.
 - Prefill at `pp2048` is `5,363 tok/s` against `4,766 tok/s`, `1.13x`, from the paired three-run rerun of the four-prompt suite.
 

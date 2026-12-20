@@ -1,0 +1,26 @@
+<!doctype html><html><head><meta charset="utf-8"><style>
+    *{box-sizing:border-box}body{font:14px var(--font-sans, sans-serif);margin:0;font-variant-numeric:tabular-nums}
+    
+    h1{font-size:24px;letter-spacing:-.7px;margin:0 0 6px}.sub,footer{color:var(--muted-foreground,var(--muted,#606975));font-size:12px;line-height:1.45}
+    .legend{display:flex;gap:8px 18px;flex-wrap:wrap;margin:16px 0;font-size:12px}
+    i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:6px}
+    main{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+    section{border:1px solid var(--border,#cccccc);background:var(--card);border-radius:var(--radius);padding:16px}
+    .title{font-size:16px;font-weight:650;display:flex;justify-content:space-between;margin-bottom:3px}
+    em{font-style:normal;color:var(--success,#15846e);font-size:14px}em.down{color:var(--warning)}
+    .bar{display:grid;grid-template-columns:1fr 65px;align-items:center;margin-top:10px;text-align:right;font-size:13px}
+    .bar div{background:var(--border,#cccccc);border-radius:3px}.bar b{display:block;height:10px;border-radius:3px}
+    h2{font-size:15px;margin:20px 0 5px}table{width:100%;border-collapse:collapse;font-size:13px}
+    th,td{text-align:right;padding:7px 0;border-bottom:1px solid var(--border,#cccccc)}th:first-child{text-align:left}
+    thead th{font-weight:500;font-size:12px;color:var(--muted-foreground,var(--muted,#606975))}footer{margin-top:14px}
+    @media(max-width:560px){main{grid-template-columns:1fr}h1{font-size:21px}}
+    </style></head><body><strong>Muse Glimmer 1.5 30B · RTX 5090</strong>
+    <div class="sub">One user · Q4_K · tokens per second · change from original Loopy</div>
+    <div class="legend"><span><i style="background:var(--chart-1,#36b9a1)"></i>Loopy · updated</span><span><i style="background:var(--chart-2,#7796d0)"></i>Loopy · original</span><span><i style="background:var(--chart-3,#d99455)"></i>llama.cpp</span></div><main><section><div class="title">Mixed decode<em class="">+3.0%</em></div><div class="sub">120 prompts · DFlash-2</div><div class="bar" title="Loopy · updated"><div><b style="width:100.000%;background:var(--chart-1,#36b9a1)"></b></div><strong>345.0</strong></div><div class="bar" title="Loopy · original"><div><b style="width:97.114%;background:var(--chart-2,#7796d0)"></b></div><strong>335.0</strong></div><div class="bar" title="llama.cpp"><div><b style="width:67.590%;background:var(--chart-3,#d99455)"></b></div><strong>233.2</strong></div></section><section><div class="title">Orbital decode<em class="">+3.5%</em></div><div class="sub">3,000 tokens · DFlash-2</div><div class="bar" title="Loopy · updated"><div><b style="width:100.000%;background:var(--chart-1,#36b9a1)"></b></div><strong>248.0</strong></div><div class="bar" title="Loopy · original"><div><b style="width:96.611%;background:var(--chart-2,#7796d0)"></b></div><strong>239.6</strong></div><div class="bar" title="llama.cpp"><div><b style="width:63.660%;background:var(--chart-3,#d99455)"></b></div><strong>157.9</strong></div></section><section><div class="title">Plain decode<em class="">+4.1%</em></div><div class="sub">120 prompts · greedy</div><div class="bar" title="Loopy · updated"><div><b style="width:100.000%;background:var(--chart-1,#36b9a1)"></b></div><strong>88.7</strong></div><div class="bar" title="Loopy · original"><div><b style="width:96.044%;background:var(--chart-2,#7796d0)"></b></div><strong>85.2</strong></div><div class="bar" title="llama.cpp"><div><b style="width:99.868%;background:var(--chart-3,#d99455)"></b></div><strong>88.6</strong></div></section><section><div class="title">Prefill<em class="">+9.9%</em></div><div class="sub">2,048 input tokens</div><div class="bar" title="Loopy · updated"><div><b style="width:100.000%;background:var(--chart-1,#36b9a1)"></b></div><strong>5,894.1</strong></div><div class="bar" title="Loopy · original"><div><b style="width:90.988%;background:var(--chart-2,#7796d0)"></b></div><strong>5,363.0</strong></div><div class="bar" title="llama.cpp"><div><b style="width:80.866%;background:var(--chart-3,#d99455)"></b></div><strong>4,766.3</strong></div></section></main>
+    <h2>Mixed decode by workload</h2>
+    <table><thead><tr><th>DFlash-2</th><th>Updated</th><th>Original</th><th>llama.cpp</th></tr></thead>
+    <tbody><tr><th>MT-Bench</th><td>298.9</td><td>290.1</td><td>209.7</td></tr><tr><th>Code edits</th><td>423.0</td><td>411.0</td><td>273.2</td></tr><tr><th>Summaries</th><td>573.6</td><td>558.7</td><td>326.8</td></tr></tbody></table>
+    <footer>Updated Loopy matched original greedy tokens on 120/120 prompts and all three orbital runs.
+    Mixed rates use total tokens over decode time. Orbital shows three-run means.
+    Original Loopy and llama.cpp are saved measurements. The updated plain and prefill tests skip drafter work that the original Loopy tests included.</footer>
+    </body></html>

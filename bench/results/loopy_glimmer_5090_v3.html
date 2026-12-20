@@ -1,0 +1,33 @@
+<!doctype html><html><head><meta charset="utf-8"><style>
+    *{box-sizing:border-box}
+    body{margin:0;padding:24px;background:#0f1419;color:#f1f5f9;font:13.5px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;font-variant-numeric:tabular-nums}
+    h1{font-size:22px;letter-spacing:-.5px;margin:0 0 4px}
+    .sub,footer{color:#94a3b8;font-size:11.5px;line-height:1.45}
+    .legend{display:flex;gap:8px 16px;flex-wrap:wrap;margin:12px 0 14px;font-size:12px}
+    i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:6px;vertical-align:-1px}
+    main{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+    section{border:1px solid #283240;background:#161d26;border-radius:12px;padding:14px 16px}
+    .title{font-size:15px;font-weight:650;display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin-bottom:2px}
+    em{font-style:normal;color:#34d399;font-size:11.5px;font-weight:600;white-space:nowrap}
+    .bar{display:grid;grid-template-columns:1fr 66px;align-items:center;margin-top:8px;text-align:right;font-size:12.5px;gap:8px}
+    .bar div{background:#232d3a;border-radius:3px;overflow:hidden}
+    .bar b{display:block;height:9px;border-radius:3px}
+    h2{font-size:14px;margin:16px 0 6px}
+    table{width:100%;border-collapse:collapse;font-size:12.5px}
+    th,td{text-align:right;padding:6px 0;border-bottom:1px solid #283240}
+    th:first-child{text-align:left}
+    thead th{font-weight:500;font-size:11.5px;color:#94a3b8}
+    footer{margin-top:12px}
+    @media(max-width:560px){main{grid-template-columns:1fr}}
+    </style></head><body>
+    <h1>Muse Glimmer 1.5 30B · RTX 5090 (v3)</h1>
+    <div class="sub">Single stream (B=1) · Q4_K · tokens/sec · lossless DFlash-2 + exact W4A8 target</div>
+    <div class="legend"><span><i style="background:#2dd4bf"></i>Loopy · v3</span><span><i style="background:#60a5fa"></i>Loopy · stages</span><span><i style="background:#94a3b8"></i>Loopy · original</span><span><i style="background:#f59e0b"></i>llama.cpp</span></div>
+    <main><section><div class="title">Mixed decode<em>+16.5% vs orig · 1.67× llama</em></div><div class="sub">120 prompts · DFlash-2</div><div class="bar" title="Loopy · v3"><div><b style="width:100.00%;background:#2dd4bf"></b></div><strong>390.1</strong></div><div class="bar" title="Loopy · stages"><div><b style="width:88.42%;background:#60a5fa"></b></div><strong>345.0</strong></div><div class="bar" title="Loopy · original"><div><b style="width:85.87%;background:#94a3b8"></b></div><strong>335.0</strong></div><div class="bar" title="llama.cpp"><div><b style="width:59.77%;background:#f59e0b"></b></div><strong>233.2</strong></div></section><section><div class="title">Orbital decode<em>+13.0% vs orig · 1.71× llama</em></div><div class="sub">3,000 tokens · DFlash-2</div><div class="bar" title="Loopy · v3"><div><b style="width:100.00%;background:#2dd4bf"></b></div><strong>270.6</strong></div><div class="bar" title="Loopy · stages"><div><b style="width:91.63%;background:#60a5fa"></b></div><strong>248.0</strong></div><div class="bar" title="Loopy · original"><div><b style="width:88.53%;background:#94a3b8"></b></div><strong>239.6</strong></div><div class="bar" title="llama.cpp"><div><b style="width:58.33%;background:#f59e0b"></b></div><strong>157.9</strong></div></section><section><div class="title">Plain decode<em>+12.8% vs orig · 1.08× llama</em></div><div class="sub">120 prompts · greedy</div><div class="bar" title="Loopy · v3"><div><b style="width:100.00%;background:#2dd4bf"></b></div><strong>96.1</strong></div><div class="bar" title="Loopy · stages"><div><b style="width:92.33%;background:#60a5fa"></b></div><strong>88.7</strong></div><div class="bar" title="Loopy · original"><div><b style="width:88.68%;background:#94a3b8"></b></div><strong>85.2</strong></div><div class="bar" title="llama.cpp"><div><b style="width:92.21%;background:#f59e0b"></b></div><strong>88.6</strong></div></section><section><div class="title">Prefill<em>+27.3% vs orig · 1.43× llama</em></div><div class="sub">2,048 input tokens</div><div class="bar" title="Loopy · v3"><div><b style="width:100.00%;background:#2dd4bf"></b></div><strong>6,829.5</strong></div><div class="bar" title="Loopy · stages"><div><b style="width:86.30%;background:#60a5fa"></b></div><strong>5,894.1</strong></div><div class="bar" title="Loopy · original"><div><b style="width:78.53%;background:#94a3b8"></b></div><strong>5,363.0</strong></div><div class="bar" title="llama.cpp"><div><b style="width:69.79%;background:#f59e0b"></b></div><strong>4,766.3</strong></div></section></main>
+    <h2>Mixed decode by workload (DFlash-2)</h2>
+    <table><thead><tr><th>Workload</th><th>Loopy v3</th><th>Stages</th><th>Original</th><th>llama.cpp</th></tr></thead>
+    <tbody><tr><th>MT-Bench (80)</th><td>337.8</td><td>298.9</td><td>290.1</td><td>209.7</td></tr><tr><th>Code edits (20)</th><td>484.2</td><td>423.0</td><td>411.0</td><td>273.2</td></tr><tr><th>Summaries (20)</th><td>632.9</td><td>573.6</td><td>558.7</td><td>326.8</td></tr></tbody></table>
+    <footer>v3 matched fresh plain greedy on 120/120 eval prompts and 3×3,000 orbital tokens.
+    WikiText-2 PPL (32,704 tokens): v3 INT8 9.00551 (vs orig 9.00979, 93.17% top-1 agree with llama.cpp 8.90105); v3 INT16 8.89769.
+    Key v3 wins: f16 G256 scales, register-resident vec + fused SwiGLU, exact_s2 attn, INT8 drafter + low splits, 2-stage 1-bit drafter LM head (M=512), depth-32 adaptive trees, byte_perm spread4 + auto tiled warps.</footer>
+    </body></html>

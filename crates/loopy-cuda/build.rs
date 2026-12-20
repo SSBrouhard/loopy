@@ -144,6 +144,8 @@ fn main() {
         "inkling2_batch.cu",
         "glimmer.cu",
     ];
+    println!("cargo:rerun-if-env-changed=LOOPY_CUDA_GLIMMER_NO_FMAD");
+    let glm_no_fmad = !env::var("LOOPY_CUDA_GLIMMER_NO_FMAD").is_ok_and(|v| v.trim() == "0");
     let ink2_fmad = env::var("LOOPY_CUDA_INKLING2_FMAD").is_ok_and(|v| v.trim() == "1");
     let ink2_trig_rt = env::var("LOOPY_CUDA_INKLING2_TRIG_RUNTIME").is_ok_and(|v| v.trim() == "1");
     let nvcc_threads_env = env::var("LOOPY_NVCC_THREADS")
@@ -152,7 +154,7 @@ fn main() {
         .filter(|v| !v.is_empty());
 
     let flags_sig = format!(
-        "gencodes={};ink2_fmad={ink2_fmad};ink2_trig_rt={ink2_trig_rt}",
+        "gencodes={};glm_no_fmad={glm_no_fmad};ink2_fmad={ink2_fmad};ink2_trig_rt={ink2_trig_rt}",
         gencodes.join(",")
     );
     let flags_stamp = out_dir.join(".nvcc_flags.stamp");
@@ -235,7 +237,8 @@ fn main() {
                             cmd.arg(g);
                         }
                         let no_fmad = match *file {
-                            "qwen4_ref_f64.cu" | "inkling2_attn.cu" | "glimmer.cu" => true,
+                            "qwen4_ref_f64.cu" | "inkling2_attn.cu" => true,
+                            "glimmer.cu" => glm_no_fmad,
                             "inkling2.cu" => !ink2_fmad,
                             _ => false,
                         };

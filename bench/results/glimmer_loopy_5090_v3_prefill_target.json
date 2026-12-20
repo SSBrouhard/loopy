@@ -1,0 +1,39 @@
+{
+  "engine": "loopy-cuda",
+  "model": "/data/home/.cache/loopy/models/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+  "drafter": null,
+  "activations": "int8",
+  "drafter_activations": null,
+  "draft_len": 0,
+  "reps": 3,
+  "model_load_ms": 8612.090282000001,
+  "device_bytes": 17609405132,
+  "peak_rss_bytes": 16381521920,
+  "synthetic": {
+    "pp128": {
+      "n_prompt": 128,
+      "n_gen": 0,
+      "wall_ms": 27.970784,
+      "tok_per_sec": 4576.203512922627
+    },
+    "pp2048": {
+      "n_prompt": 2048,
+      "n_gen": 0,
+      "wall_ms": 297.994299,
+      "tok_per_sec": 6872.614700591973
+    },
+    "pp512": {
+      "n_prompt": 512,
+      "n_gen": 0,
+      "wall_ms": 72.868016,
+      "tok_per_sec": 7026.402365614017
+    },
+    "tg128": {
+      "n_prompt": 32,
+      "n_gen": 128,
+      "wall_ms": 1294.1224300000001,
+      "tok_per_sec": 98.9087253514337
+    }
+  },
+  "prompts": []
+}

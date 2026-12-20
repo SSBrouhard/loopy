@@ -48,7 +48,7 @@ pub struct ServeArgs {
     #[command(flatten)]
     pub model: crate::models::ModelInput,
 
-    /// Gemma MTP or Inkling 2 DSpark assistant name or GGUF path.
+    /// Gemma MTP, Inkling 2 DSpark or Glimmer DFlash-2 assistant name or GGUF path.
     #[arg(long)]
     pub assistant: Option<PathBuf>,
 
@@ -144,7 +144,7 @@ pub struct AppState {
 
 impl AppState {
     fn greedy_only(&self) -> bool {
-        matches!(self.backend, ServeBackend::Batch { .. })
+        self.arch == ModelArch::Glimmer || matches!(self.backend, ServeBackend::Batch { .. })
     }
 }
 
@@ -408,6 +408,14 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
     let model_path = resolve_model_arg(raw_model)?;
     args.assistant = crate::models::resolve_assistant(args.assistant.as_deref())?;
     let (model_id, model_aliases) = build_model_ids(&args, raw_model, &model_path);
+    let arch = detect_model_arch(&model_path)?;
+    if arch == ModelArch::Glimmer {
+        anyhow::ensure!(args.parallel.unwrap_or(1) == 1, "Glimmer supports one request at a time");
+        args.assistant = crate::glimmer::resolve_drafter(&model_path, args.assistant.as_deref());
+        if matches!(args.spec, SpecArg::Off) {
+            args.assistant = None;
+        }
+    }
     let assistant_id = args
         .assistant
         .as_ref()
@@ -415,7 +423,6 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
         .and_then(|s| s.to_str())
         .map(|s| s.to_string());
 
-    let arch = detect_model_arch(&model_path)?;
     args.runtime_opts.reject_kv_offload("the server")?;
     eprintln!("Loading {model_id}...");
     let metrics = Arc::new(ServerMetrics::new());
@@ -591,10 +598,23 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                 }
             }
             ModelArch::Glimmer => {
-                let _ = &metrics;
-                anyhow::bail!(
-                    "serving Muse Glimmer is not wired up yet; use `loopy run` or `loopy bench` (CUDA)"
-                );
+                #[cfg(target_os = "macos")]
+                anyhow::bail!("Muse Glimmer serving requires CUDA");
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let (spec, draft_len) = crate::glimmer::resolve_glimmer_spec(
+                        args.spec, args.draft_len, args.assistant.is_some(),
+                    )?;
+                    let rt = crate::glimmer::cuda::load(
+                        &model_path, args.assistant.as_deref().filter(|_| spec), Some(args.ctx_size),
+                    )?;
+                    let tokenizer = Arc::new(rt.tokenizer);
+                    let tx = engine_pool::spawn_glimmer_worker(
+                        rt.engine, Arc::clone(&tokenizer), rt.stop_ids, draft_len, Arc::clone(&metrics),
+                    );
+                    let label = if spec { "dflash2" } else { "off" };
+                    (tokenizer, ServeBackend::Glimmer { tx }, 1, label.to_string())
+                }
             }
             ModelArch::Gemma4 => {
                 let parallel = args

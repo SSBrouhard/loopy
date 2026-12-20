@@ -4,11 +4,11 @@
 use crate::error::{CudaError, Result};
 use crate::ffi::check_cuda;
 
-pub const GLM_MAX_TOK: usize = 512;
+pub const GLM_MAX_TOK: usize = 2048;
 /// Tokens of a tree pass, the root included (`GLM_MAX_TREE`).
 pub const GLM_MAX_TREE: usize = 64;
 /// Tokens on a root path of a tree pass, the root included (`GLM_TREE_DEPTH`).
-pub const GLM_TREE_DEPTH: usize = 16;
+pub const GLM_TREE_DEPTH: usize = 32;
 pub const GLM_MAX_TAPS: usize = 8;
 pub const GLM_MAX_SPLIT: usize = 8;
 pub const GLM_MAX_TOPK: usize = 16;
@@ -63,6 +63,8 @@ pub enum GlmHead {
     All = 1,
     /// Greedy token after the last pass token.
     Last = 2,
+    /// Run prefill kernels and score every position.
+    Score = 3,
 }
 
 #[repr(C)]
@@ -133,6 +135,7 @@ extern "C" {
     fn loopy_glm_set_vector(handle: u64, layer: u32, slot: u32, values: *const f32, n: u32) -> i32;
     fn loopy_glm_finalize(handle: u64) -> i32;
     fn loopy_glm_seq_len(handle: u64, out: *mut u32) -> i32;
+    fn loopy_glm_prefix_page(handle: u64, drafter: u64, pos: u32, data: *mut u16, elements: u64, restore: u32) -> i32;
     fn loopy_glm_truncate(handle: u64, len: u32) -> i32;
     fn loopy_glm_forward(
         handle: u64,
@@ -170,8 +173,18 @@ extern "C" {
     fn loopy_glm_dfl_finalize(handle: u64) -> i32;
     fn loopy_glm_dfl_ctx_len(handle: u64, out: *mut u32) -> i32;
     fn loopy_glm_dfl_truncate(handle: u64, len: u32) -> i32;
+    fn loopy_glm_dfl_prompt(handle: u64, tokens: *const u32, n: u32) -> i32;
     fn loopy_glm_dfl_inject(handle: u64, n: u32) -> i32;
     fn loopy_glm_dfl_lattice(handle: u64, cand: *mut u32, scores: *mut f32, n_slots: u32) -> i32;
+    fn loopy_glm_dfl_chain(
+        handle: u64,
+        anchor: u32,
+        n_block: u32,
+        p_min: f32,
+        out_tok: *mut u32,
+        out_conf: *mut f32,
+        n_out: *mut u32,
+    ) -> i32;
     fn loopy_glm_dfl_draft(
         handle: u64,
         anchor: u32,
@@ -217,6 +230,24 @@ impl GlmContext {
         &self.desc
     }
 
+    /// Transfer all K/V rows of a 64-token page, including the optional drafter.
+    pub fn prefix_page(
+        &mut self, drafter: Option<&mut GlmDrafter>, pos: u32, page: &mut Vec<u16>, restore: bool,
+    ) -> Result<()> {
+        let width = |n: u32, h: u32, d: u32| n as usize * h as usize * d as usize;
+        let mut cols = width(self.desc.n_layers, self.desc.n_kv_heads, self.desc.head_dim);
+        let handle = drafter.map_or(0, |f| {
+            cols += width(f.desc.n_layers, f.desc.n_kv_heads, f.desc.head_dim);
+            f.handle
+        });
+        if !restore {
+            page.resize(2 * 64 * cols, 0);
+        }
+        check("glimmer prefix page", unsafe {
+            loopy_glm_prefix_page(self.handle, handle, pos, page.as_mut_ptr(), page.len() as u64, u32::from(restore))
+        })
+    }
+
     pub fn raw(&self) -> u64 {
         self.handle
     }
@@ -253,11 +284,11 @@ impl GlmContext {
     }
 
     /// Runs `tokens` at the next positions. Returns the greedy next token and its logit per
-    /// head row: one per token for [`GlmHead::All`], one for [`GlmHead::Last`], none otherwise.
+    /// head row: one per token for [`GlmHead::All`] or [`GlmHead::Score`], one for [`GlmHead::Last`], none otherwise.
     pub fn forward(&mut self, tokens: &[u32], head: GlmHead, out_tok: &mut [u32], out_val: &mut [f32]) -> Result<usize> {
         let n_out = match head {
             GlmHead::None => 0,
-            GlmHead::All => tokens.len(),
+            GlmHead::All | GlmHead::Score => tokens.len(),
             GlmHead::Last => 1,
         };
         if tokens.is_empty() || tokens.len() > self.desc.max_tok as usize || out_tok.len() < n_out || out_val.len() < n_out {
@@ -405,6 +436,11 @@ impl GlmDrafter {
         check("drafter truncate", unsafe { loopy_glm_dfl_truncate(self.handle, len) })
     }
 
+    /// Update the optional prompt portion of the draft head.
+    pub fn set_prompt(&mut self, tokens: &[u32]) -> Result<()> {
+        check("drafter prompt", unsafe { loopy_glm_dfl_prompt(self.handle, tokens.as_ptr(), tokens.len() as u32) })
+    }
+
     /// Adds the context of the first `n` tokens of the target's last pass.
     pub fn inject(&mut self, n: u32) -> Result<()> {
         check("drafter inject", unsafe { loopy_glm_dfl_inject(self.handle, n) })
@@ -418,7 +454,45 @@ impl GlmDrafter {
         }
         let mut n_out = 0u32;
         check("drafter draft", unsafe {
-            loopy_glm_dfl_draft(self.handle, anchor, n_block, p_min, out_tok.as_mut_ptr(), out_conf.as_mut_ptr(), &mut n_out)
+            loopy_glm_dfl_draft(
+                self.handle,
+                anchor,
+                n_block,
+                p_min,
+                out_tok.as_mut_ptr(),
+                out_conf.as_mut_ptr(),
+                &mut n_out,
+            )
+        })?;
+        Ok(n_out as usize)
+    }
+
+    pub fn chain(
+        &mut self,
+        anchor: u32,
+        n_block: u32,
+        p_min: f32,
+        out_tok: &mut [u32],
+        out_conf: &mut [f32],
+    ) -> Result<usize> {
+        let want = n_block.saturating_sub(1) as usize;
+        if n_block < 2 || out_tok.len() < want || out_conf.len() < want {
+            return Err(CudaError::InvalidArgument(format!(
+                "drafter block of {n_block} with {} output slots",
+                out_tok.len()
+            )));
+        }
+        let mut n_out = 0u32;
+        check("drafter draft", unsafe {
+            loopy_glm_dfl_chain(
+                self.handle,
+                anchor,
+                n_block,
+                p_min,
+                out_tok.as_mut_ptr(),
+                out_conf.as_mut_ptr(),
+                &mut n_out,
+            )
         })?;
         Ok(n_out as usize)
     }

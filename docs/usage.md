@@ -48,14 +48,21 @@ loopy run inkling2-mini-base -p "The opening paragraph of the novel"
 
 ### Muse Glimmer 1.5
 
-Muse Glimmer 1.5 30B runs on CUDA in the terminal. It has no built-in name yet, so download the files with the script and pass the model path. `loopy serve` does not support it yet.
+Muse Glimmer 1.5 30B runs on CUDA. Download both GGUFs and pass the target path.
 
 ```sh
 bench/download_glimmer.sh
-loopy run ~/.cache/loopy/models/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --chat
+model=~/.cache/loopy/models/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
+loopy run "$model" --chat
+# Alternatively, serve greedy requests one at a time on localhost.
+loopy serve "$model" --parallel 1
 ```
 
 The script also downloads the DFlash-2 drafter, about 17.6 GB in total. `loopy` finds the drafter next to the model by its `dflash-` name and uses it by default; pass `--spec off` to decode without it. Decoding is greedy. See the [RTX 5090 benchmarks](../BENCHMARKS.md#muse-glimmer-15-30b-on-one-rtx-5090).
+
+After a release build, run `scripts/glimmer_5090.sh run "$model" --chat` to use the tested RTX 5090 settings. The wrapper also accepts `bench` and `serve`. With 8,192 context positions and DFlash-2, the 2,048-token prefill limit uses about 22.1 GiB of device allocations. Set `LOOPY_GLIMMER_MAX_TOK=512` for smaller working buffers.
+
+Set `LOOPY_GLIMMER_PREFIX_CACHE=1` to reuse prompt prefixes in chat or on a trusted single-user server. Each engine retains its current turn on the GPU and up to 32 blocks of 64 prompt tokens with their target and drafter KV rows in host memory. The cache is shared across requests to that engine. Keep it disabled when requests must be isolated. The chat command `/reset` clears it. Experimental prefill precision modes and dynamic split-K require the cache to be off.
 
 ### Gemma and Qwen
 
