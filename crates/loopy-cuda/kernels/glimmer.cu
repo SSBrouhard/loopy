@@ -4847,9 +4847,7 @@ uint32_t clamp_slices(int x) {
 
 // Target attention slice policy: uniform across T001..R064 per layer (bit-exact verify parity).
 // Supports independent LOOPY_GLIMMER_ATTN_SWA_SLICES and LOOPY_GLIMMER_ATTN_GLOBAL_SLICES
-// overrides (1..32); falls back to LOOPY_GLIMMER_ATTN_SLICES if set, else FD defaults
-// (SWA=16, Global=16 when LOOPY_GLIMMER_ATTN_FD=1, matching baseline n_runs=16 while enabling
-// 4-token shared-KV WT=4 on R024..R064 and 32 CTAs on T001; 2 when FD=0).
+// overrides (1..32); falls back to LOOPY_GLIMMER_ATTN_SLICES if set, else 2 (0-ULP W4.5 default).
 uint32_t target_attn_slices(bool act16, bool swa) {
     (void)act16;
     if (swa) {
@@ -4866,9 +4864,6 @@ uint32_t target_attn_slices(bool act16, bool swa) {
     const char* v = std::getenv("LOOPY_GLIMMER_ATTN_SLICES");
     if (v != nullptr && v[0] != '\0') {
         return clamp_slices(atoi(v));
-    }
-    if (target_attn_fd_enabled()) {
-        return 16u;
     }
     return attn_slices();
 }
@@ -5105,7 +5100,6 @@ struct Ctx {
     float* f = nullptr;
     float* attn_out = nullptr;
     float* attn_part = nullptr;
-    uint32_t* attn_q_frag = nullptr;
     float* hidden = nullptr;
     float* y_qkvg = nullptr;
     float* y_o = nullptr;
@@ -5267,7 +5261,7 @@ cudaError_t record_forward(Ctx* c, uint32_t n, uint32_t head_mode, bool tree = f
         const Mat down = pass_matrix(l.down, prefill_n, n, "LOOPY_GLIMMER_SPLIT_DOWN");
         const uint32_t layer_slices = target_attn_slices(a16, l.swa);
         const uint32_t layer_prec = target_attn_prec(a16);
-        const bool use_fd = c->attn_q_frag != nullptr && layer_slices >= 2u && target_attn_fd_enabled()
+        const bool use_fd = layer_slices >= 2u && target_attn_fd_enabled()
             && (d.head_dim == 128u || layer_prec <= 1u)
             && !(prefill && !tree && d.head_dim == 128u && d.n_heads == 16u * d.n_kv_heads
                  && n >= 32u && env_u32("LOOPY_GLIMMER_PF_ATTN", 0u));
@@ -5311,10 +5305,10 @@ cudaError_t record_forward(Ctx* c, uint32_t n, uint32_t head_mode, bool tree = f
         }
         AttnMmaArgs at = {};
         at.prefill = prefill;
-        if (use_fd) {
-            GLM_TRY(launch_qkv_prep(ln, kv, l.q_norm, c->attn_q_frag, n, d.n_heads, layer_prec));
-        } else if (fuse_kv) {
+        if (fuse_kv) {
             at.append = kv;
+        } else if (use_fd) {
+            GLM_TRY(launch_kv_v5(ln, kv, n));
         } else {
             ln.tag = "kv";
             GLM_TRY(ln.run(glm_kv_kernel, dim3(d.n_kv_heads, n), dim3(32), 0, kv));
@@ -5351,7 +5345,7 @@ cudaError_t record_forward(Ctx* c, uint32_t n, uint32_t head_mode, bool tree = f
             at.prec = layer_prec;
             at.fast = (layer_prec == 1u);
             at.n_slice = layer_slices;
-            GLM_TRY(launch_attn_fd(ln, l.swa ? "attn_local" : "attn_global", at, c->attn_q_frag, c->attn_out, q_dim + 2u * kv_dim, &vq));
+            GLM_TRY(launch_attn_v5(ln, l.swa ? "attn_local" : "attn_global", at, c->attn_out, q_dim + 2u * kv_dim, &vq));
         } else {
             GLM_TRY(launch_attn(ln, l.swa ? "attn_local" : "attn_global", at, 1u, c->attn_out, q_dim + 2u * kv_dim, &vq));
         }
@@ -6903,9 +6897,6 @@ int32_t loopy_glm_finalize(uint64_t handle) {
     GLM_TRY(ar.alloc(&c->hidden, mt * d.d));
     GLM_TRY(ar.alloc(&c->attn_out, mt * q_dim));
     GLM_TRY(ar.alloc(&c->attn_part, mt * d.n_kv_heads * target_attn_max_slices(d.act16 != 0u) * attn_part_stride(d.head_dim)));
-    if (target_attn_fd_enabled()) {
-        GLM_TRY(ar.alloc(&c->attn_q_frag, mt * d.n_kv_heads * (2u * kAttnQf)));
-    }
     uint32_t s_qkvg = 1, s_o = 1, s_gu = 1, s_dn = 1;
     for (const Layer& l : c->layers) {
         if (l.qkvg.split > s_qkvg) s_qkvg = l.qkvg.split;
