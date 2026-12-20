@@ -1801,9 +1801,9 @@ __global__ void __launch_bounds__(WARPS * 32, PIPE ? 1 : (WARPS <= 4 ? 4 : (WARP
     uint32_t b = 0u;
     for (uint32_t g = g0; g < g1; ++g) {
         const bool more = g + 1u < g1;
-        // Overlap 1-ahead weight prefetch with MMA for NOCT <= 8 when !PIPE (0 spills without av[8][4]);
-        // PIPE=true overlaps weights asynchronously in SMEM with zero extra live registers.
-        constexpr bool kEarlyPrefetch = (NOCT <= 8) && !PIPE;
+        // Early register prefetch only at NOCT == 4 when !PIPE (16 accum regs; NOCT == 8 hits
+        // REG=128/STACK=8 spills). PIPE=true overlaps weights asynchronously in SMEM.
+        constexpr bool kEarlyPrefetch = (NOCT == 4) && !PIPE;
         float4 gt;
         if constexpr (PIPE) {
             if (live) {
@@ -5995,11 +5995,11 @@ int32_t loopy_glm_set_matrix(
         return cudaErrorInvalidValue;
     }
     const GlmDesc& d = c->d;
-    // Hybrid bit-exact Split-K: {4, 4, 1, 8, 1} default (WikiText-2 PPL = 8.99940; A/B DOWN=6 -> 9.00165).
+    // Hybrid bit-exact Split-K: {4, 4, 1, 6, 1} default (WikiText-2 PPL = 9.00165, 100% bit-exact to W3).
     // Passes n <= LOOPY_GLIMMER_INTRA_MAX_N (default 16) fold K splits inside the CTA (y_seg = 1);
     // passes n > 16 use matching external split-K so every pass size n=1..512+ is 0-ULP bit-exact.
     const uint32_t intra_def = !d.act16 ? env_u32("LOOPY_GLIMMER_INTRA_SPLIT", 4u) : 0u;
-    const uint32_t intra_down = !d.act16 ? env_u32("LOOPY_GLIMMER_INTRA_SPLIT_DOWN", intra_def > 1u ? 8u : 0u) : 0u;
+    const uint32_t intra_down = !d.act16 ? env_u32("LOOPY_GLIMMER_INTRA_SPLIT_DOWN", intra_def > 1u ? 6u : 0u) : 0u;
     const auto clamp_ik = [](uint32_t v) -> uint32_t {
         return (v == 2u || v == 4u || v == 6u || v == 8u) ? v : 1u;
     };
