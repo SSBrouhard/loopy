@@ -746,11 +746,92 @@ fn adaptive_tree_cut(logps: &[f32], room: usize, draft_ms: f32, lat: TreeLatency
 
 #[derive(Clone, Copy)]
 enum HeapKind {
-    /// DFlash-2 lattice candidate at `(slot, cand_idx)`.
+    /// DFlash-2 primary lattice candidate at `(slot, cand_idx)`.
     Draft { slot: u8, cand_idx: u8 },
+    /// Secondary DFlash-2 lattice candidate (depth-1 fork conditional draft or depth-15 chained block).
+    Secondary { slot: u8, cand_idx: u8 },
     /// SAM suffix continuation token `tok` whose next continuation index in `history ++ path`
     /// is `src_pos`, with remaining extension budget `rem` and match length `match_len`.
     Lookup { tok: u32, src_pos: u32, match_len: u16, rem: u8, offset: u8 },
+}
+
+/// Attachment point for a secondary DFlash-2 lattice merged inside `build_hybrid_tree_with_secondary`.
+#[derive(Clone, Copy, Debug)]
+enum SecondaryAttach {
+    /// Conditioned continuation for a depth-1 fork token (`par == 0 && tok == fork_tok`).
+    /// Replaces Block 1's unconditioned `slot = 1..` subtree under `fork_tok` with the
+    /// fork-conditioned lattice (`slot2 = 0..n_slots2`).
+    Depth1Fork { fork_tok: u32 },
+    /// Tree-preserving 2-block chaining: attaches Block 2's lattice (`slot2 = 0..n_slots2`)
+    /// onto Block 1's depth-`spine_len` greedy leaf (exact match along `spine_tokens[..spine_len]`)
+    /// while preserving all of Block 1's tree branches at depths `1..=spine_len`.
+    DepthEndLeaf { spine_tokens: [u32; GLM_MAX_BLOCK], spine_len: usize },
+}
+
+/// Optional secondary DFlash-2 lattice merged directly into the primary `BinaryHeap`.
+#[derive(Clone, Copy)]
+struct SecondaryLattice<'a> {
+    attach: SecondaryAttach,
+    cand: &'a [u32],
+    scores: &'a [f32],
+    top_k: usize,
+    n_slots: usize,
+    lse_top_m: Option<&'a [f32]>,
+}
+
+/// Checks Block 1's depth-1 candidate distribution (slot 0, pred 0) for a high-entropy
+/// 2-way fork where `p(top1) < max_p1 && p(top2) >= min_p2`. Returns `Some(top2_token)` when
+/// conditional fork drafting is worthwhile, or `None` otherwise.
+fn select_depth1_fork(
+    cand: &[u32],
+    scores: &[f32],
+    top_k: usize,
+    max_p1: f32,
+    min_p2: f32,
+) -> Option<u32> {
+    if top_k < 2 || cand.len() < top_k || scores.len() < top_k {
+        return None;
+    }
+    let col = &scores[..top_k];
+    let max_s = col.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    if !max_s.is_finite() {
+        return None;
+    }
+    let mut sum = 0.0f32;
+    for &s in col {
+        sum += (s - max_s).exp();
+    }
+    if !(sum > 0.0 && sum.is_finite()) {
+        return None;
+    }
+    let mut best_i = 0usize;
+    let mut best_s = f32::NEG_INFINITY;
+    for (i, &s) in col.iter().enumerate() {
+        if s > best_s {
+            best_s = s;
+            best_i = i;
+        }
+    }
+    let top1_tok = cand[best_i];
+    let p1 = (best_s - max_s).exp() / sum;
+    if p1 >= max_p1 {
+        return None;
+    }
+    let mut second_i = None;
+    let mut second_s = f32::NEG_INFINITY;
+    for (i, &s) in col.iter().enumerate() {
+        if i != best_i && cand[i] != top1_tok && s > second_s {
+            second_s = s;
+            second_i = Some(i);
+        }
+    }
+    let i2 = second_i?;
+    let p2 = (second_s - max_s).exp() / sum;
+    if p2 >= min_p2 {
+        Some(cand[i2])
+    } else {
+        None
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -933,6 +1014,43 @@ fn build_hybrid_tree(
     graft_cfg: UnifiedGraftConfig,
     ema: f32,
 ) -> (Vec<u32>, Vec<u8>, Vec<f32>, Vec<bool>) {
+    build_hybrid_tree_with_secondary(
+        cand,
+        scores,
+        top_k,
+        n_slots,
+        budget,
+        max_depth,
+        cal,
+        lse_top_m,
+        None,
+        sam,
+        history,
+        anchor,
+        graft_cfg,
+        ema,
+    )
+}
+
+/// Unified probability-ranked tree builder with optional `SecondaryLattice` merging
+/// (`Depth1Fork` conditional fork drafting or `DepthEndLeaf` tree-preserving 2-block chaining).
+#[allow(clippy::too_many_arguments)]
+fn build_hybrid_tree_with_secondary(
+    cand: &[u32],
+    scores: &[f32],
+    top_k: usize,
+    n_slots: usize,
+    budget: usize,
+    max_depth: usize,
+    cal: TreeCalibration,
+    lse_top_m: Option<&[f32]>,
+    secondary: Option<&SecondaryLattice<'_>>,
+    sam: Option<&SamLookup>,
+    history: &[u32],
+    anchor: u32,
+    graft_cfg: UnifiedGraftConfig,
+    ema: f32,
+) -> (Vec<u32>, Vec<u8>, Vec<f32>, Vec<bool>) {
     let budget = budget.min(GLM_MAX_TREE - 1);
     let max_depth = max_depth.min(GLM_TREE_DEPTH - 1);
     if budget == 0 || max_depth == 0 || top_k == 0 || n_slots == 0 {
@@ -947,9 +1065,13 @@ fn build_hybrid_tree(
     // Per-node metadata (index 0 = anchor root; index i = node i-1 in `tokens`).
     let mut depths: Vec<u8> = Vec::with_capacity(budget + 1);
     let mut dfl_expanded: Vec<bool> = Vec::with_capacity(budget + 1);
+    let mut sec_expanded: Vec<bool> = Vec::with_capacity(budget + 1);
+    let mut on_spine: Vec<bool> = Vec::with_capacity(budget + 1);
     let mut sam_states: Vec<(u32, u32)> = Vec::with_capacity(budget + 1);
     depths.push(0);
     dfl_expanded.push(true);
+    sec_expanded.push(true);
+    on_spine.push(true);
 
     let sam_active = graft_cfg.enabled
         && graft_cfg.max_ext > 0
@@ -966,22 +1088,31 @@ fn build_hybrid_tree(
     let mut next_seq = 0u32;
     let mut branches_sprouted = 0usize;
 
-    let expand_draft = |heap: &mut std::collections::BinaryHeap<HeapEntry>,
-                        next_seq: &mut u32,
-                        base_logp: f32,
-                        node: u8,
-                        slot: usize,
-                        pred: usize| {
-        if slot >= n_slots || slot + 1 > max_depth {
+    let expand_lattice = |heap: &mut std::collections::BinaryHeap<HeapEntry>,
+                          next_seq: &mut u32,
+                          base_logp: f32,
+                          node: u8,
+                          node_depth: usize,
+                          slot: usize,
+                          pred: usize,
+                          lat_scores: &[f32],
+                          lat_top_k: usize,
+                          lat_n_slots: usize,
+                          lat_lse: Option<&[f32]>,
+                          is_secondary: bool| {
+        if lat_top_k == 0 || slot >= lat_n_slots || node_depth + 1 > max_depth {
             return;
         }
-        let at = slot * top_k * top_k + top_k * pred;
-        let col = &scores[at..at + top_k];
+        let at = slot * lat_top_k * lat_top_k + lat_top_k * pred;
+        if at + lat_top_k > lat_scores.len() {
+            return;
+        }
+        let col = &lat_scores[at..at + lat_top_k];
         let max = col.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let lse_t = max / cal.temp + col.iter().map(|v| ((v - max) / cal.temp).exp()).sum::<f32>().ln();
         // Optional true out-of-top-k probability tail mass from drafter `lse_topM`.
         let tail_pen = if cal.lse_weight > 0.0 {
-            if let Some(lse_slice) = lse_top_m {
+            if let Some(lse_slice) = lat_lse {
                 if slot < lse_slice.len() && lse_slice[slot].is_finite() {
                     let lse_raw = max + col.iter().map(|v| (v - max).exp()).sum::<f32>().ln();
                     cal.lse_weight * (lse_raw - lse_slice[slot]).min(0.0).max(-4.0)
@@ -997,11 +1128,16 @@ fn build_hybrid_tree(
         let step_pen = cal.depth_penalty + cal.slot_decay * (slot as f32);
         for (i, &v) in col.iter().enumerate() {
             let lp = (base_logp + v / cal.temp - lse_t + tail_pen - step_pen).min(base_logp - 1e-6);
+            let kind = if is_secondary {
+                HeapKind::Secondary { slot: slot as u8, cand_idx: i as u8 }
+            } else {
+                HeapKind::Draft { slot: slot as u8, cand_idx: i as u8 }
+            };
             heap.push(HeapEntry {
                 logp: lp,
                 seq: *next_seq,
                 par: node,
-                kind: HeapKind::Draft { slot: slot as u8, cand_idx: i as u8 },
+                kind,
             });
             *next_seq = next_seq.wrapping_add(1);
         }
@@ -1014,6 +1150,7 @@ fn build_hybrid_tree(
                           depth: usize,
                           base_logp: f32,
                           st_pair: (u32, u32),
+                          next_slot_cands: Option<&[u32]>,
                           tokens: &[u32],
                           parents: &[u8]| {
         if !sam_active || *branches_sprouted >= graft_cfg.max_branches || depth >= max_depth {
@@ -1046,8 +1183,7 @@ fn build_hybrid_tree(
             if rank > 0 && mlen < 6 && ema < 0.45 {
                 continue;
             }
-            let topk_confirmed = depth < n_slots
-                && cand[depth * top_k..(depth + 1) * top_k].contains(&next_tok);
+            let topk_confirmed = next_slot_cands.is_some_and(|sl| sl.contains(&next_tok));
             let eligible = if mlen >= graft_cfg.min_match {
                 true
             } else if mlen == 4 {
@@ -1114,8 +1250,22 @@ fn build_hybrid_tree(
     };
 
     // Seed root (anchor = node 0): DFlash-2 slot 0 + optional SAM root sprout.
-    expand_draft(&mut heap, &mut next_seq, 0.0, 0, 0, 0);
+    expand_lattice(
+        &mut heap,
+        &mut next_seq,
+        0.0,
+        0,
+        0,
+        0,
+        0,
+        scores,
+        top_k,
+        n_slots,
+        lse_top_m,
+        false,
+    );
     if sam_active {
+        let root_cands = if 0 < n_slots && top_k <= cand.len() { Some(&cand[..top_k]) } else { None };
         try_sprout_sam(
             &mut heap,
             &mut next_seq,
@@ -1124,6 +1274,7 @@ fn build_hybrid_tree(
             0,
             0.0,
             sam_states[0],
+            root_cands,
             &tokens,
             &parents,
         );
@@ -1138,6 +1289,10 @@ fn build_hybrid_tree(
         }
         let tok = match e.kind {
             HeapKind::Draft { slot, cand_idx } => cand[slot as usize * top_k + cand_idx as usize],
+            HeapKind::Secondary { slot, cand_idx } => {
+                let sec = secondary.expect("Secondary heap entry without secondary lattice");
+                sec.cand[slot as usize * sec.top_k + cand_idx as usize]
+            }
             HeapKind::Lookup { tok, .. } => tok,
         };
 
@@ -1150,7 +1305,42 @@ fn build_hybrid_tree(
                     is_lookup[existing_idx] = false;
                     if !dfl_expanded[existing_node as usize] {
                         dfl_expanded[existing_node as usize] = true;
-                        expand_draft(&mut heap, &mut next_seq, e.logp, existing_node, slot as usize + 1, cand_idx as usize);
+                        expand_lattice(
+                            &mut heap,
+                            &mut next_seq,
+                            e.logp,
+                            existing_node,
+                            depth,
+                            slot as usize + 1,
+                            cand_idx as usize,
+                            scores,
+                            top_k,
+                            n_slots,
+                            lse_top_m,
+                            false,
+                        );
+                    }
+                }
+                HeapKind::Secondary { slot, cand_idx } => {
+                    is_lookup[existing_idx] = false;
+                    if !sec_expanded[existing_node as usize] {
+                        if let Some(sec) = secondary {
+                            sec_expanded[existing_node as usize] = true;
+                            expand_lattice(
+                                &mut heap,
+                                &mut next_seq,
+                                e.logp,
+                                existing_node,
+                                depth,
+                                slot as usize + 1,
+                                cand_idx as usize,
+                                sec.scores,
+                                sec.top_k,
+                                sec.n_slots,
+                                sec.lse_top_m,
+                                true,
+                            );
+                        }
                     }
                 }
                 HeapKind::Lookup { src_pos, match_len, rem, offset, .. } => {
@@ -1199,12 +1389,119 @@ fn build_hybrid_tree(
         };
         sam_states.push(st_pair);
 
+        let node_on_spine = match secondary.map(|s| s.attach) {
+            Some(SecondaryAttach::DepthEndLeaf { spine_tokens, spine_len }) => {
+                on_spine[e.par as usize] && depth <= spine_len && tok == spine_tokens[depth - 1]
+            }
+            _ => false,
+        };
+        on_spine.push(node_on_spine);
+
+        // Check whether a SecondaryLattice attaches directly to this newly inserted node
+        // (either `Depth1Fork` on `par == 0 && tok == fork_tok` or `DepthEndLeaf` on the
+        // depth-`spine_len` greedy spine leaf). Doing this uniformly prevents unconditioned
+        // Block-1 children from sneaking in if `Lookup` popped this node before `Draft`.
+        let attached_sec = secondary.filter(|sec| match sec.attach {
+            SecondaryAttach::Depth1Fork { fork_tok } => e.par == 0 && tok == fork_tok,
+            SecondaryAttach::DepthEndLeaf { spine_len, .. } => node_on_spine && depth == spine_len,
+        });
+
+        if let Some(sec) = attached_sec {
+            dfl_expanded.push(true);
+            sec_expanded.push(true);
+            expand_lattice(
+                &mut heap,
+                &mut next_seq,
+                e.logp,
+                node_id,
+                depth,
+                0,
+                0,
+                sec.scores,
+                sec.top_k,
+                sec.n_slots,
+                sec.lse_top_m,
+                true,
+            );
+            match e.kind {
+                HeapKind::Draft { .. } | HeapKind::Secondary { .. } => {
+                    is_lookup.push(false);
+                    if sam_active {
+                        let next_cands = if sec.n_slots > 0 && sec.top_k <= sec.cand.len() {
+                            Some(&sec.cand[..sec.top_k])
+                        } else {
+                            None
+                        };
+                        try_sprout_sam(
+                            &mut heap,
+                            &mut next_seq,
+                            &mut branches_sprouted,
+                            node_id,
+                            depth,
+                            e.logp,
+                            st_pair,
+                            next_cands,
+                            &tokens,
+                            &parents,
+                        );
+                    }
+                }
+                HeapKind::Lookup { src_pos, match_len, rem, offset, .. } => {
+                    is_lookup.push(true);
+                    if rem > 0 && depth < max_depth {
+                        if let Some(next_tok) = path_token_at(history, anchor, &tokens, &parents, node_id, src_pos as usize) {
+                            let next_m = (match_len as usize).saturating_add(1);
+                            let next_off = offset.saturating_add(1);
+                            let topk_conf = sec.n_slots > 0
+                                && sec.top_k <= sec.cand.len()
+                                && sec.cand[..sec.top_k].contains(&next_tok);
+                            let step_lp = lookup_step_logp(next_m, next_off as usize, topk_conf, ema, graft_cfg.prob_scale);
+                            let lp = (e.logp + step_lp).min(e.logp - 1e-6);
+                            heap.push(HeapEntry {
+                                logp: lp,
+                                seq: next_seq,
+                                par: node_id,
+                                kind: HeapKind::Lookup {
+                                    tok: next_tok,
+                                    src_pos: src_pos + 1,
+                                    match_len: next_m.min(u16::MAX as usize) as u16,
+                                    rem: rem - 1,
+                                    offset: next_off,
+                                },
+                            });
+                            next_seq = next_seq.wrapping_add(1);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
         match e.kind {
             HeapKind::Draft { slot, cand_idx } => {
                 is_lookup.push(false);
                 dfl_expanded.push(true);
-                expand_draft(&mut heap, &mut next_seq, e.logp, node_id, slot as usize + 1, cand_idx as usize);
+                sec_expanded.push(false);
+                expand_lattice(
+                    &mut heap,
+                    &mut next_seq,
+                    e.logp,
+                    node_id,
+                    depth,
+                    slot as usize + 1,
+                    cand_idx as usize,
+                    scores,
+                    top_k,
+                    n_slots,
+                    lse_top_m,
+                    false,
+                );
                 if sam_active {
+                    let next_cands = if depth < n_slots && (depth + 1) * top_k <= cand.len() {
+                        Some(&cand[depth * top_k..(depth + 1) * top_k])
+                    } else {
+                        None
+                    };
                     try_sprout_sam(
                         &mut heap,
                         &mut next_seq,
@@ -1213,6 +1510,47 @@ fn build_hybrid_tree(
                         depth,
                         e.logp,
                         st_pair,
+                        next_cands,
+                        &tokens,
+                        &parents,
+                    );
+                }
+            }
+            HeapKind::Secondary { slot, cand_idx } => {
+                let sec = secondary.expect("Secondary heap entry without secondary lattice");
+                is_lookup.push(false);
+                dfl_expanded.push(true);
+                sec_expanded.push(true);
+                let next_slot = slot as usize + 1;
+                expand_lattice(
+                    &mut heap,
+                    &mut next_seq,
+                    e.logp,
+                    node_id,
+                    depth,
+                    next_slot,
+                    cand_idx as usize,
+                    sec.scores,
+                    sec.top_k,
+                    sec.n_slots,
+                    sec.lse_top_m,
+                    true,
+                );
+                if sam_active {
+                    let next_cands = if next_slot < sec.n_slots && (next_slot + 1) * sec.top_k <= sec.cand.len() {
+                        Some(&sec.cand[next_slot * sec.top_k..(next_slot + 1) * sec.top_k])
+                    } else {
+                        None
+                    };
+                    try_sprout_sam(
+                        &mut heap,
+                        &mut next_seq,
+                        &mut branches_sprouted,
+                        node_id,
+                        depth,
+                        e.logp,
+                        st_pair,
+                        next_cands,
                         &tokens,
                         &parents,
                     );
@@ -1221,6 +1559,7 @@ fn build_hybrid_tree(
             HeapKind::Lookup { src_pos, match_len, rem, offset, .. } => {
                 is_lookup.push(true);
                 dfl_expanded.push(false);
+                sec_expanded.push(false);
                 if rem > 0 && depth < max_depth {
                     if let Some(next_tok) = path_token_at(history, anchor, &tokens, &parents, node_id, src_pos as usize) {
                         let next_m = (match_len as usize).saturating_add(1);
@@ -2017,17 +2356,25 @@ impl CudaGlimmerEngine {
         let graft_cfg = UnifiedGraftConfig::from_env(lookup_max > 0);
         let chain_p = tuning("LOOPY_GLIMMER_CHAIN_MIN_P", 0.);
         let chain_path_p = tuning("LOOPY_GLIMMER_CHAIN_PATH_P", 0.);
+        let chain_tree_p = tuning("LOOPY_GLIMMER_CHAIN_TREE_P", 0.40);
+        let fork_draft = env_flag("LOOPY_GLIMMER_FORK_DRAFT", true);
+        let fork_max_p1 = tuning("LOOPY_GLIMMER_FORK_MAX_P1", 0.55);
+        let fork_min_p2 = tuning("LOOPY_GLIMMER_FORK_MIN_P2", 0.25);
         let ext_min_path_p = tuning("LOOPY_GLIMMER_LOOKUP_EXT_PATH_P", 0.20);
         let mut ema = 0.35f32;
         let mut cooldown = false;
         let tree_nodes = self.opts.tree_nodes.min(self.opts.max_tok.saturating_sub(1));
         let (mut tree_cand, mut tree_scores) = (Vec::new(), Vec::new());
+        let (mut sec_cand, mut sec_scores) = (Vec::new(), Vec::new());
         let mut tree_parent: Vec<u8> = Vec::new();
         let mut tree_keep: Vec<u32> = Vec::new();
         while keep_going && !stop_ids.contains(&anchor) && out.len() < max_new {
             let k = n_draft.min(max_new - out.len() - 1);
             let mut draft = Vec::new();
             let mut n_block = 0usize;
+            let mut path_p = 0.0f32;
+            let mut spine_tokens = [0u32; GLM_MAX_BLOCK];
+            let mut spine_len = 0usize;
             let mut chained = false;
             let mut skipped = false;
             let mut tree_is_lookup: Vec<bool> = Vec::new();
@@ -2064,10 +2411,12 @@ impl CudaGlimmerEngine {
                 if !skipped {
                     let td = Instant::now();
                     let (mut block, conf) = self.draft(anchor, k, p_min)?;
+                    spine_len = block.len().min(k).min(room).min(GLM_MAX_BLOCK);
+                    spine_tokens[..spine_len].copy_from_slice(&block[..spine_len]);
                     edit_draft(stats.spec.steps, &mut block);
                     block.truncate(k.min(room));
                     draft = block;
-                    let path_p: f32 = conf.iter().copied().product();
+                    path_p = conf.iter().copied().product();
                     let want_chain = (chain_p > 0. && conf.iter().all(|&p| p >= chain_p))
                         || (chain_path_p > 0. && path_p >= chain_path_p);
                     if want_chain
@@ -2160,17 +2509,91 @@ impl CudaGlimmerEngine {
                     .min(self.opts.ctx_len.saturating_sub(self.tokens.len() + 1))
                     .min(self.opts.max_tok - 1);
                 let max_depth = (GLM_TREE_DEPTH - 1).min(room_now);
-                let d = self.drafter.as_ref().expect("checked above");
-                d.dfl.lattice(n_block, &mut tree_cand, &mut tree_scores)?;
-                let top_k = d.config.selector_top_k;
+                let (top_k, lse_buf) = {
+                    let d = self.drafter.as_ref().expect("checked above");
+                    d.dfl.lattice(n_block, &mut tree_cand, &mut tree_scores)?;
+                    (d.config.selector_top_k, d.dfl.last_lse_15(n_block)?)
+                };
                 let max_budget = if adaptive_tree {
                     tree_nodes.max(tree_max).min(room_now).min(GLM_MAX_TREE - 1)
                 } else {
                     tree_nodes.min(room_now).min(GLM_MAX_TREE - 1)
                 };
-                let lse_buf = d.dfl.last_lse_15(n_block)?;
                 let lse_top_m = lse_buf.as_ref().map(|b| &b[..n_block]);
-                let (mut tnodes, mut tparents, tlogps, mut tis_lookup) = build_hybrid_tree(
+
+                // Optional secondary DFlash-2 lattice merged directly into the unified tree:
+                // 1) Tree-preserving depth-15 2-block chaining (`LOOPY_GLIMMER_CHAIN_TREE_P`):
+                //    when Block 1 is confident and no strong lookup match fired, draft Block 2 via
+                //    `dfl.chain` (refreshed KV) and graft its lattice onto depth-15 spine leaf.
+                // 2) Depth-1 fork conditional drafting (`LOOPY_GLIMMER_FORK_DRAFT`):
+                //    on high-entropy prose forks (`p(top1) < 0.55 && p(top2) >= 0.25`), call
+                //    `dfl.draft_prefix(&[anchor, alt_tok_1], ...)` and graft its conditioned
+                //    continuation (slots `1..n_block`) directly under `alt_tok_1`.
+                let mut sec_lse_buf: Option<[f32; GLM_MAX_BLOCK - 1]> = None;
+                let mut sec_spec: Option<(SecondaryAttach, usize, usize)> = None;
+                let can_chain_tree = chain_tree_p > 0.0
+                    && path_p >= chain_tree_p
+                    && n_block == n_draft
+                    && spine_len == n_draft
+                    && n_draft > 0
+                    && max_depth > n_block
+                    && self.tokens.len() + 2 * (n_block + 1) - 1 <= self.opts.ctx_len + GLM_MAX_BLOCK;
+                if can_chain_tree {
+                    let td2 = Instant::now();
+                    let mut ids2 = [0u32; GLM_MAX_BLOCK];
+                    let mut probs2 = [0.0f32; GLM_MAX_BLOCK];
+                    let d = self.drafter.as_mut().expect("checked above");
+                    d.dfl.chain(
+                        spine_tokens[spine_len - 1],
+                        n_draft as u32 + 1,
+                        p_min,
+                        &mut ids2,
+                        &mut probs2,
+                    )?;
+                    d.dfl.lattice(n_block, &mut sec_cand, &mut sec_scores)?;
+                    sec_lse_buf = d.dfl.last_lse_15(n_block)?;
+                    stats.draft_secs += td2.elapsed().as_secs_f64();
+                    stats.chained_steps += 1;
+                    sec_spec = Some((
+                        SecondaryAttach::DepthEndLeaf { spine_tokens, spine_len },
+                        0,
+                        n_block,
+                    ));
+                } else if fork_draft && n_block >= 2 && max_depth >= 2 {
+                    if let Some(fork_tok) = select_depth1_fork(&tree_cand, &tree_scores, top_k, fork_max_p1, fork_min_p2) {
+                        let td2 = Instant::now();
+                        let mut ids2 = [0u32; GLM_MAX_BLOCK];
+                        let mut probs2 = [0.0f32; GLM_MAX_BLOCK];
+                        let d = self.drafter.as_mut().expect("checked above");
+                        d.dfl.draft_prefix(
+                            &[anchor, fork_tok],
+                            n_block as u32 + 1,
+                            p_min,
+                            &mut ids2,
+                            &mut probs2,
+                        )?;
+                        d.dfl.lattice(n_block, &mut sec_cand, &mut sec_scores)?;
+                        sec_lse_buf = d.dfl.last_lse_15(n_block)?;
+                        stats.draft_secs += td2.elapsed().as_secs_f64();
+                        // Slot 0 of `draft_prefix(&[anchor, fork_tok], ...)` is fixed `fork_tok`;
+                        // conditioned predictions start at slot 1 (pred = 0) for depths `2..=n_block`.
+                        sec_spec = Some((
+                            SecondaryAttach::Depth1Fork { fork_tok },
+                            1,
+                            n_block - 1,
+                        ));
+                    }
+                }
+                let secondary_lattice = sec_spec.map(|(attach, start_slot, n_slots2)| SecondaryLattice {
+                    attach,
+                    cand: &sec_cand[start_slot * top_k..(start_slot + n_slots2) * top_k],
+                    scores: &sec_scores[start_slot * top_k * top_k..(start_slot + n_slots2) * top_k * top_k],
+                    top_k,
+                    n_slots: n_slots2,
+                    lse_top_m: sec_lse_buf.as_ref().map(|b| &b[start_slot..start_slot + n_slots2]),
+                });
+
+                let (mut tnodes, mut tparents, tlogps, mut tis_lookup) = build_hybrid_tree_with_secondary(
                     &tree_cand,
                     &tree_scores,
                     top_k,
@@ -2179,6 +2602,7 @@ impl CudaGlimmerEngine {
                     max_depth,
                     tree_cal,
                     lse_top_m,
+                    secondary_lattice.as_ref(),
                     if lookup_max > 0 { Some(&index) } else { None },
                     &self.tokens,
                     anchor,
@@ -2196,13 +2620,16 @@ impl CudaGlimmerEngine {
                 tree_is_lookup = tis_lookup;
                 let n_tree_lookup = tree_is_lookup.iter().filter(|&&b| b).count();
                 stats.lookup_drafted += n_tree_lookup;
-                // A tree that is one chain of the block's length goes as a plain window, which
-                // is the cheaper pass.
+                // A tree that is one straight chain goes as a plain window, which is the cheaper pass.
                 if n_tree_lookup == 0
-                    && nodes.len() == draft.len()
+                    && nodes.len() >= draft.len()
                     && parents.iter().enumerate().all(|(i, &p)| p as usize == i)
                 {
-                    draft.copy_from_slice(&nodes);
+                    let extra = nodes.len() - draft.len();
+                    stats.spec.drafted += extra;
+                    stats.pass_tokens += extra;
+                    draft = nodes.clone();
+                    n_block = draft.len();
                     use_tree = false;
                 }
             }
@@ -2785,5 +3212,271 @@ mod lookup_tests {
         assert_eq!(nodes, [1, 2, 3, 8, 9]);
         assert_eq!(parents, [0, 1, 0, 2, 4]);
         assert_eq!(graft(&mut nodes, &mut parents, &[1, 2, 8]), 6);
+    }
+
+    #[test]
+    fn select_depth1_fork_boundaries() {
+        let l = |p: f32| p.ln();
+        let cand = [100u32, 200, 300, 400];
+        // 0.45 / 0.35 / 0.15 / 0.05 -> triggers (p1 < 0.55 && p2 >= 0.25) and returns top2=200.
+        let s_fork = [l(0.45), l(0.35), l(0.15), l(0.05)];
+        assert_eq!(select_depth1_fork(&cand, &s_fork, 4, 0.55, 0.25), Some(200));
+
+        // 0.60 / 0.30 / 0.05 / 0.05 -> confident top1 (p1 >= 0.55), must NOT trigger.
+        let s_conf = [l(0.60), l(0.30), l(0.05), l(0.05)];
+        assert_eq!(select_depth1_fork(&cand, &s_conf, 4, 0.55, 0.25), None);
+
+        // 0.35 / 0.22 / 0.22 / 0.21 -> flat entropy (p2 < 0.25), must NOT trigger.
+        let s_flat = [l(0.35), l(0.22), l(0.22), l(0.21)];
+        assert_eq!(select_depth1_fork(&cand, &s_flat, 4, 0.55, 0.25), None);
+
+        // Unsorted scores: cand[2] = 300 is top1 (0.48), cand[0] = 100 is top2 (0.32).
+        let s_unsorted = [l(0.32), l(0.10), l(0.48), l(0.10)];
+        assert_eq!(select_depth1_fork(&cand, &s_unsorted, 4, 0.55, 0.25), Some(100));
+    }
+
+    #[test]
+    fn secondary_depth1_fork_replaces_unconditioned_branch() {
+        let l = |p: f32| p.ln();
+        // Block 1: 3 slots, top_k = 2.
+        // Slot 0: 10 (p=0.50), 20 (p=0.50).
+        // Slot 1 unconditioned: after 10 -> 11 (0.9), after 20 -> 999 (0.9) [unconditioned].
+        // Slot 2 unconditioned: after 11 -> 12 (0.9), after 999 -> 998 (0.9).
+        let cand1 = [10u32, 20, 11, 999, 12, 998];
+        let scores1 = [
+            // slot 0 (pred 0, pred 1)
+            l(0.50), l(0.50), l(0.50), l(0.50),
+            // slot 1: pred 0 (=10) favors 11; pred 1 (=20) favors 999
+            l(0.90), l(0.10), l(0.10), l(0.90),
+            // slot 2: pred 0 (=11) favors 12; pred 1 (=999) favors 998
+            l(0.90), l(0.10), l(0.10), l(0.90),
+        ];
+
+        // Secondary fork lattice conditioned on [anchor, 20]: 2 slots, top_k = 2.
+        // Slot 0 (depth 2 under 20): 21 (0.92), 29 (0.08).
+        // Slot 1 (depth 3 under 21): 22 (0.92), 28 (0.08).
+        let cand2 = [21u32, 29, 22, 28];
+        let scores2 = [
+            l(0.92), l(0.08), l(0.92), l(0.08),
+            l(0.92), l(0.08), l(0.50), l(0.50),
+        ];
+        let sec = SecondaryLattice {
+            attach: SecondaryAttach::Depth1Fork { fork_tok: 20 },
+            cand: &cand2,
+            scores: &scores2,
+            top_k: 2,
+            n_slots: 2,
+            lse_top_m: None,
+        };
+        let no_graft = UnifiedGraftConfig {
+            enabled: false,
+            min_match: 4,
+            max_ext: 0,
+            max_branches: 0,
+            max_multi_cands: 1,
+            prob_scale: 1.0,
+            allow_bigram_topk: false,
+        };
+        let (toks, pars, lps, _) = build_hybrid_tree_with_secondary(
+            &cand1,
+            &scores1,
+            2,
+            3,
+            15,
+            GLM_TREE_DEPTH - 1,
+            TreeCalibration::uncalibrated(),
+            None,
+            Some(&sec),
+            None,
+            &[],
+            0,
+            no_graft,
+            0.5,
+        );
+        verify_tree_invariants(&toks, &pars, &lps, GLM_TREE_DEPTH - 1);
+        // Primary branch 10 -> 11 -> 12 must remain intact.
+        assert!(toks.contains(&10) && toks.contains(&11) && toks.contains(&12), "missing primary branch: {toks:?}");
+        // Fork branch 20 -> 21 -> 22 must be grafted under 20, and unconditioned 999/998 must NOT appear under 20!
+        let n20 = (toks.iter().position(|&t| t == 20).unwrap() + 1) as u8;
+        let idx21 = toks.iter().position(|&t| t == 21).expect("missing conditioned fork token 21");
+        assert_eq!(pars[idx21], n20);
+        let idx22 = toks.iter().position(|&t| t == 22).expect("missing conditioned fork token 22");
+        assert_eq!(pars[idx22], (idx21 + 1) as u8);
+        assert!(
+            !toks.iter().enumerate().any(|(i, &t)| pars[i] == n20 && t == 999),
+            "unconditioned token 999 should not expand under fork_tok 20: {toks:?}"
+        );
+    }
+
+    #[test]
+    fn secondary_depth_end_leaf_chains_2_blocks_and_preserves_block1_tree() {
+        let l = |p: f32| p.ln();
+        // Block 1: 15 slots, top_k = 2.
+        // Slot 0 has a genuine Block-1 branch: 101 (0.72) vs 501 (0.28).
+        // Slots 1..14 have high confidence (0.97) along greedy spine 101..=115.
+        let n_slots = 15usize;
+        let top_k = 2usize;
+        let mut cand1 = vec![0u32; n_slots * top_k];
+        let mut scores1 = vec![0.0f32; n_slots * top_k * top_k];
+        let mut spine_tokens = [0u32; GLM_MAX_BLOCK];
+        for s in 0..n_slots {
+            let main_tok = 101 + s as u32;
+            let alt_tok = 501 + s as u32;
+            spine_tokens[s] = main_tok;
+            cand1[s * top_k] = main_tok;
+            cand1[s * top_k + 1] = alt_tok;
+            let (p0, p1) = if s == 0 { (0.72, 0.28) } else { (0.97, 0.03) };
+            for pred in 0..top_k {
+                let at = s * top_k * top_k + pred * top_k;
+                scores1[at] = l(p0);
+                scores1[at + 1] = l(p1);
+            }
+        }
+        // Block 2: 15 slots (depths 16..=30), greedy tokens 201..=215 with p = 0.96.
+        let mut cand2 = vec![0u32; n_slots * top_k];
+        let mut scores2 = vec![0.0f32; n_slots * top_k * top_k];
+        for s in 0..n_slots {
+            cand2[s * top_k] = 201 + s as u32;
+            cand2[s * top_k + 1] = 601 + s as u32;
+            for pred in 0..top_k {
+                let at = s * top_k * top_k + pred * top_k;
+                scores2[at] = l(0.96);
+                scores2[at + 1] = l(0.04);
+            }
+        }
+        let sec = SecondaryLattice {
+            attach: SecondaryAttach::DepthEndLeaf { spine_tokens, spine_len: n_slots },
+            cand: &cand2,
+            scores: &scores2,
+            top_k,
+            n_slots,
+            lse_top_m: None,
+        };
+        let no_graft = UnifiedGraftConfig {
+            enabled: false,
+            min_match: 4,
+            max_ext: 0,
+            max_branches: 0,
+            max_multi_cands: 1,
+            prob_scale: 1.0,
+            allow_bigram_topk: false,
+        };
+        let (toks, pars, lps, _) = build_hybrid_tree_with_secondary(
+            &cand1,
+            &scores1,
+            top_k,
+            n_slots,
+            47,
+            GLM_TREE_DEPTH - 1,
+            TreeCalibration::uncalibrated(),
+            None,
+            Some(&sec),
+            None,
+            &[],
+            0,
+            no_graft,
+            0.5,
+        );
+        verify_tree_invariants(&toks, &pars, &lps, GLM_TREE_DEPTH - 1);
+        // Block 1's depth-1 branch 501 MUST be preserved alongside the 2-block spine!
+        assert!(toks.contains(&501), "Block-1 branch 501 must be preserved: {toks:?}");
+        // Block 1 spine ends at 115 (depth 15), and Block 2 attaches 201..=215 (depths 16..=30)!
+        let n115 = (toks.iter().position(|&t| t == 115).expect("missing depth-15 spine leaf 115") + 1) as u8;
+        let idx201 = toks.iter().position(|&t| t == 201).expect("missing Block-2 depth-16 token 201");
+        assert_eq!(pars[idx201], n115);
+        assert!(toks.contains(&215), "missing Block-2 depth-30 token 215: {toks:?}");
+
+        // Verify strict clamping when max_depth = 20 (Block 2 must stop at depth 20 = token 205).
+        let (toks_c, pars_c, lps_c, _) = build_hybrid_tree_with_secondary(
+            &cand1,
+            &scores1,
+            top_k,
+            n_slots,
+            47,
+            20,
+            TreeCalibration::uncalibrated(),
+            None,
+            Some(&sec),
+            None,
+            &[],
+            0,
+            no_graft,
+            0.5,
+        );
+        verify_tree_invariants(&toks_c, &pars_c, &lps_c, 20);
+        assert!(toks_c.contains(&205) && !toks_c.contains(&206), "expected clamp at depth 20: {toks_c:?}");
+    }
+
+    #[test]
+    fn secondary_depth1_fork_with_sam_shared_edge_never_leaks_unconditioned_children() {
+        let l = |p: f32| p.ln();
+        // History has an exact 6-token match ending in [anchor=100] -> [20, 21, 777, 778]
+        // so SAM pops fork_tok=20 at root BEFORE DFlash-2 Draft(slot=0, cand_idx=1) pops!
+        let history = [1u32, 2, 3, 4, 5, 100, 20, 21, 777, 778, 999, 1, 2, 3, 4, 5];
+        let anchor = 100u32;
+        let mut sam = SamLookup::default();
+        sam.update(&history);
+
+        // Block 1: slot 0 has 10 (0.52) and 20 (0.48). Unconditioned after 20 is 888!
+        let cand1 = [10u32, 20, 11, 888];
+        let scores1 = [
+            l(0.52), l(0.48), l(0.52), l(0.48),
+            l(0.90), l(0.10), l(0.10), l(0.90),
+        ];
+        // Fork conditioned lattice on [anchor, 20]: slot 0 -> 21 (0.90), 25 (0.10); slot 1 -> 22 (0.90), 26 (0.10).
+        let cand2 = [21u32, 25, 22, 26];
+        let scores2 = [
+            l(0.90), l(0.10), l(0.90), l(0.10),
+            l(0.90), l(0.10), l(0.50), l(0.50),
+        ];
+        let sec = SecondaryLattice {
+            attach: SecondaryAttach::Depth1Fork { fork_tok: 20 },
+            cand: &cand2,
+            scores: &scores2,
+            top_k: 2,
+            n_slots: 2,
+            lse_top_m: None,
+        };
+        let graft_cfg = UnifiedGraftConfig {
+            enabled: true,
+            min_match: 4,
+            max_ext: 6,
+            max_branches: 4,
+            max_multi_cands: 2,
+            prob_scale: 1.0,
+            allow_bigram_topk: false,
+        };
+        let (toks, pars, lps, is_lk) = build_hybrid_tree_with_secondary(
+            &cand1,
+            &scores1,
+            2,
+            2,
+            23,
+            GLM_TREE_DEPTH - 1,
+            TreeCalibration::uncalibrated(),
+            None,
+            Some(&sec),
+            Some(&sam),
+            &history,
+            anchor,
+            graft_cfg,
+            0.9,
+        );
+        verify_tree_invariants(&toks, &pars, &lps, GLM_TREE_DEPTH - 1);
+        let idx20 = toks.iter().position(|&t| t == 20).expect("missing fork_tok 20");
+        let n20 = (idx20 + 1) as u8;
+        // Shared edge 20 is confirmed by Draft -> non-lookup-only.
+        assert!(!is_lk[idx20]);
+        // Unconditioned Block-1 child 888 must NEVER appear under 20!
+        assert!(
+            !toks.iter().enumerate().any(|(i, &t)| pars[i] == n20 && t == 888),
+            "unconditioned 888 leaked under SAM-first fork_tok 20: {toks:?}"
+        );
+        // Both conditioned continuation (21 -> 22) AND SAM continuation (21 -> 777) share edge 21!
+        let idx21 = toks.iter().position(|&t| t == 21).expect("missing shared child 21");
+        let n21 = (idx21 + 1) as u8;
+        assert_eq!(pars[idx21], n20);
+        assert!(toks.iter().enumerate().any(|(i, &t)| pars[i] == n21 && t == 22), "missing conditioned 22: {toks:?}");
+        assert!(toks.iter().enumerate().any(|(i, &t)| pars[i] == n21 && t == 777), "missing SAM 777: {toks:?}");
     }
 }
