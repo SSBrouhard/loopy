@@ -176,6 +176,7 @@ extern "C" {
     fn loopy_glm_dfl_prompt(handle: u64, tokens: *const u32, n: u32) -> i32;
     fn loopy_glm_dfl_inject(handle: u64, n: u32) -> i32;
     fn loopy_glm_dfl_lattice(handle: u64, cand: *mut u32, scores: *mut f32, n_slots: u32) -> i32;
+    fn loopy_glm_dfl_last_lse(handle: u64, out: *mut f32, n_slots: u32) -> i32;
     fn loopy_glm_dfl_chain(
         handle: u64,
         anchor: u32,
@@ -524,6 +525,38 @@ impl GlmDrafter {
         check("drafter lattice", unsafe {
             loopy_glm_dfl_lattice(self.handle, cand.as_mut_ptr(), scores.as_mut_ptr(), n_slots as u32)
         })
+    }
+
+    /// Per-slot log-sum-exp over the top-M refined logits of the last draft (in final
+    /// scaled/softcapped logit space, from the host copy left by the draft). Returns `Ok(true)`
+    /// when all `n_slots` entries are finite (2-stage head active), or `Ok(false)` if any entry
+    /// is non-finite (e.g. 2-stage head disabled).
+    pub fn last_lse(&self, n_slots: usize, out: &mut [f32]) -> Result<bool> {
+        if out.len() < n_slots {
+            return Err(CudaError::InvalidArgument(format!(
+                "drafter last_lse of {n_slots} slots with {} output slots",
+                out.len()
+            )));
+        }
+        check("drafter last_lse", unsafe {
+            loopy_glm_dfl_last_lse(self.handle, out.as_mut_ptr(), n_slots as u32)
+        })?;
+        Ok(out[..n_slots].iter().all(|v| v.is_finite()))
+    }
+
+    /// Convenience wrapper returning `[f32; 15]` when the last draft produced finite `lse_topM`
+    /// values (pads unused slots beyond `n_slots` with `0.0`).
+    pub fn last_lse_15(&self, n_slots: usize) -> Result<Option<[f32; GLM_MAX_BLOCK - 1]>> {
+        let mut buf = [0.0f32; GLM_MAX_BLOCK - 1];
+        let n = n_slots.min(GLM_MAX_BLOCK - 1);
+        if n == 0 {
+            return Ok(None);
+        }
+        if self.last_lse(n, &mut buf[..n])? {
+            Ok(Some(buf))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Selector scores of block slot `slot` (1 or later): `[candidate + top_k * predecessor]`.

@@ -213,6 +213,10 @@ int32_t loopy_glm_dfl_chain(
 // read: cand[slot * top_k + i] and scores[slot * top_k * top_k + i + top_k * j] for candidate i
 // after candidate j of the slot before (j is ignored in slot 0).
 int32_t loopy_glm_dfl_lattice(uint64_t handle, uint32_t* cand, float* scores, uint32_t n_slots);
+// Per-slot log-sum-exp over the top-M refined logits of the last draft (in final scaled/softcapped
+// logit space, from the host copy left by the draft; NaN if the 2-stage head is disabled).
+// Writes n_slots floats (up to GLM_MAX_BLOCK - 1 = 15) into `out`.
+int32_t loopy_glm_dfl_last_lse(uint64_t handle, float* out, uint32_t n_slots);
 int32_t loopy_glm_dfl_read(uint64_t handle, uint32_t what, uint32_t tok, float* out, uint32_t n);
 int32_t loopy_glm_dfl_device_bytes(uint64_t handle, uint64_t* out);
 
