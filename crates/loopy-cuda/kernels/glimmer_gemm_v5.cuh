@@ -739,20 +739,24 @@ __global__ void __launch_bounds__(WARPS * 32, 4) glm_quant_direct_v5_kernel(Quan
     }
 }
 
+template <int NOCT>
+struct GlmGemm4Acc {
+    float v[NOCT][4];
+};
+
 // Shared zero-SMEM 3/4-octet single-pass W4A8 K-loop for n_tok = 17..32 (NOCT = 3 for 17..24,
 // NOCT = 4 for 25..32). Every weight uint4 is unpacked ONCE across all NOCT octets (-50% unpack
 // ALU) and fed to NOCT independent MMA accumulators (eliminating 2-octet TC RAW stalls).
-// Rolling weight prefetch overwrites w[i] right after unpack and gt right after FMA (-20 regs
-// vs double-buffered w2/gt2 -> ~94 regs, STACK == 0, 16+ warps/SM = 1-wave residency).
+// Rolling weight prefetch + uint2 xhi[NOCT] + post-MMA gsum loads cut peak live registers to
+// ~84 regs (STACK == 0 on both glm_gemm4_v5 and glm_gemm_intra_v5, 1-wave 16+ warps/SM!).
 template <int NOCT, bool F16S, bool PDL>
-__device__ __forceinline__ void glm_gemm4_v5_kloop(
+__device__ __forceinline__ GlmGemm4Acc<NOCT> glm_gemm4_v5_kloop(
     const GemmArgs& a,
     uint32_t rt,
     uint32_t g0,
     uint32_t g1,
     uint32_t lane,
-    bool live,
-    float acc[NOCT][4]
+    bool live
 ) {
     static_assert(NOCT == 3 || NOCT == 4, "NOCT must be 3 or 4");
     constexpr uint32_t kT = F16S ? 2112u : kTile;
@@ -789,108 +793,102 @@ __device__ __forceinline__ void glm_gemm4_v5_kloop(
 
     LOOPY_PDL_ENTRY_IF(PDL);
 
+    GlmGemm4Acc<NOCT> acc;
     #pragma unroll
     for (int o = 0; o < NOCT; ++o) {
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            acc[o][i] = 0.0f;
+            acc.v[o][i] = 0.0f;
         }
     }
-    if (!live) {
-        return;
-    }
 
-    const uint32_t oct_code_stride = 8u * a.code_stride;
-    const uint32_t oct_gsum_stride = 8u * a.gsum_stride;
-    const int8_t* codes_g = a.codes + (static_cast<uint64_t>(grp) * a.code_stride + g0 * 256u + tig * 64u);
-    const int32_t* gsum_g = a.gsum + (static_cast<uint64_t>(2u * tig) * a.gsum_stride + g0);
-    const bool all_inner_live = (a.n_tok >= static_cast<uint32_t>((NOCT - 1) * 8));
+    if (live) {
+        const uint32_t oct_code_stride = 8u * a.code_stride;
+        const uint32_t oct_gsum_stride = 8u * a.gsum_stride;
+        const int8_t* codes_g = a.codes + (static_cast<uint64_t>(grp) * a.code_stride + g0 * 256u + tig * 64u);
+        const int32_t* gsum_g = a.gsum + (static_cast<uint64_t>(2u * tig) * a.gsum_stride + g0);
+        const bool all_inner_live = (a.n_tok >= static_cast<uint32_t>((NOCT - 1) * 8));
 
-    #pragma unroll 1
-    for (uint32_t g = g0; g < g1; ++g) {
-        const bool more = (g + 1u) < g1;
-        const uint4* const wp_next = reinterpret_cast<const uint4*>(tp + kT + lane * 64u);
+        #pragma unroll 1
+        for (uint32_t g = g0; g < g1; ++g) {
+            const bool more = (g + 1u) < g1;
 
-        // Issue gsum loads asynchronously before MMAs; c[o] starts at 0 so MMA #0 never stalls.
-        int32_t sa[NOCT];
-        int32_t sb[NOCT];
-        #pragma unroll
-        for (uint32_t o = 0u; o < static_cast<uint32_t>(NOCT); ++o) {
-            const bool fast_o = (o + 1u < static_cast<uint32_t>(NOCT)) && all_inner_live;
-            const uint32_t ta = o * 8u + 2u * tig;
-            const int32_t* gp = gsum_g + o * oct_gsum_stride;
-            sa[o] = (fast_o || ta < a.n_tok) ? loopy_ld_act(gp) : 0;
-            sb[o] = (fast_o || ta + 1u < a.n_tok) ? loopy_ld_act(gp + a.gsum_stride) : 0;
-        }
+            int32_t c[NOCT][4];
+            #pragma unroll
+            for (int o = 0; o < NOCT; ++o) {
+                c[o][0] = 0;
+                c[o][1] = 0;
+                c[o][2] = 0;
+                c[o][3] = 0;
+            }
 
-        int32_t c[NOCT][4];
-        #pragma unroll
-        for (int o = 0; o < NOCT; ++o) {
-            c[o][0] = 0;
-            c[o][1] = 0;
-            c[o][2] = 0;
-            c[o][3] = 0;
-        }
+            #pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                const uint4 wv = w[i];
+                const uint32_t av0[4] = {
+                    wv.x & 0x0F0F0F0Fu,
+                    wv.y & 0x0F0F0F0Fu,
+                    (wv.x >> 4) & 0x0F0F0F0Fu,
+                    (wv.y >> 4) & 0x0F0F0F0Fu,
+                };
+                uint2 xhi[NOCT];
+                #pragma unroll
+                for (uint32_t o = 0u; o < static_cast<uint32_t>(NOCT); ++o) {
+                    const bool fast_o = (o + 1u < static_cast<uint32_t>(NOCT)) && all_inner_live;
+                    const uint4 x = (fast_o || (o * 8u + grp < a.n_tok))
+                        ? loopy_ld_act(reinterpret_cast<const uint4*>(codes_g + o * oct_code_stride + i * 16u))
+                        : make_uint4(0u, 0u, 0u, 0u);
+                    xhi[o] = make_uint2(x.z, x.w);
+                    mma_s8(c[o], av0, x.x, x.y);
+                }
+                const uint32_t av1[4] = {
+                    wv.z & 0x0F0F0F0Fu,
+                    wv.w & 0x0F0F0F0Fu,
+                    (wv.z >> 4) & 0x0F0F0F0Fu,
+                    (wv.w >> 4) & 0x0F0F0F0Fu,
+                };
+                // Rolling 1-group-ahead weight prefetch: w[i] is now dead and overwritten in place.
+                if (more) {
+                    w[i] = __ldg(reinterpret_cast<const uint4*>(tp + kT + lane * 64u) + i);
+                }
+                #pragma unroll
+                for (uint32_t o = 0u; o < static_cast<uint32_t>(NOCT); ++o) {
+                    mma_s8(c[o], av1, xhi[o].x, xhi[o].y);
+                }
+            }
 
-        #pragma unroll
-        for (uint32_t i = 0u; i < 4u; ++i) {
-            const uint4 wv = w[i];
-            uint4 bv[NOCT];
+            // Load gsum after MMAs (0 register overlap with xhi/av) and apply exact (-8*s) offset.
+            int32_t sa[NOCT];
+            int32_t sb[NOCT];
             #pragma unroll
             for (uint32_t o = 0u; o < static_cast<uint32_t>(NOCT); ++o) {
                 const bool fast_o = (o + 1u < static_cast<uint32_t>(NOCT)) && all_inner_live;
-                if (fast_o || (o * 8u + grp < a.n_tok)) {
-                    bv[o] = loopy_ld_act(reinterpret_cast<const uint4*>(codes_g + o * oct_code_stride + i * 16u));
-                } else {
-                    bv[o] = make_uint4(0u, 0u, 0u, 0u);
-                }
+                const uint32_t ta = o * 8u + 2u * tig;
+                const int32_t* gp = gsum_g + o * oct_gsum_stride;
+                sa[o] = (fast_o || ta < a.n_tok) ? loopy_ld_act(gp) : 0;
+                sb[o] = (fast_o || ta + 1u < a.n_tok) ? loopy_ld_act(gp + a.gsum_stride) : 0;
             }
-            const uint32_t av0[4] = {
-                wv.x & 0x0F0F0F0Fu,
-                wv.y & 0x0F0F0F0Fu,
-                (wv.x >> 4) & 0x0F0F0F0Fu,
-                (wv.y >> 4) & 0x0F0F0F0Fu,
-            };
             #pragma unroll
-            for (uint32_t o = 0u; o < static_cast<uint32_t>(NOCT); ++o) {
-                mma_s8(c[o], av0, bv[o].x, bv[o].y);
+            for (int o = 0; o < NOCT; ++o) {
+                const int32_t s8a = 8 * sa[o];
+                const int32_t s8b = 8 * sb[o];
+                const float fa = static_cast<float>(sa[o]);
+                const float fb = static_cast<float>(sb[o]);
+                acc.v[o][0] = fmaf(gt.x, static_cast<float>(c[o][0] - s8a), fmaf(gt.y, fa, acc.v[o][0]));
+                acc.v[o][1] = fmaf(gt.x, static_cast<float>(c[o][1] - s8b), fmaf(gt.y, fb, acc.v[o][1]));
+                acc.v[o][2] = fmaf(gt.z, static_cast<float>(c[o][2] - s8a), fmaf(gt.w, fa, acc.v[o][2]));
+                acc.v[o][3] = fmaf(gt.z, static_cast<float>(c[o][3] - s8b), fmaf(gt.w, fb, acc.v[o][3]));
             }
-            const uint32_t av1[4] = {
-                wv.z & 0x0F0F0F0Fu,
-                wv.w & 0x0F0F0F0Fu,
-                (wv.z >> 4) & 0x0F0F0F0Fu,
-                (wv.w >> 4) & 0x0F0F0F0Fu,
-            };
-            // Rolling 1-group-ahead weight prefetch: w[i] is now dead and overwritten in place.
+
+            tp += kT;
+            codes_g += 256u;
+            gsum_g += 1u;
             if (more) {
-                w[i] = __ldg(wp_next + i);
+                gt = load_gt(tp, grp);
             }
-            #pragma unroll
-            for (uint32_t o = 0u; o < static_cast<uint32_t>(NOCT); ++o) {
-                mma_s8(c[o], av1, bv[o].z, bv[o].w);
-            }
-        }
-
-        // Exact integer offset (-8 * s) applied after MMAs (0-ULP bit-exact with (-8*s) init).
-        #pragma unroll
-        for (int o = 0; o < NOCT; ++o) {
-            const int32_t s8a = 8 * sa[o];
-            const int32_t s8b = 8 * sb[o];
-            const float fa = static_cast<float>(sa[o]);
-            const float fb = static_cast<float>(sb[o]);
-            acc[o][0] = fmaf(gt.x, static_cast<float>(c[o][0] - s8a), fmaf(gt.y, fa, acc[o][0]));
-            acc[o][1] = fmaf(gt.x, static_cast<float>(c[o][1] - s8b), fmaf(gt.y, fb, acc[o][1]));
-            acc[o][2] = fmaf(gt.z, static_cast<float>(c[o][2] - s8a), fmaf(gt.w, fa, acc[o][2]));
-            acc[o][3] = fmaf(gt.z, static_cast<float>(c[o][3] - s8b), fmaf(gt.w, fb, acc[o][3]));
-        }
-
-        tp += kT;
-        codes_g += 256u;
-        gsum_g += 1u;
-        if (more) {
-            gt = load_gt(tp, grp);
         }
     }
+    return acc;
 }
 
 // Zero-SMEM 3/4-octet single-pass external Split-K GEMM for qkvg/o/down at n_tok = 17..32.
@@ -905,8 +903,7 @@ __global__ void __launch_bounds__(32, 16) glm_gemm4_v5_kernel(GemmArgs a) {
     const uint32_t g1 = static_cast<uint32_t>(static_cast<uint64_t>(seg + 1u) * a.n_groups / a.k_split);
     const bool live = (rt < a.n_rt) && (g0 < g1);
 
-    float acc[NOCT][4];
-    glm_gemm4_v5_kloop<NOCT, F16S, PDL>(a, rt, g0, g1, lane, live, acc);
+    const GlmGemm4Acc<NOCT> acc = glm_gemm4_v5_kloop<NOCT, F16S, PDL>(a, rt, g0, g1, lane, live);
     if (!live) {
         return;
     }
@@ -925,10 +922,10 @@ __global__ void __launch_bounds__(32, 16) glm_gemm4_v5_kernel(GemmArgs a) {
         #pragma unroll
         for (uint32_t j = 0u; j < 4u; ++j) {
             const uint32_t src = base_src + j * 4u;
-            const float s0 = __shfl_sync(0xFFFFFFFFu, acc[o][0], src);
-            const float s1 = __shfl_sync(0xFFFFFFFFu, acc[o][1], src);
-            const float s2 = __shfl_sync(0xFFFFFFFFu, acc[o][2], src);
-            const float s3 = __shfl_sync(0xFFFFFFFFu, acc[o][3], src);
+            const float s0 = __shfl_sync(0xFFFFFFFFu, acc.v[o][0], src);
+            const float s1 = __shfl_sync(0xFFFFFFFFu, acc.v[o][1], src);
+            const float s2 = __shfl_sync(0xFFFFFFFFu, acc.v[o][2], src);
+            const float s3 = __shfl_sync(0xFFFFFFFFu, acc.v[o][3], src);
             const float slo = is_odd ? s1 : s0;
             const float shi = is_odd ? s3 : s2;
             v[j] = (is_hi ? shi : slo) * sc;
@@ -942,7 +939,7 @@ __global__ void __launch_bounds__(32, 16) glm_gemm4_v5_kernel(GemmArgs a) {
 
 // Matching 3/4-octet single-pass Intra-CTA Split-K GEMM (WARPS_K = 4 | 6, y_seg = 1 externally)
 // for n_tok = 17..32 when LOOPY_GLIMMER_INTRA_MAX_N=32. Uses the identical rolling-prefetch
-// single-pass K-loop (~94 regs, STACK == 0) + exact 0..WARPS_K-1 SMEM epilogue reduction.
+// single-pass K-loop (~84 regs, STACK == 0) + exact 0..WARPS_K-1 SMEM epilogue reduction.
 template <int NOCT, int WARPS_K, bool F16S = false, bool PDL = false>
 __global__ void __launch_bounds__(WARPS_K * 32, WARPS_K == 4 ? 4 : 2) glm_gemm_intra_v5_kernel(GemmArgs a) {
     static_assert(WARPS_K == 4 || WARPS_K == 6, "WARPS_K must be 4 or 6");
@@ -955,8 +952,7 @@ __global__ void __launch_bounds__(WARPS_K * 32, WARPS_K == 4 ? 4 : 2) glm_gemm_i
     const uint32_t g1 = static_cast<uint32_t>(static_cast<uint64_t>(warp + 1u) * a.n_groups / static_cast<uint32_t>(WARPS_K));
     const bool live = (rt < a.n_rt) && (g0 < g1);
 
-    float acc[NOCT][4];
-    glm_gemm4_v5_kloop<NOCT, F16S, PDL>(a, rt, g0, g1, lane, live, acc);
+    const GlmGemm4Acc<NOCT> acc = glm_gemm4_v5_kloop<NOCT, F16S, PDL>(a, rt, g0, g1, lane, live);
     if (rt >= a.n_rt) {
         return;
     }
@@ -968,7 +964,7 @@ __global__ void __launch_bounds__(WARPS_K * 32, WARPS_K == 4 ? 4 : 2) glm_gemm_i
         for (int i = 0; i < 4; ++i) {
             const uint32_t tc = static_cast<uint32_t>(o) * 8u + 2u * tig + (i & 1);
             const uint32_t rr = grp + (i >= 2 ? 8u : 0u);
-            sm[warp][tc][rr] = acc[o][i];
+            sm[warp][tc][rr] = acc.v[o][i];
         }
     }
     __syncthreads();
@@ -1115,7 +1111,6 @@ __global__ void __launch_bounds__(512, 1) glm_gemm_v5_other_unpiped_kernel(GemmA
         if (live) {
             const uint4* cb = reinterpret_cast<const uint4*>(gsm + b * kSlab);
             const int32_t* sums = reinterpret_cast<const int32_t*>(gsm + b * kSlab + kSums);
-            const uint4* const wp_next = reinterpret_cast<const uint4*>(tp + kT + lane * 64u);
             if constexpr (NOCT == 8) {
                 #pragma unroll
                 for (uint32_t ob = 0u; ob < 8u; ob += 4u) {
@@ -1124,14 +1119,10 @@ __global__ void __launch_bounds__(512, 1) glm_gemm_v5_other_unpiped_kernel(GemmA
                         int32_t c[4][4];
                         #pragma unroll
                         for (uint32_t k = 0u; k < 4u; ++k) {
-                            const uint32_t oo = ob + k;
-                            const bool live_k = (oo * 8u) < a.n_tok;
-                            const int32_t sa = live_k ? sums[oo * 8u + 2u * tig] : 0;
-                            const int32_t sb = live_k ? sums[oo * 8u + 2u * tig + 1u] : 0;
-                            c[k][0] = -8 * sa;
-                            c[k][1] = -8 * sb;
-                            c[k][2] = -8 * sa;
-                            c[k][3] = -8 * sb;
+                            c[k][0] = 0;
+                            c[k][1] = 0;
+                            c[k][2] = 0;
+                            c[k][3] = 0;
                         }
                         #pragma unroll
                         for (uint32_t i = 0u; i < 4u; ++i) {
@@ -1159,7 +1150,7 @@ __global__ void __launch_bounds__(512, 1) glm_gemm_v5_other_unpiped_kernel(GemmA
                                 (wv.w >> 4) & 0x0F0F0F0Fu,
                             };
                             if (more && last_pass) {
-                                w[i] = __ldg(wp_next + i);
+                                w[i] = __ldg(reinterpret_cast<const uint4*>(tp + kT + lane * 64u) + i);
                             }
                             #pragma unroll
                             for (uint32_t k = 0u; k < 4u; ++k) {
@@ -1173,17 +1164,22 @@ __global__ void __launch_bounds__(512, 1) glm_gemm_v5_other_unpiped_kernel(GemmA
                         for (uint32_t k = 0u; k < 4u; ++k) {
                             const uint32_t oo = ob + k;
                             if (oo * 8u < a.n_tok) {
-                                const float fa = static_cast<float>(sums[oo * 8u + 2u * tig]);
-                                const float fb = static_cast<float>(sums[oo * 8u + 2u * tig + 1u]);
-                                acc[oo][0] = fmaf(gt.x, static_cast<float>(c[k][0]), fmaf(gt.y, fa, acc[oo][0]));
-                                acc[oo][1] = fmaf(gt.x, static_cast<float>(c[k][1]), fmaf(gt.y, fb, acc[oo][1]));
-                                acc[oo][2] = fmaf(gt.z, static_cast<float>(c[k][2]), fmaf(gt.w, fa, acc[oo][2]));
-                                acc[oo][3] = fmaf(gt.z, static_cast<float>(c[k][3]), fmaf(gt.w, fb, acc[oo][3]));
+                                const int32_t sa = sums[oo * 8u + 2u * tig];
+                                const int32_t sb = sums[oo * 8u + 2u * tig + 1u];
+                                const int32_t s8a = 8 * sa;
+                                const int32_t s8b = 8 * sb;
+                                const float fa = static_cast<float>(sa);
+                                const float fb = static_cast<float>(sb);
+                                acc[oo][0] = fmaf(gt.x, static_cast<float>(c[k][0] - s8a), fmaf(gt.y, fa, acc[oo][0]));
+                                acc[oo][1] = fmaf(gt.x, static_cast<float>(c[k][1] - s8b), fmaf(gt.y, fb, acc[oo][1]));
+                                acc[oo][2] = fmaf(gt.z, static_cast<float>(c[k][2] - s8a), fmaf(gt.w, fa, acc[oo][2]));
+                                acc[oo][3] = fmaf(gt.z, static_cast<float>(c[k][3] - s8b), fmaf(gt.w, fb, acc[oo][3]));
                             }
                         }
                     }
                 }
             } else {
+                const uint4* const wp_next = reinterpret_cast<const uint4*>(tp + kT + lane * 64u);
                 int32_t c[NOCT][4];
                 #pragma unroll
                 for (uint32_t o = 0u; o < static_cast<uint32_t>(NOCT); ++o) {
