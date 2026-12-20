@@ -17,7 +17,7 @@ Best measured `loopy` throughput for each supported model, with the speedup over
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Qwen4-35B-A3B `Q4_K_M` | RTX 5090, CUDA | 713.4 DFlash2¹ | **3.56x**¹ | **3.49x**¹ | 14,720 pp2048 | **2.12x** | 1,373 B=16 | **2.72x** |
 | Qwen4-35B-A3B `IQ2_XS` | M4 Pro, Metal | 73.8 MTP | **1.63x** | n/a | 566.6 pp512 | **1.80x** | 118.6 B=8 | **1.50x** |
-| Muse Glimmer 1.5 30B `INT4 Q4_K` | RTX 5090, CUDA | 390.1 DFlash-2⁷ | **1.67x**⁷ | n/a | 6,829 pp2048 | **1.43x** | n/a | n/a |
+| Muse Glimmer 1.5 30B `INT4 Q4_K` | RTX 5090, CUDA | 411.9 DFlash-2⁷ | **1.77x**⁷ | n/a | 6,818 pp2048 | **1.43x** | n/a | n/a |
 | Inkling 2 Mini `NVFP4` | RTX 5090, CUDA | 304.9 DSpark² | **2.41x**² | n/a | 20,026 pp2048 | **3.08x** | 1,217 B=16² | **3.75x**² |
 | Inkling 2 Mini Base `NVFP4` | RTX 5090, CUDA | 182.5 plain² | **1.58x**² | n/a | 17,573 pp2048 | **3.39x** | 1,028 B=16² | **3.37x**² |
 | Inkling 2 Mini `UD-IQ3_XXS` | M4 Pro, Metal | 39.8 DSpark | **2.82x** | n/a | 350.3 pp512 | **1.35x** | 75.9 B=8 | n/a³ |
@@ -33,7 +33,7 @@ Best measured `loopy` throughput for each supported model, with the speedup over
 4. The MLX row compares the custom Metal MLX runner with stock `mlx_lm`, not `llama.cpp`.
 5. Decode only. End to end, the same batch runs at `0.71x` of `llama.cpp`.
 6. Against Ollama 0.40.21 at `289.65 tok/s` on `tg128`, from a separate 2-round run in [bench/results/ollama_5090.json](bench/results/ollama_5090.json).
-7. The [RTX 5090 preset](scripts/glimmer_5090.sh) reached `390.1 tok/s` across 120 prompts (80 MT-Bench, 20 CanItEdit and 20 CNN/DailyMail), up to 1,024 tokens each. The saved llama.cpp result with the same DFlash-2 drafter was `233.2 tok/s`. Loopy matched its own fresh greedy output on all 120/120 prompts (114,649 tokens), with WikiText-2 PPL `9.00551` (vs `9.00979` original). See [Muse Glimmer 1.5 30B on one RTX 5090](BENCHMARKS.md#muse-glimmer-15-30b-on-one-rtx-5090) for the single-generation test, `int16` parity run and timing controls.
+7. The [RTX 5090 preset](scripts/glimmer_5090.sh) reached `411.9 tok/s` sustained across 120 prompts (80 MT-Bench at `358.0`, 20 CanItEdit at `507.9`, and 20 CNN/DailyMail at `666.8`), up to 1,024 tokens each. The saved `llama.cpp` result with the same DFlash-2 drafter was `233.2 tok/s`. Plain decode averages `99.5 tok/s` on the 4-prompt suite (`104.3 tok/s` `tg128` vs `88.6` on `llama.cpp`). Loopy matched its own fresh greedy output on all 120/120 prompts (114,403 tokens), with WikiText-2 PPL `9.00165` (vs `9.00979` original). See [Muse Glimmer 1.5 30B on one RTX 5090](BENCHMARKS.md#muse-glimmer-15-30b-on-one-rtx-5090) for the 3×3,000-token orbital run (`286.4 tok/s`), `int16` parity run, and timing controls.
 
 ## Quickstart
 
