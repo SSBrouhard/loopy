@@ -934,11 +934,13 @@ fn can_chain_tree_step(
 
 fn adaptive_tree_cut_damped(
     logps: &[f32],
+    parents: Option<&[u8]>,
     room: usize,
     draft_ms: f32,
     lat: TreeLatencyCurve,
     min_k: usize,
     tail_scale: f32,
+    corr_decay: f32,
 ) -> usize {
     let limit = logps.len().min(room);
     let floor_k = min_k.max(15).min(limit);
@@ -946,6 +948,20 @@ fn adaptive_tree_cut_damped(
         return limit;
     }
     let ts = tail_scale.clamp(0.05, 2.0);
+    let cd = corr_decay.clamp(0.0, 1.0);
+    // Compute exact per-node tree depth (`1..=GLM_TREE_DEPTH-1`) when `corr_decay > 0.0` so
+    // `adaptive_tree_cut` accounts for cumulative parallel-draft conditional correlation across
+    // ALL depths `0..15` (and all pass buckets `R016..R064`), not just tail nodes `i >= 31`.
+    let mut depth_of = [0u8; 128];
+    let use_depth = cd > 0.0 && parents.is_some_and(|p| p.len() >= limit);
+    if use_depth {
+        let pars = parents.unwrap();
+        let n = limit.min(depth_of.len() - 1);
+        for i in 0..n {
+            let p = (pars[i] as usize).min(i);
+            depth_of[i + 1] = depth_of[p].saturating_add(1);
+        }
+    }
     let cands = [15usize, 23, 31, 47, 63, 95, 127];
     let mut best_k = floor_k;
     let mut best_rate = 0.0f32;
@@ -954,16 +970,16 @@ fn adaptive_tree_cut_damped(
         if k < floor_k {
             continue;
         }
-        // Optional marginal damping for tail nodes (`i >= 31`) to account for DFlash-2's
-        // parallel-draft conditional correlation when R048/R064 latency flattens.
-        let head_n = k.min(31);
-        let head_exp: f32 = logps[..head_n].iter().map(|&lp| lp.exp()).sum();
-        let tail_exp: f32 = if k > head_n {
-            ts * logps[head_n..k].iter().map(|&lp| lp.exp()).sum::<f32>()
-        } else {
-            0.0
-        };
-        let expected: f32 = 1.0 + head_exp + tail_exp;
+        let mut expected = 1.0f32;
+        for i in 0..k {
+            let d_pen = if use_depth && i + 1 < depth_of.len() {
+                cd * (depth_of[i + 1] as f32)
+            } else {
+                0.0
+            };
+            let w = if i >= 31 { ts } else { 1.0 };
+            expected += w * (logps[i] - d_pen).exp();
+        }
         let rate = expected / (draft_ms + lat.target_ms(k + 1));
         if rate > best_rate {
             best_rate = rate;
@@ -984,7 +1000,7 @@ fn adaptive_tree_cut_with_min(
     lat: TreeLatencyCurve,
     min_k: usize,
 ) -> usize {
-    adaptive_tree_cut_damped(logps, room, draft_ms, lat, min_k, 1.0)
+    adaptive_tree_cut_damped(logps, None, room, draft_ms, lat, min_k, 1.0, 0.0)
 }
 
 #[cfg(test)]
@@ -2767,6 +2783,7 @@ impl CudaGlimmerEngine {
         let tree_min_k = (tuning("LOOPY_GLIMMER_TREE_MIN_K", 15.) as usize).clamp(15, GLM_MAX_TREE - 1);
         let tree_max = (tuning("LOOPY_GLIMMER_TREE_MAX", (GLM_MAX_TREE - 1) as f32) as usize).min(GLM_MAX_TREE - 1);
         let cut_tail_scale = tuning("LOOPY_GLIMMER_CUT_TAIL_SCALE", 1.0).clamp(0.05, 2.0);
+        let cut_corr_decay = tuning("LOOPY_GLIMMER_CUT_CORR_DECAY", 0.0).clamp(0.0, 1.0);
         let tree_lat = TreeLatencyCurve::from_env();
         let tree_cal = TreeCalibration::from_env();
         let graft_cfg = UnifiedGraftConfig::from_env(lookup_max > 0);
@@ -3090,7 +3107,16 @@ impl CudaGlimmerEngine {
                     } else {
                         tree_min_k
                     };
-                    let cut = adaptive_tree_cut_damped(&tlogps, room_now, step_draft_ms, tree_lat, eff_min_k, cut_tail_scale);
+                    let cut = adaptive_tree_cut_damped(
+                        &tlogps,
+                        Some(&tparents),
+                        room_now,
+                        step_draft_ms,
+                        tree_lat,
+                        eff_min_k,
+                        cut_tail_scale,
+                        cut_corr_decay,
+                    );
                     tnodes.truncate(cut);
                     tparents.truncate(cut);
                     tis_lookup.truncate(cut);
@@ -4399,8 +4425,25 @@ mod lookup_tests {
         // when tail nodes `i >= 31` have correlated parallel-draft probabilities.
         let flat_logps: Vec<f32> = (0..63).map(|i| -0.65 - 0.048 * (i as f32)).collect();
         let w52 = TreeLatencyCurve::parse("10.40,10.68,11.06,12.05,13.18");
-        let cut_undamped = adaptive_tree_cut_damped(&flat_logps, 63, 1.33, w52, 15, 1.0);
-        let cut_damped = adaptive_tree_cut_damped(&flat_logps, 63, 1.33, w52, 15, 0.35);
+        let cut_undamped = adaptive_tree_cut_damped(&flat_logps, None, 63, 1.33, w52, 15, 1.0, 0.0);
+        let cut_damped = adaptive_tree_cut_damped(&flat_logps, None, 63, 1.33, w52, 15, 0.35, 0.0);
         assert!(cut_undamped >= 47 && cut_damped <= 31, "tail damping should curb R048: undamped={cut_undamped}, damped={cut_damped}");
+
+        // Per-depth correlation damping (`LOOPY_GLIMMER_CUT_CORR_DECAY`):
+        // Deep correlated tail nodes (`depth = 6..15`) get damped much more strongly than shallow
+        // breadth nodes (`depth = 1..2`), letting `adaptive_tree_cut` stay wide for genuine shallow
+        // breadth while curbing over-optimistic deep correlated chains!
+        let mut deep_parents = vec![0u8; 63];
+        for i in 0..63 {
+            // 4 chains of depth ~16: nodes 31..62 are mostly at depths 8..16.
+            deep_parents[i] = if i < 4 { 0 } else { (i - 3) as u8 };
+        }
+        let shallow_parents = vec![0u8; 63]; // all depth 1
+        let cut_deep_cd = adaptive_tree_cut_damped(&flat_logps, Some(&deep_parents), 63, 1.33, w52, 15, 1.0, 0.12);
+        let cut_shallow_cd = adaptive_tree_cut_damped(&flat_logps, Some(&shallow_parents), 63, 1.33, w52, 15, 1.0, 0.12);
+        assert!(
+            cut_deep_cd < cut_shallow_cd,
+            "corr_decay should damp deep correlated tails more than shallow breadth: deep={cut_deep_cd}, shallow={cut_shallow_cd}"
+        );
     }
 }
