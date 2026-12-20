@@ -549,7 +549,7 @@ fn skip_draft_limit(
         };
         return Some(probe.min(proposal_len));
     }
-    let warm_min = if lookup_level >= 2 { 6 } else { skip_min.min(10) };
+    let warm_min = if lookup_level >= 2 { 6 } else { 8 };
     if matched < warm_min {
         return None;
     }
@@ -674,10 +674,12 @@ impl TreeCalibration {
 
     fn from_env() -> Self {
         Self {
-            temp: tuning("LOOPY_GLIMMER_TREE_TEMP", 0.85).clamp(0.05, 10.0),
-            depth_penalty: tuning("LOOPY_GLIMMER_TREE_DEPTH_PENALTY", 0.08).max(0.0),
-            slot_decay: tuning("LOOPY_GLIMMER_TREE_SLOT_DECAY", 0.01).max(0.0),
-            lse_weight: tuning("LOOPY_GLIMMER_TREE_LSE_WEIGHT", 1.0).clamp(0.0, 2.0),
+            // Avoid double-penalizing alongside `lse_topM` tail mass (v4.1 eval showed
+            // temp=0.85 + depth_penalty=0.08 + lse_weight=1.0 shrank pass_tok 33.1 -> 24.5).
+            temp: tuning("LOOPY_GLIMMER_TREE_TEMP", 1.0).clamp(0.05, 10.0),
+            depth_penalty: tuning("LOOPY_GLIMMER_TREE_DEPTH_PENALTY", 0.0).max(0.0),
+            slot_decay: tuning("LOOPY_GLIMMER_TREE_SLOT_DECAY", 0.0).max(0.0),
+            lse_weight: tuning("LOOPY_GLIMMER_TREE_LSE_WEIGHT", 0.20).clamp(0.0, 2.0),
         }
     }
 }
@@ -706,12 +708,15 @@ impl UnifiedGraftConfig {
         };
         Self {
             enabled: lookup_enabled && env_flag("LOOPY_GLIMMER_UNIFIED_GRAFT", true),
-            min_match: (tuning("LOOPY_GLIMMER_GRAFT_MIN_MATCH", 4.0) as usize).max(2),
+            // v4.1 eval showed m=2/3/4 unconfirmed flooded MT-Bench trees (13.3% hit rate) and
+            // evicted shallow DFlash-2 branches. Default to m>=5 (or m==4 when top_k-confirmed),
+            // conservative prob_scale=0.55 so lookup fills tail/depth-15+ slots cleanly.
+            min_match: (tuning("LOOPY_GLIMMER_GRAFT_MIN_MATCH", 5.0) as usize).max(2),
             max_ext: (tuning("LOOPY_GLIMMER_GRAFT_LEN", 16.0) as usize).min(GLM_TREE_DEPTH - 1),
-            max_branches: (tuning("LOOPY_GLIMMER_GRAFT_BRANCHES", 8.0) as usize).min(32),
+            max_branches: (tuning("LOOPY_GLIMMER_GRAFT_BRANCHES", 4.0) as usize).min(32),
             max_multi_cands,
-            prob_scale: tuning("LOOPY_GLIMMER_GRAFT_SCALE", 1.0).clamp(0.1, 2.0),
-            allow_bigram_topk: env_flag("LOOPY_GLIMMER_GRAFT_BIGRAM", true),
+            prob_scale: tuning("LOOPY_GLIMMER_GRAFT_SCALE", 0.55).clamp(0.1, 2.0),
+            allow_bigram_topk: env_flag("LOOPY_GLIMMER_GRAFT_BIGRAM", false),
         }
     }
 }
@@ -1037,12 +1042,18 @@ fn build_hybrid_tree(
             if mlen < 2 {
                 continue;
             }
+            // Secondary continuations only fire on strong matches (m >= 6) or verified copying prompts.
+            if rank > 0 && mlen < 6 && ema < 0.45 {
+                continue;
+            }
             let topk_confirmed = depth < n_slots
                 && cand[depth * top_k..(depth + 1) * top_k].contains(&next_tok);
             let eligible = if mlen >= graft_cfg.min_match {
                 true
+            } else if mlen == 4 {
+                topk_confirmed || ema >= 0.45
             } else if mlen == 3 {
-                topk_confirmed || (rank == 0 && ema >= 0.35)
+                rank == 0 && topk_confirmed && ema >= 0.45
             } else if mlen == 2 {
                 rank == 0 && graft_cfg.allow_bigram_topk && topk_confirmed
             } else {
@@ -1051,6 +1062,12 @@ fn build_hybrid_tree(
             if !eligible {
                 continue;
             }
+            // Cap short-match extension length so noisy 4-5 token matches do not flood shallow trees.
+            let eff_max_ext = if mlen >= 8 || depth >= n_slots {
+                graft_cfg.max_ext
+            } else {
+                graft_cfg.max_ext.min(8)
+            };
             // Calibrated multi-continuation discount keeps total branch probability mass <= 1.0
             // so secondary continuations only displace weaker DFlash-2 tail leaves.
             let rank_scale = match rank {
@@ -1085,7 +1102,7 @@ fn build_hybrid_tree(
                     tok: next_tok,
                     src_pos: (end_pos + 1) as u32,
                     match_len: mlen.min(u16::MAX as usize) as u16,
-                    rem: (graft_cfg.max_ext - 1).min(u8::MAX as usize) as u8,
+                    rem: eff_max_ext.saturating_sub(1).min(u8::MAX as usize) as u8,
                     offset: 0,
                 },
             });
@@ -1990,17 +2007,17 @@ impl CudaGlimmerEngine {
         let mut lookup_level = 0usize;
         let strong_level = self.opts.lookup_strong_level.min(max_lookup_level);
         let mut index = SamLookup::default();
-        let skip_min = tuning("LOOPY_GLIMMER_LOOKUP_SKIP_MATCH", 12.) as usize;
-        let cold_skip_cap = tuning("LOOPY_GLIMMER_LOOKUP_COLD_SKIP_CAP", 31.) as usize;
+        let skip_min = tuning("LOOPY_GLIMMER_LOOKUP_SKIP_MATCH", 14.) as usize;
+        let cold_skip_cap = tuning("LOOPY_GLIMMER_LOOKUP_COLD_SKIP_CAP", 47.) as usize;
         let adaptive_tree = env_flag("LOOPY_GLIMMER_ADAPTIVE_TREE", true);
-        let adaptive_draft_ms = tuning("LOOPY_GLIMMER_ADAPTIVE_DRAFT_MS", 1.85);
+        let adaptive_draft_ms = tuning("LOOPY_GLIMMER_ADAPTIVE_DRAFT_MS", 1.60);
         let tree_max = (tuning("LOOPY_GLIMMER_TREE_MAX", (GLM_MAX_TREE - 1) as f32) as usize).min(GLM_MAX_TREE - 1);
         let tree_lat = TreeLatencyCurve::from_env();
         let tree_cal = TreeCalibration::from_env();
         let graft_cfg = UnifiedGraftConfig::from_env(lookup_max > 0);
         let chain_p = tuning("LOOPY_GLIMMER_CHAIN_MIN_P", 0.);
         let chain_path_p = tuning("LOOPY_GLIMMER_CHAIN_PATH_P", 0.);
-        let mut ema = 0.5f32;
+        let mut ema = 0.30f32;
         let mut cooldown = false;
         let tree_nodes = self.opts.tree_nodes.min(self.opts.max_tok.saturating_sub(1));
         let (mut tree_cand, mut tree_scores) = (Vec::new(), Vec::new());
@@ -2294,12 +2311,12 @@ impl CudaGlimmerEngine {
                         lookup_level = lookup_level.saturating_sub(1).max(1);
                     }
                 } else if use_tree {
+                    // Only warm `lookup_level` when lookup tokens were actually accepted; do not
+                    // promote `lookup_level` on non-lookup DFlash-2 hits (prevents false warm skips).
                     if more_hits >= 4 && accepted >= n_block {
                         lookup_level = (lookup_level + 1).min(max_lookup_level);
-                    } else if n_block < n_draft || accepted < n_block {
+                    } else if more_hits == 0 {
                         lookup_level = lookup_level.saturating_sub(1);
-                    } else {
-                        lookup_level = lookup_level.max(1);
                     }
                 } else if n_block < n_draft || accepted < n_block {
                     // The block itself was cut short or missed: this is not copied text.
