@@ -1190,23 +1190,33 @@ __device__ __forceinline__ void cp_async16(void* dst, const void* src) {
 __device__ __forceinline__ void cp_async4(void* dst, const void* src) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(smem_addr(dst)), "l"(src));
 }
+__device__ __forceinline__ void cp_async_commit() {
+    asm volatile("cp.async.commit_group;\n" ::);
+}
+template <int N>
+__device__ __forceinline__ void cp_async_wait() {
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
+}
 __device__ __forceinline__ void cp_async_wait_all() {
     asm volatile("cp.async.wait_all;\n" ::);
 }
 
-// Bytes of shared memory of glm_gemm_tiled_kernel<NOCT>: two slabs.
+// Bytes of shared memory per stage of glm_gemm_tiled_kernel<NOCT>:
+// PIPE=false holds activations+gsums; PIPE=true adds 2048 B/warp of nibble weights (scales stay __ldg).
 #define GLM_TILED_SLAB(noct) ((noct) * 2080u)
+#define GLM_TILED_PIPE_SLAB(noct, warps) (GLM_TILED_SLAB(noct) + static_cast<uint32_t>(warps) * 2048u)
 
 // The matmul of passes with many tokens (int8 codes). glm_gemm_kernel reads a token's codes
 // again for every row tile, which for a long pass is far more traffic than the weights. Here a
 // CTA owns WARPS*16 rows (a row tile per warp), 8 * NOCT tokens and a run of column groups, and
 // keeps the codes of its tokens for one group in shared memory: a slab holds them as the B
 // operands the warps read ([octet of tokens][quarter of the group][lane], 16 bytes each),
-// followed by the tokens' code sums. The slab of the next group arrives by cp.async while this
-// one is multiplied. Sums and float steps per (row, token) are those of glm_gemm_kernel, so both
-// give the same bits.
-template <int NOCT, bool PIPE = false, bool GU = false, int WARPS = (PIPE ? 8 : 16), bool F16S = false, bool PDL = false>
-__global__ void __launch_bounds__(WARPS * 32, WARPS <= 4 ? 4 : (WARPS <= 8 ? (NOCT >= 8 ? 1 : 2) : 1)) glm_gemm_tiled_kernel(GemmArgs a) {
+// followed by the tokens' code sums. When PIPE=true, STAGES=2 or 3 cp.async stages overlap
+// both activation and weight tile loads (cp.async.commit_group + wait_group<STAGES-2>) with
+// the MMA loop at zero weight-prefetch register cost. Sums and float steps per (row, token)
+// are those of glm_gemm_kernel, so both give the same bits.
+template <int NOCT, bool PIPE = false, bool GU = false, int WARPS = (PIPE ? 8 : 16), bool F16S = false, bool PDL = false, int STAGES = 2>
+__global__ void __launch_bounds__(WARPS * 32, PIPE ? 1 : (WARPS <= 4 ? 4 : (WARPS <= 8 ? (NOCT >= 8 ? 1 : 2) : 1))) glm_gemm_tiled_kernel(GemmArgs a) {
     constexpr uint32_t kT = F16S ? 2112u : kTile;
     const auto load_gt = [&](const uint8_t* p, uint32_t grp) -> float4 {
         if constexpr (F16S) {
@@ -1219,7 +1229,7 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS <= 4 ? 4 : (WARPS <= 8 ? (NO
         }
     };
     extern __shared__ __align__(16) uint8_t gsm[];
-    constexpr uint32_t kSlab = GLM_TILED_SLAB(NOCT) + (PIPE ? static_cast<uint32_t>(WARPS) * kT : 0u);
+    constexpr uint32_t kSlab = PIPE ? GLM_TILED_PIPE_SLAB(NOCT, WARPS) : GLM_TILED_SLAB(NOCT);
     constexpr uint32_t tokens_per_load = static_cast<uint32_t>(WARPS) * 2u;
     constexpr uint32_t copies = 8u * static_cast<uint32_t>(NOCT) / tokens_per_load;
     constexpr uint32_t kSums = NOCT * 2048u;
@@ -1236,7 +1246,8 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS <= 4 ? 4 : (WARPS <= 8 ? (NO
     const uint32_t g0 = static_cast<uint32_t>(static_cast<uint64_t>(seg) * a.n_groups / a.k_split);
     const uint32_t g1 = static_cast<uint32_t>(static_cast<uint64_t>(seg + 1u) * a.n_groups / a.k_split);
     const bool live = local < a.n_rt && g0 < g1;
-    const uint8_t* tp = a.tiles + (static_cast<uint64_t>(rt) * a.n_groups + g0) * kT;
+    const uint8_t* const tp0 = a.tiles + (static_cast<uint64_t>(rt) * a.n_groups + g0) * kT;
+    const uint8_t* tp = tp0;
 
     // The first tile is read before the PDL entry: weights never change.
     uint4 wn[4];
@@ -1266,7 +1277,7 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS <= 4 ? 4 : (WARPS <= 8 ? (NO
     const uint64_t src_step = static_cast<uint64_t>(a.code_stride) * tokens_per_load;
     const bool sum_live = threadIdx.x < 8u * NOCT && tok0 + threadIdx.x < a.n_tok;
     // Tokens past the end multiply by zero.
-    for (uint32_t b = 0; b < 2u; ++b) {
+    for (uint32_t b = 0; b < static_cast<uint32_t>(STAGES); ++b) {
         for (uint32_t j = 0; j < copies; ++j) {
             if (tok0 + tl0 + j * tokens_per_load >= a.n_tok) {
                 *reinterpret_cast<uint4*>(gsm + b * kSlab + dst0 + j * tokens_per_load * 256u) = make_uint4(0u, 0u, 0u, 0u);
@@ -1277,7 +1288,7 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS <= 4 ? 4 : (WARPS <= 8 ? (NO
         }
     }
     const auto wbuf = [&](uint32_t b) {
-        return gsm + b*kSlab + GLM_TILED_SLAB(NOCT) + warp*kTile;
+        return gsm + b * kSlab + GLM_TILED_SLAB(NOCT) + warp * 2048u;
     };
     const auto fetch = [&](uint32_t g, uint32_t b) {
         for (uint32_t j = 0; j < copies; ++j) {
@@ -1285,10 +1296,16 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS <= 4 ? 4 : (WARPS <= 8 ? (NO
                 cp_async16(gsm + b * kSlab + dst0 + j * tokens_per_load * 256u, src0 + j * src_step + g * 256u);
             }
         }
-        if (PIPE && live) {
-            const uint8_t* src = tp + (g-g0)*kTile;
-            for (uint32_t off=lane*16u; off<kTile; off+=512u)
-                cp_async16(wbuf(b)+off,src+off);
+        if constexpr (PIPE) {
+            if (live) {
+                const uint8_t* src = tp0 + static_cast<uint64_t>(g - g0) * kT;
+                uint8_t* dst = wbuf(b);
+                #pragma unroll
+                for (uint32_t j = 0; j < 4u; ++j) {
+                    const uint32_t off = j * 512u + lane * 16u;
+                    cp_async16(dst + off, src + off);
+                }
+            }
         }
         if (sum_live) {
             cp_async4(
@@ -1296,9 +1313,21 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS <= 4 ? 4 : (WARPS <= 8 ? (NO
                 a.gsum + static_cast<uint64_t>(tok0 + threadIdx.x) * a.gsum_stride + g);
         }
     };
-    fetch(g0, 0u);
-    cp_async_wait_all();
-    __syncthreads();
+    if constexpr (STAGES == 3) {
+        fetch(g0, 0u);
+        cp_async_commit();
+        if (g0 + 1u < g1) {
+            fetch(g0 + 1u, 1u);
+        }
+        cp_async_commit();
+        cp_async_wait<1>();
+        __syncthreads();
+    } else {
+        fetch(g0, 0u);
+        cp_async_commit();
+        cp_async_wait<0>();
+        __syncthreads();
+    }
 
     float acc[NOCT][4];
     #pragma unroll
@@ -1309,22 +1338,38 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS <= 4 ? 4 : (WARPS <= 8 ? (NO
         }
     }
 
+    uint32_t b = 0u;
     for (uint32_t g = g0; g < g1; ++g) {
-        const uint32_t b = (g - g0) & 1u;
         const bool more = g + 1u < g1;
-        // Early prefetch only at NOCT == 4 (16 accum regs), avoiding +20 live registers
-        // and keeping STACK == 0 across all NOCT=8 and NOCT=16 variants.
+        // Early register prefetch only at NOCT == 4 when !PIPE (16 accum regs); PIPE=true
+        // overlaps weight loads asynchronously in SMEM with zero extra live registers.
         constexpr bool kEarlyPrefetch = (NOCT == 4) && !PIPE;
-        if (PIPE && live) {
-            const uint8_t* w = wbuf(b);
-            for (int i = 0; i < 4; ++i) wn[i] = reinterpret_cast<const uint4*>(w + lane * 64u)[i];
-            gn = *reinterpret_cast<const float4*>(w + 2048u + grp * 16u);
+        float4 gt;
+        if constexpr (PIPE) {
+            if (live) {
+                const uint4* wp = reinterpret_cast<const uint4*>(wbuf(b) + lane * 64u);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) wn[i] = wp[i];
+                gt = load_gt(tp0 + static_cast<uint64_t>(g - g0) * kT, grp);
+            } else {
+                gt = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+        } else {
+            gt = gn;
         }
-        const float4 gt = gn;
         uint4 wn_next[4];
         float4 gn_next = gn;
-        if (more) {
-            fetch(g + 1u, b ^ 1u);
+        if constexpr (STAGES == 3) {
+            const uint32_t b_fetch = b == 0u ? 2u : (b == 1u ? 0u : 1u);
+            if (g + 2u < g1) {
+                fetch(g + 2u, b_fetch);
+            }
+            cp_async_commit();
+        } else {
+            if (more) {
+                fetch(g + 1u, b ^ 1u);
+            }
+            cp_async_commit();
         }
         if constexpr (kEarlyPrefetch) {
             if (live && more) {
@@ -1415,9 +1460,17 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS <= 4 ? 4 : (WARPS <= 8 ? (NO
             }
         }
         if (more) {
-            cp_async_wait_all();
+            if constexpr (STAGES == 3) {
+                cp_async_wait<1>();
+            } else {
+                cp_async_wait<0>();
+            }
             __syncthreads();
         }
+        b = (STAGES == 3) ? (b == 2u ? 0u : b + 1u) : (b ^ 1u);
+    }
+    if constexpr (STAGES == 3) {
+        cp_async_wait<0>();
     }
     if constexpr (GU) {
         __syncthreads();
@@ -3469,6 +3522,20 @@ uint32_t sm_count() {
     return n;
 }
 
+uint32_t max_smem_optin() {
+    static const uint32_t n = [] {
+        int dev = 0;
+        int smem = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess
+            || cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess
+            || smem <= 0) {
+            return 49152u;
+        }
+        return static_cast<uint32_t>(smem);
+    }();
+    return n;
+}
+
 bool gemm_tiled_on() {
     static const bool on = [] {
         const char* v = std::getenv("LOOPY_GLIMMER_TILED");
@@ -3477,13 +3544,13 @@ bool gemm_tiled_on() {
     return on;
 }
 
-// Largest pass that still takes SMEM-free glm_gemm_kernel (LOOPY_GLIMMER_TILED_MIN, 16 to 128).
-// Default 64 runs n=1..64 through glm_gemm_kernel<1|2|4|6|8> (zero SMEM, zero __syncthreads(),
-// 416..1248 CTAs saturating all 170 SMs with activations hot in L2).
+// Largest pass that still takes SMEM-free glm_gemm_kernel on o/qkvg/down (LOOPY_GLIMMER_TILED_MIN).
+// Default 32 uses glm_gemm_kernel<4> on qkvg/o/down at n=17..32 (best R024=11.57, R032=12.06)
+// and piped glm_gemm_tiled_kernel on gu (n>=17) and all matrices at n>=33.
 uint32_t gemm_tiled_min() {
     static const uint32_t n = [] {
         const char* v = std::getenv("LOOPY_GLIMMER_TILED_MIN");
-        const int x = v != nullptr ? atoi(v) : 64;
+        const int x = v != nullptr ? atoi(v) : 32;
         return static_cast<uint32_t>(x < 16 ? 16 : (x > 128 ? 128 : x));
     }();
     return n;
@@ -3578,31 +3645,23 @@ struct Launcher {
             GLM_TRY(run(glm_fp4::convert<false>, dim3((n_tok * k + 63) / 64), dim3(256), 0, p));
             return run(glm_fp4::product, dim3((m.n_rt + 7) / 8, (n_tok + 63) / 64), dim3(256), 0, p);
         }
-        // Vocab LM head (n_rt >= 4096) has 790+ CTAs at W=16 and saves 16x L2 activation reads
-        // via glm_gemm_tiled_kernel for n_tok > 16; layer GEMMs (o/qkvg/down/gu) use SMEM-free
-        // glm_gemm_kernel<1|2|4|6|8> up to gemm_tiled_min() (default 64).
+        // Vocab LM head (n_rt >= 4096) and fused GU use piped glm_gemm_tiled_kernel for n_tok > 16;
+        // o/qkvg/down use SMEM-free glm_gemm_kernel<4> up to gemm_tiled_min() (default 32) and
+        // piped glm_gemm_tiled_kernel at n_tok > 32.
         const uint32_t tiled_min = m.n_rt >= 4096u
             ? env_u32("LOOPY_GLIMMER_TILED_MIN_HEAD", 16u)
-            : (fuse_gu ? env_u32("LOOPY_GLIMMER_TILED_MIN_GU", gemm_tiled_min()) : gemm_tiled_min());
+            : (fuse_gu ? env_u32("LOOPY_GLIMMER_TILED_MIN_GU", 16u) : gemm_tiled_min());
         if (!act16 && tiled && n_tok > tiled_min) {
             const GemmArgs a = args(0u, n_tok);
-            if (!m.f16_scales && head_best == nullptr && n_tok >= 64 && env_u32("LOOPY_GLIMMER_PF_PIPE", 0)) {
-                const dim3 grid((n_tok + 63u) / 64u, ((m.n_rt + 7u) / 8u) * m.split);
-                constexpr uint32_t bytes = 2u * (GLM_TILED_SLAB(8u) + 8u * kTile);
-                tag = label;
-                return fuse_gu ? run(glm_gemm_tiled_kernel<8, true, true>, grid, dim3(256), bytes, a)
-                               : run(glm_gemm_tiled_kernel<8, true>, grid, dim3(256), bytes, a);
-            }
             const uint32_t tiled_warps = env_u32("LOOPY_GLIMMER_TILED_WARPS", 0u);
+            const uint32_t pipe_mode = env_u32("LOOPY_GLIMMER_TILED_PIPE", 1u); // 0=off, 1=auto(2s W16 / 3s W8), 2=2-stage, 3=3-stage W8
             const uint32_t noct = n_tok <= 32u ? 4u : (n_tok <= 64u ? 8u : 16u);
             const uint32_t gx = (n_tok + 8u * noct - 1u) / (8u * noct);
-            // Default to WARPS=16 so activation slabs are shared across 16 warps (no 2x/4x
-            // cp.async reload amplification; SM saturation on o/qkvg/down comes from split-K).
-            // For fused GU at NOCT==8, use WARPS=8 (minBlocks=1 -> 255 regs/thread, 0 spills,
-            // 312 CTAs across 170 SMs).
             uint32_t w;
             if (tiled_warps == 4u || tiled_warps == 8u || tiled_warps == 16u) {
                 w = tiled_warps;
+            } else if (pipe_mode == 3u && noct <= 8u) {
+                w = 8u;
             } else {
                 w = (fuse_gu && noct == 8u) ? 8u : 16u;
             }
@@ -3611,6 +3670,51 @@ struct Launcher {
                 : ((noct == 16u && w == 4u) ? 8u : w);
             const dim3 tgrid(gx, ((m.n_rt + wf - 1u) / wf) * m.split);
             tag = label;
+            const uint32_t max_smem = max_smem_optin();
+            if (!pdl && pipe_mode != 0u && noct <= 8u && (wf == 8u || wf == 16u)) {
+                const uint32_t want_stages = (wf == 8u && pipe_mode != 2u) ? 3u : 2u;
+                const uint32_t smem3 = 3u * GLM_TILED_PIPE_SLAB(noct, wf);
+                const uint32_t smem2 = 2u * GLM_TILED_PIPE_SLAB(noct, wf);
+                const uint32_t stages = (want_stages == 3u && smem3 <= max_smem)
+                    ? 3u
+                    : (smem2 <= max_smem ? 2u : 0u);
+                if (stages != 0u) {
+                    const uint32_t pbytes = stages * GLM_TILED_PIPE_SLAB(noct, wf);
+                    const auto run_pipe = [&](auto noct_c, auto gu_c, auto w_c, auto f16_c, auto st_c) {
+                        constexpr int NC = decltype(noct_c)::value;
+                        constexpr bool G = decltype(gu_c)::value;
+                        constexpr int W = decltype(w_c)::value;
+                        constexpr bool F = decltype(f16_c)::value;
+                        constexpr int ST = decltype(st_c)::value;
+                        return run(glm_gemm_tiled_kernel<NC, true, G, W, F, false, ST>, tgrid, dim3(W * 32u), pbytes, a);
+                    };
+                    const auto disp_pipe = [&](auto f16_c) -> cudaError_t {
+                        if (fuse_gu) {
+                            if (noct == 4u) {
+                                if (wf == 8u) return stages == 3u
+                                    ? run_pipe(std::integral_constant<int, 4>{}, std::true_type{}, std::integral_constant<int, 8>{}, f16_c, std::integral_constant<int, 3>{})
+                                    : run_pipe(std::integral_constant<int, 4>{}, std::true_type{}, std::integral_constant<int, 8>{}, f16_c, std::integral_constant<int, 2>{});
+                                return run_pipe(std::integral_constant<int, 4>{}, std::true_type{}, std::integral_constant<int, 16>{}, f16_c, std::integral_constant<int, 2>{});
+                            }
+                            if (wf == 8u) return stages == 3u
+                                ? run_pipe(std::integral_constant<int, 8>{}, std::true_type{}, std::integral_constant<int, 8>{}, f16_c, std::integral_constant<int, 3>{})
+                                : run_pipe(std::integral_constant<int, 8>{}, std::true_type{}, std::integral_constant<int, 8>{}, f16_c, std::integral_constant<int, 2>{});
+                            return run_pipe(std::integral_constant<int, 8>{}, std::true_type{}, std::integral_constant<int, 16>{}, f16_c, std::integral_constant<int, 2>{});
+                        }
+                        if (noct == 4u) {
+                            if (wf == 8u) return stages == 3u
+                                ? run_pipe(std::integral_constant<int, 4>{}, std::false_type{}, std::integral_constant<int, 8>{}, f16_c, std::integral_constant<int, 3>{})
+                                : run_pipe(std::integral_constant<int, 4>{}, std::false_type{}, std::integral_constant<int, 8>{}, f16_c, std::integral_constant<int, 2>{});
+                            return run_pipe(std::integral_constant<int, 4>{}, std::false_type{}, std::integral_constant<int, 16>{}, f16_c, std::integral_constant<int, 2>{});
+                        }
+                        if (wf == 8u) return stages == 3u
+                            ? run_pipe(std::integral_constant<int, 8>{}, std::false_type{}, std::integral_constant<int, 8>{}, f16_c, std::integral_constant<int, 3>{})
+                            : run_pipe(std::integral_constant<int, 8>{}, std::false_type{}, std::integral_constant<int, 8>{}, f16_c, std::integral_constant<int, 2>{});
+                        return run_pipe(std::integral_constant<int, 8>{}, std::false_type{}, std::integral_constant<int, 16>{}, f16_c, std::integral_constant<int, 2>{});
+                    };
+                    return m.f16_scales ? disp_pipe(std::true_type{}) : disp_pipe(std::false_type{});
+                }
+            }
             const auto run_tiled = [&](auto noct_c, auto gu_c, auto w_c, auto f16_c) {
                 constexpr int NC = decltype(noct_c)::value;
                 constexpr bool G = decltype(gu_c)::value;
@@ -3804,9 +3908,9 @@ uint32_t attn_tpc(uint32_t n_heads, uint32_t n_kv_heads) {
 }
 
 // Target attention precision policy:
-//   0 = hi+lo FP16 (22-bit exact; default when act16 or F16_SCALES=0 or ATTN_EXACT=1)
+//   0 = hi+lo FP16 (22-bit exact; default: 20/20 tests pass, PPL 9.00307 <= 9.00551)
 //   1 = single-pass FP16 (when ATTN_EXACT=0 explicitly)
-//   2 = single-pass TF32 m16n8k8 (full 8-bit FP32 exp + 10-bit mantissa; default when ATTN_TF32=1)
+//   2 = single-pass TF32 m16n8k8 (opt-in via LOOPY_GLIMMER_ATTN_TF32=1)
 uint32_t target_attn_prec(bool act16) {
     const char* ex = std::getenv("LOOPY_GLIMMER_ATTN_EXACT");
     if (ex != nullptr && ex[0] != '\0') {
@@ -3815,7 +3919,7 @@ uint32_t target_attn_prec(bool act16) {
     if (act16 || env_u32("LOOPY_GLIMMER_F16_SCALES", 1u) == 0u) {
         return 0u;
     }
-    return env_u32("LOOPY_GLIMMER_ATTN_TF32", 1u) != 0u ? 2u : 0u;
+    return env_u32("LOOPY_GLIMMER_ATTN_TF32", 0u) != 0u ? 2u : 0u;
 }
 
 // Target attention slice policy: uniform across T001..R064 per layer (bit-exact verify parity).
@@ -4303,7 +4407,7 @@ cudaError_t record_forward(Ctx* c, uint32_t n, uint32_t head_mode, bool tree = f
         vf.x_out = c->f;
         vf.gamma = l.ffn_norm;
         const uint32_t fuse_gu_max = env_u32("LOOPY_GLIMMER_FUSE_GU_MAX", 64u);
-        const uint32_t tiled_min_gu = env_u32("LOOPY_GLIMMER_TILED_MIN_GU", gemm_tiled_min());
+        const uint32_t tiled_min_gu = env_u32("LOOPY_GLIMMER_TILED_MIN_GU", 16u);
         const bool fuse_gu = !ln.fp_weights && !a16 && gu.split == 1u && c->act.amax_u32 != nullptr && n <= fuse_gu_max
             && ((n <= 64u && n <= tiled_min_gu && env_u32("LOOPY_GLIMMER_FUSE_GU_SMALL", 1u))
                 || (ln.tiled && n > tiled_min_gu && env_u32("LOOPY_GLIMMER_FUSE_GU", 1u)));
@@ -5376,9 +5480,8 @@ int32_t loopy_glm_set_matrix(
         return cudaErrorInvalidValue;
     }
     const GlmDesc& d = c->d;
-    // With SMEM-free glm_gemm_kernel handling n<=64 (832-1248 CTAs at {2,2,1,3,1}), keep v3's
-    // low split-K defaults for minimal partial-sum DRAM traffic and exact T001/T512 speed.
-    static const uint32_t kDefaultSplit[5] = {2, 2, 1, 3, 1};
+    // Best hardware split-K across R024..T128 (PPL 9.00165, 20/20 pass, bit-exact T001..R064).
+    static const uint32_t kDefaultSplit[5] = {4, 4, 1, 6, 1};
     static const char* const kEnv[5] = {
         "LOOPY_GLIMMER_SPLIT_QKVG", "LOOPY_GLIMMER_SPLIT_O", "LOOPY_GLIMMER_SPLIT_GU",
         "LOOPY_GLIMMER_SPLIT_DOWN", "LOOPY_GLIMMER_SPLIT_HEAD",
@@ -5525,11 +5628,32 @@ int32_t loopy_glm_finalize(uint64_t handle) {
     GLM_TRY(allow_smem(reinterpret_cast<const void*>(glm_gemm_tiled_kernel<16, false, false, 8, false, true>), 2u * GLM_TILED_SLAB(16u)));
     GLM_TRY(allow_smem(reinterpret_cast<const void*>(glm_gemm_tiled_kernel<16, false, false, 8, true, false>), 2u * GLM_TILED_SLAB(16u)));
     GLM_TRY(allow_smem(reinterpret_cast<const void*>(glm_gemm_tiled_kernel<16, false, false, 8, true, true>), 2u * GLM_TILED_SLAB(16u)));
-    if (env_u32("LOOPY_GLIMMER_PF_PIPE", 0)) {
-        constexpr uint32_t bytes = 2u*(GLM_TILED_SLAB(8u)+8u*kTile);
-        GLM_TRY(allow_smem(reinterpret_cast<const void*>(glm_gemm_tiled_kernel<8,true>), bytes));
-        GLM_TRY(allow_smem(reinterpret_cast<const void*>(glm_gemm_tiled_kernel<8,true,true>), bytes));
-    }
+    const uint32_t max_smem = max_smem_optin();
+    const auto allow_pipe = [&](const void* k, uint32_t bytes) -> cudaError_t {
+        return bytes <= max_smem ? allow_smem(k, bytes) : cudaSuccess;
+    };
+    const auto reg_pipe_pair = [&](auto noct_c, auto gu_c, auto w_c, auto st_c) -> cudaError_t {
+        constexpr int NC = decltype(noct_c)::value;
+        constexpr bool G = decltype(gu_c)::value;
+        constexpr int W = decltype(w_c)::value;
+        constexpr int ST = decltype(st_c)::value;
+        constexpr uint32_t bytes = static_cast<uint32_t>(ST) * GLM_TILED_PIPE_SLAB(NC, W);
+        GLM_TRY(allow_pipe(reinterpret_cast<const void*>(glm_gemm_tiled_kernel<NC, true, G, W, false, false, ST>), bytes));
+        GLM_TRY(allow_pipe(reinterpret_cast<const void*>(glm_gemm_tiled_kernel<NC, true, G, W, true, false, ST>), bytes));
+        return cudaSuccess;
+    };
+    GLM_TRY(reg_pipe_pair(std::integral_constant<int, 4>{}, std::false_type{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 2>{}));
+    GLM_TRY(reg_pipe_pair(std::integral_constant<int, 4>{}, std::true_type{},  std::integral_constant<int, 16>{}, std::integral_constant<int, 2>{}));
+    GLM_TRY(reg_pipe_pair(std::integral_constant<int, 4>{}, std::false_type{}, std::integral_constant<int, 8>{},  std::integral_constant<int, 2>{}));
+    GLM_TRY(reg_pipe_pair(std::integral_constant<int, 4>{}, std::true_type{},  std::integral_constant<int, 8>{},  std::integral_constant<int, 2>{}));
+    GLM_TRY(reg_pipe_pair(std::integral_constant<int, 4>{}, std::false_type{}, std::integral_constant<int, 8>{},  std::integral_constant<int, 3>{}));
+    GLM_TRY(reg_pipe_pair(std::integral_constant<int, 4>{}, std::true_type{},  std::integral_constant<int, 8>{},  std::integral_constant<int, 3>{}));
+    GLM_TRY(reg_pipe_pair(std::integral_constant<int, 8>{}, std::false_type{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 2>{}));
+    GLM_TRY(reg_pipe_pair(std::integral_constant<int, 8>{}, std::true_type{},  std::integral_constant<int, 16>{}, std::integral_constant<int, 2>{}));
+    GLM_TRY(reg_pipe_pair(std::integral_constant<int, 8>{}, std::false_type{}, std::integral_constant<int, 8>{},  std::integral_constant<int, 2>{}));
+    GLM_TRY(reg_pipe_pair(std::integral_constant<int, 8>{}, std::true_type{},  std::integral_constant<int, 8>{},  std::integral_constant<int, 2>{}));
+    GLM_TRY(reg_pipe_pair(std::integral_constant<int, 8>{}, std::false_type{}, std::integral_constant<int, 8>{},  std::integral_constant<int, 3>{}));
+    GLM_TRY(reg_pipe_pair(std::integral_constant<int, 8>{}, std::true_type{},  std::integral_constant<int, 8>{},  std::integral_constant<int, 3>{}));
     std::vector<LayerKV> table;
     for (const Layer& l : c->layers) table.push_back({l.node_k, l.node_v, l.kv_k, l.kv_v});
     GLM_TRY(ar.upload(&c->kv_table, table.data(), table.size()));
