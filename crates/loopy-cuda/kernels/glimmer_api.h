@@ -205,7 +205,16 @@ int32_t loopy_glm_dfl_inject(uint64_t handle, uint32_t n);
 int32_t loopy_glm_dfl_draft(
     uint64_t handle, uint32_t anchor, uint32_t n_block, float p_min, uint32_t* out_tok,
     float* out_conf, uint32_t* n_out);
-// Continue a complete draft using its temporary KV rows. Does not advance context.
+// Runs the block [prefix[0..n_prefix-1], <mask> * (n_block - n_prefix)] at current n_ctx without
+// advancing committed context (n_prefix in [1, n_block - 1]). Selector slot (n_prefix - 1) is
+// conditioned directly on prefix[n_prefix - 1]; walks slots (n_prefix - 1) .. (n_block - 2) and
+// writes up to (n_block - n_prefix) tokens and probabilities into out_tok/out_conf.
+int32_t loopy_glm_dfl_draft_prefix(
+    uint64_t handle, const uint32_t* prefix, uint32_t n_prefix, uint32_t n_block, float p_min,
+    uint32_t* out_tok, float* out_conf, uint32_t* n_out);
+// Continue a complete draft by refreshing temporary KV rows from Block 1's normalized hidden
+// states (via enc_norm + kv_all) and drafting a second block anchored at `anchor`. Does not
+// advance committed context.
 int32_t loopy_glm_dfl_chain(
     uint64_t handle, uint32_t anchor, uint32_t n_block, float p_min, uint32_t* out_tok,
     float* out_conf, uint32_t* n_out);

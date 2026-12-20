@@ -195,6 +195,16 @@ extern "C" {
         out_conf: *mut f32,
         n_out: *mut u32,
     ) -> i32;
+    fn loopy_glm_dfl_draft_prefix(
+        handle: u64,
+        prefix: *const u32,
+        n_prefix: u32,
+        n_block: u32,
+        p_min: f32,
+        out_tok: *mut u32,
+        out_conf: *mut f32,
+        n_out: *mut u32,
+    ) -> i32;
     fn loopy_glm_dfl_read(handle: u64, what: u32, tok: u32, out: *mut f32, n: u32) -> i32;
     fn loopy_glm_dfl_device_bytes(handle: u64, out: *mut u64) -> i32;
 }
@@ -458,6 +468,42 @@ impl GlmDrafter {
             loopy_glm_dfl_draft(
                 self.handle,
                 anchor,
+                n_block,
+                p_min,
+                out_tok.as_mut_ptr(),
+                out_conf.as_mut_ptr(),
+                &mut n_out,
+            )
+        })?;
+        Ok(n_out as usize)
+    }
+
+    /// Drafts up to `n_block - prefix.len()` tokens conditioned on `prefix` (`[anchor, ...]`
+    /// followed by `n_block - prefix.len()` mask slots) at the current context position without
+    /// advancing committed context. Selector slot `prefix.len() - 1` is conditioned directly on
+    /// `prefix.last()`; subsequent `lattice()` / `last_lse_15()` expose all `n_block - 1` slots.
+    pub fn draft_prefix(
+        &mut self,
+        prefix: &[u32],
+        n_block: u32,
+        p_min: f32,
+        out_tok: &mut [u32],
+        out_conf: &mut [f32],
+    ) -> Result<usize> {
+        let n_prefix = prefix.len();
+        let want = (n_block as usize).saturating_sub(n_prefix);
+        if n_prefix == 0 || want == 0 || out_tok.len() < want || out_conf.len() < want {
+            return Err(CudaError::InvalidArgument(format!(
+                "drafter prefix len {n_prefix} in block of {n_block} with {} output slots",
+                out_tok.len()
+            )));
+        }
+        let mut n_out = 0u32;
+        check("drafter draft_prefix", unsafe {
+            loopy_glm_dfl_draft_prefix(
+                self.handle,
+                prefix.as_ptr(),
+                n_prefix as u32,
                 n_block,
                 p_min,
                 out_tok.as_mut_ptr(),
