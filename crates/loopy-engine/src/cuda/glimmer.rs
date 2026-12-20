@@ -545,7 +545,7 @@ fn skip_draft_limit(
         if matched < skip_min || cold_cap < n_draft {
             return None;
         }
-        let probe = if matched >= 18.max(skip_min + 4) {
+        let probe = if matched >= 16.max(skip_min + 4) {
             full_cap
         } else {
             cold_cap
@@ -603,15 +603,17 @@ struct TreeLatencyCurve {
 }
 
 impl TreeLatencyCurve {
-    /// Measured RTX 5090 v3 baseline latency curve (safe standalone before flat R048/R064).
+    /// Measured RTX 5090 v3 baseline latency curve (`LOOPY_GLIMMER_TREE_LAT_MS=v3`).
     const V3_DEFAULT: Self = Self { ms: [10.89, 11.76, 12.11, 15.34, 17.34, 22.50, 27.90] };
-    /// Flat R048/R064/R096 curve preset for post-target-opt RTX 5090 builds (`LOOPY_GLIMMER_TREE_LAT_MS=flat`).
+    /// Measured Wave 3/4 RTX 5090 latency curve (2-stage target head + tiled GEMMs).
+    const DEFAULT_5090: Self = Self { ms: [10.66, 11.09, 11.51, 13.70, 16.20, 19.95, 23.70] };
+    /// Flat R048/R064/R096 curve preset for post-Wave-4 Intra-CTA Split-K (`LOOPY_GLIMMER_TREE_LAT_MS=flat`).
     const FLAT_5090: Self = Self { ms: [9.50, 9.70, 9.90, 10.30, 10.60, 11.80, 13.00] };
 
     fn from_env() -> Self {
         match std::env::var("LOOPY_GLIMMER_TREE_LAT_MS") {
             Ok(raw) => Self::parse(&raw),
-            Err(_) => Self::V3_DEFAULT,
+            Err(_) => Self::DEFAULT_5090,
         }
     }
 
@@ -635,7 +637,7 @@ impl TreeLatencyCurve {
             let slope = (vals[4] - vals[3]).max(0.5);
             Self { ms: [vals[0], vals[1], vals[2], vals[3], vals[4], vals[4] + 1.5 * slope, vals[4] + 3.0 * slope] }
         } else {
-            Self::V3_DEFAULT
+            Self::DEFAULT_5090
         }
     }
 
@@ -676,11 +678,12 @@ impl TreeCalibration {
     fn from_env() -> Self {
         Self {
             // Avoid double-penalizing alongside `lse_topM` tail mass (v4.1 eval showed
-            // temp=0.85 + depth_penalty=0.08 + lse_weight=1.0 shrank pass_tok 33.1 -> 24.5).
+            // temp=0.85 + depth_penalty=0.08 + lse_weight=1.0 shrank pass_tok 33.1 -> 24.5;
+            // Wave 3 audit showed 0.20 still mildly shrank R032 -> R024 on prose, so default 0.05).
             temp: tuning("LOOPY_GLIMMER_TREE_TEMP", 1.0).clamp(0.05, 10.0),
             depth_penalty: tuning("LOOPY_GLIMMER_TREE_DEPTH_PENALTY", 0.0).max(0.0),
             slot_decay: tuning("LOOPY_GLIMMER_TREE_SLOT_DECAY", 0.0).max(0.0),
-            lse_weight: tuning("LOOPY_GLIMMER_TREE_LSE_WEIGHT", 0.20).clamp(0.0, 2.0),
+            lse_weight: tuning("LOOPY_GLIMMER_TREE_LSE_WEIGHT", 0.05).clamp(0.0, 2.0),
         }
     }
 }
@@ -721,16 +724,26 @@ impl UnifiedGraftConfig {
     }
 }
 
-fn adaptive_tree_cut(logps: &[f32], room: usize, draft_ms: f32, lat: TreeLatencyCurve) -> usize {
+fn adaptive_tree_cut_with_min(
+    logps: &[f32],
+    room: usize,
+    draft_ms: f32,
+    lat: TreeLatencyCurve,
+    min_k: usize,
+) -> usize {
     let limit = logps.len().min(room);
-    if limit <= 15 {
+    let floor_k = min_k.max(15).min(limit);
+    if limit <= floor_k {
         return limit;
     }
     let cands = [15usize, 23, 31, 47, 63, 95, 127];
-    let mut best_k = 15usize;
+    let mut best_k = floor_k;
     let mut best_rate = 0.0f32;
     for &raw_k in &cands {
         let k = raw_k.min(limit);
+        if k < floor_k {
+            continue;
+        }
         let expected: f32 = 1.0 + logps[..k].iter().map(|&lp| lp.exp()).sum::<f32>();
         let rate = expected / (draft_ms + lat.target_ms(k + 1));
         if rate > best_rate {
@@ -742,6 +755,11 @@ fn adaptive_tree_cut(logps: &[f32], room: usize, draft_ms: f32, lat: TreeLatency
         }
     }
     best_k
+}
+
+#[cfg(test)]
+fn adaptive_tree_cut(logps: &[f32], room: usize, draft_ms: f32, lat: TreeLatencyCurve) -> usize {
+    adaptive_tree_cut_with_min(logps, room, draft_ms, lat, 15)
 }
 
 #[derive(Clone, Copy)]
@@ -765,7 +783,9 @@ enum SecondaryAttach {
     /// Tree-preserving 2-block chaining: attaches Block 2's lattice (`slot2 = 0..n_slots2`)
     /// onto Block 1's depth-`spine_len` greedy leaf (exact match along `spine_tokens[..spine_len]`)
     /// while preserving all of Block 1's tree branches at depths `1..=spine_len`.
-    DepthEndLeaf { spine_tokens: [u32; GLM_MAX_BLOCK], spine_len: usize },
+    /// `attach_logp_bias <= 0.0` discounts Block 2 (conditioned on predicted hidden states)
+    /// so it never evicts high-value Block-1 depth `1..14` alternatives or SAM grafts.
+    DepthEndLeaf { spine_tokens: [u32; GLM_MAX_BLOCK], spine_len: usize, attach_logp_bias: f32 },
 }
 
 /// Optional secondary DFlash-2 lattice merged directly into the primary `BinaryHeap`.
@@ -1390,7 +1410,7 @@ fn build_hybrid_tree_with_secondary(
         sam_states.push(st_pair);
 
         let node_on_spine = match secondary.map(|s| s.attach) {
-            Some(SecondaryAttach::DepthEndLeaf { spine_tokens, spine_len }) => {
+            Some(SecondaryAttach::DepthEndLeaf { spine_tokens, spine_len, .. }) => {
                 on_spine[e.par as usize] && depth <= spine_len && tok == spine_tokens[depth - 1]
             }
             _ => false,
@@ -1409,10 +1429,16 @@ fn build_hybrid_tree_with_secondary(
         if let Some(sec) = attached_sec {
             dfl_expanded.push(true);
             sec_expanded.push(true);
+            let sec_base_logp = match sec.attach {
+                SecondaryAttach::DepthEndLeaf { attach_logp_bias, .. } => {
+                    (e.logp + attach_logp_bias.min(0.0)).min(e.logp)
+                }
+                SecondaryAttach::Depth1Fork { .. } => e.logp,
+            };
             expand_lattice(
                 &mut heap,
                 &mut next_seq,
-                e.logp,
+                sec_base_logp,
                 node_id,
                 depth,
                 0,
@@ -2349,18 +2375,20 @@ impl CudaGlimmerEngine {
         let skip_min = tuning("LOOPY_GLIMMER_LOOKUP_SKIP_MATCH", 12.) as usize;
         let cold_skip_cap = tuning("LOOPY_GLIMMER_LOOKUP_COLD_SKIP_CAP", 47.) as usize;
         let adaptive_tree = env_flag("LOOPY_GLIMMER_ADAPTIVE_TREE", true);
-        let adaptive_draft_ms = tuning("LOOPY_GLIMMER_ADAPTIVE_DRAFT_MS", 1.60);
+        let adaptive_draft_ms = tuning("LOOPY_GLIMMER_ADAPTIVE_DRAFT_MS", 1.35);
+        let tree_min_k = (tuning("LOOPY_GLIMMER_TREE_MIN_K", 15.) as usize).clamp(15, GLM_MAX_TREE - 1);
         let tree_max = (tuning("LOOPY_GLIMMER_TREE_MAX", (GLM_MAX_TREE - 1) as f32) as usize).min(GLM_MAX_TREE - 1);
         let tree_lat = TreeLatencyCurve::from_env();
         let tree_cal = TreeCalibration::from_env();
         let graft_cfg = UnifiedGraftConfig::from_env(lookup_max > 0);
         let chain_p = tuning("LOOPY_GLIMMER_CHAIN_MIN_P", 0.);
         let chain_path_p = tuning("LOOPY_GLIMMER_CHAIN_PATH_P", 0.);
-        let chain_tree_p = tuning("LOOPY_GLIMMER_CHAIN_TREE_P", 0.40);
-        let fork_draft = env_flag("LOOPY_GLIMMER_FORK_DRAFT", true);
+        let chain_tree_p = tuning("LOOPY_GLIMMER_CHAIN_TREE_P", 0.65);
+        let chain_tree_bias = tuning("LOOPY_GLIMMER_CHAIN_TREE_BIAS", -0.35).min(0.0);
+        let fork_draft = env_flag("LOOPY_GLIMMER_FORK_DRAFT", false);
         let fork_max_p1 = tuning("LOOPY_GLIMMER_FORK_MAX_P1", 0.55);
         let fork_min_p2 = tuning("LOOPY_GLIMMER_FORK_MIN_P2", 0.25);
-        let ext_min_path_p = tuning("LOOPY_GLIMMER_LOOKUP_EXT_PATH_P", 0.20);
+        let ext_min_path_p = tuning("LOOPY_GLIMMER_LOOKUP_EXT_PATH_P", 0.05);
         let mut ema = 0.35f32;
         let mut cooldown = false;
         let tree_nodes = self.opts.tree_nodes.min(self.opts.max_tok.saturating_sub(1));
@@ -2461,16 +2489,16 @@ impl CudaGlimmerEngine {
                             index.query(&self.tokens, &window, min, lookup_max.min(room - n_block));
                         let confident_block = path_p >= ext_min_path_p || tree_nodes == 0;
                         let level = if tree_nodes > 0 && graft_cfg.enabled {
-                            if !confident_block {
-                                0
-                            } else if strong > 0 && matched >= strong {
+                            if strong > 0 && matched >= strong {
+                                // A 12+ token verbatim suffix match at the end of a 15-token block
+                                // is overwhelmingly a genuine copy even when `path_p < ext_min_path_p`.
                                 if lookup_level == 0 && matched < 16 {
-                                    // Cold 12..15-token match on confident block: T064 (15+48) pass.
+                                    // Cold 12..15-token match: T064 (15+48) pass.
                                     2.min(max_lookup_level)
                                 } else {
                                     lookup_level.max(strong_level).min(max_lookup_level)
                                 }
-                            } else if lookup_level >= 1 && matched >= 6 {
+                            } else if confident_block && lookup_level >= 1 && matched >= 6 {
                                 lookup_level.min(max_lookup_level)
                             } else {
                                 0
@@ -2538,7 +2566,17 @@ impl CudaGlimmerEngine {
                     && n_draft > 0
                     && max_depth > n_block
                     && self.tokens.len() + 2 * (n_block + 1) - 1 <= self.opts.ctx_len + GLM_MAX_BLOCK;
-                if can_chain_tree {
+                // Skip 2-block chaining when SAM already has a >=4-token exact suffix match at
+                // Block 1's depth-15 spine leaf (free 0-ms SAM continuations beat a 1.35-ms chain).
+                let sam_leaf_matched = if can_chain_tree && lookup_max > 0 {
+                    window.clear();
+                    window.push(anchor);
+                    window.extend_from_slice(&spine_tokens[..spine_len]);
+                    index.query(&self.tokens, &window, 4, 1).1 >= 4
+                } else {
+                    false
+                };
+                if can_chain_tree && !sam_leaf_matched {
                     let td2 = Instant::now();
                     let mut ids2 = [0u32; GLM_MAX_BLOCK];
                     let mut probs2 = [0.0f32; GLM_MAX_BLOCK];
@@ -2555,7 +2593,11 @@ impl CudaGlimmerEngine {
                     stats.draft_secs += td2.elapsed().as_secs_f64();
                     stats.chained_steps += 1;
                     sec_spec = Some((
-                        SecondaryAttach::DepthEndLeaf { spine_tokens, spine_len },
+                        SecondaryAttach::DepthEndLeaf {
+                            spine_tokens,
+                            spine_len,
+                            attach_logp_bias: chain_tree_bias,
+                        },
                         0,
                         n_block,
                     ));
@@ -2610,7 +2652,7 @@ impl CudaGlimmerEngine {
                     ema,
                 );
                 if adaptive_tree {
-                    let cut = adaptive_tree_cut(&tlogps, room_now, adaptive_draft_ms, tree_lat);
+                    let cut = adaptive_tree_cut_with_min(&tlogps, room_now, adaptive_draft_ms, tree_lat, tree_min_k);
                     tnodes.truncate(cut);
                     tparents.truncate(cut);
                     tis_lookup.truncate(cut);
@@ -2903,11 +2945,11 @@ mod lookup_tests {
     fn cold_skip_ramp_prevents_t128_explosions() {
         // Cold (lookup_level = 0): matched=10 (< skip_min=12) does not skip.
         assert_eq!(skip_draft_limit(10, 127, 0, 3, 3, 12, 47, 15, false), None);
-        // Cold (lookup_level = 0): moderate match=12..17 probes cheaply at cold_cap=47 (T048), NOT 127.
+        // Cold (lookup_level = 0): moderate match=12..15 probes cheaply at cold_cap=47 (T048), NOT 127.
         assert_eq!(skip_draft_limit(12, 127, 0, 3, 3, 12, 47, 15, false), Some(47));
-        assert_eq!(skip_draft_limit(17, 127, 0, 3, 3, 12, 47, 15, false), Some(47));
-        // Cold with very strong 18+ token verbatim match jumps straight to 127 without chopping the run.
-        assert_eq!(skip_draft_limit(18, 127, 0, 3, 3, 12, 47, 15, false), Some(127));
+        assert_eq!(skip_draft_limit(15, 127, 0, 3, 3, 12, 47, 15, false), Some(47));
+        // Cold with very strong 16+ token verbatim match jumps straight to 127 without chopping the run.
+        assert_eq!(skip_draft_limit(16, 127, 0, 3, 3, 12, 47, 15, false), Some(127));
         // Cooldown blocks skipping completely.
         assert_eq!(skip_draft_limit(30, 127, 3, 3, 3, 12, 47, 15, true), None);
         // Warm verified copy streaks (lookup_level >= 1) unlock full 127-token pass.
@@ -3186,7 +3228,12 @@ mod lookup_tests {
         assert!(p5.ms[5] > p5.ms[4] && p5.ms[6] > p5.ms[5]);
         let p7 = TreeLatencyCurve::parse("9.0, 9.2, 9.4, 9.7, 10.0, 10.5, 11.2");
         assert_eq!(p7.ms, [9.0, 9.2, 9.4, 9.7, 10.0, 10.5, 11.2]);
-        assert_eq!(TreeLatencyCurve::parse("invalid").ms, TreeLatencyCurve::V3_DEFAULT.ms);
+        assert_eq!(TreeLatencyCurve::parse("invalid").ms, TreeLatencyCurve::DEFAULT_5090.ms);
+
+        // Min-k floor enforces minimum tree size (e.g. R032 when R016..R032 is flat).
+        let steep_logps: Vec<f32> = (0..63).map(|i| if i < 15 { -0.05 * (i as f32 + 1.0) } else { -8.0 }).collect();
+        assert_eq!(adaptive_tree_cut_with_min(&steep_logps, 63, 1.35, TreeLatencyCurve::DEFAULT_5090, 15), 15);
+        assert_eq!(adaptive_tree_cut_with_min(&steep_logps, 63, 1.35, TreeLatencyCurve::DEFAULT_5090, 31), 31);
 
         // Adaptive tree cut supports k=95 and k=127 when logps/room allow and R096/R128 are flat.
         let wide_logps: Vec<f32> = (0..127).map(|i| -0.6 - 0.02 * (i as f32)).collect();
@@ -3345,7 +3392,11 @@ mod lookup_tests {
             }
         }
         let sec = SecondaryLattice {
-            attach: SecondaryAttach::DepthEndLeaf { spine_tokens, spine_len: n_slots },
+            attach: SecondaryAttach::DepthEndLeaf {
+                spine_tokens,
+                spine_len: n_slots,
+                attach_logp_bias: -0.35,
+            },
             cand: &cand2,
             scores: &scores2,
             top_k,
