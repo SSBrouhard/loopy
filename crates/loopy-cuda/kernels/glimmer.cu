@@ -637,6 +637,7 @@ struct QuantDirectArgs {
     uint32_t k;
     uint32_t code_stride;
     uint32_t gsum_stride;
+    uint32_t ygu_bf16 = 0u;
 };
 
 // Multi-CTA INT8 quantization reading pre-reduced amax_u32 directly (no barriers, no smem).
@@ -661,7 +662,18 @@ __device__ __forceinline__ void glm_quant_direct_body(QuantDirectArgs a) {
         a.scale[t] = scale;
     }
     float v[8];
-    ld8_act(a.x + static_cast<uint64_t>(t) * a.k + g * 256u + lane * 8u, v);
+    if (a.ygu_bf16 != 0u) {
+        const uint4 raw = loopy_ld_act(reinterpret_cast<const uint4*>(
+            reinterpret_cast<const __nv_bfloat16*>(a.x) + static_cast<uint64_t>(t) * a.k + g * 256u + lane * 8u));
+        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+        const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.z));
+        const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.w));
+        v[0] = f0.x; v[1] = f0.y; v[2] = f1.x; v[3] = f1.y;
+        v[4] = f2.x; v[5] = f2.y; v[6] = f3.x; v[7] = f3.y;
+    } else {
+        ld8_act(a.x + static_cast<uint64_t>(t) * a.k + g * 256u + lane * 8u, v);
+    }
     unsigned long long lo = 0ull;
     int32_t gs = 0;
     for (uint32_t j = 0; j < 8u; ++j) {
@@ -802,6 +814,7 @@ struct GemmArgs {
     uint32_t upc;            // (row tile, split) units per CTA
     uint32_t tcc;            // token chunks per CTA
     uint32_t intra_k;        // intra-CTA K partitions (1 = disabled; >1 matches glm_gemm_intra_split_kernel)
+    uint32_t ygu_bf16 = 0u;  // opt-in BF16 y_gu storage (LOOPY_GLIMMER_YGU_BF16=1)
 };
 
 // One warp owns a (row tile, column split, token chunk): 16 rows, a run of column groups and
@@ -1116,8 +1129,14 @@ __global__ void __launch_bounds__(WARPS * 32) glm_gemm_kernel(GemmArgs a) {
                         const uint32_t tc = static_cast<uint32_t>(tg) * 8u + 2u * tig + (i & 1);
                         const uint32_t rr = grp + (i >= 2 ? 8u : 0u);
                         const float gate = gate_sm[warp >> 1][rr][tc];
-                        const float v = gate * sigmoidf(gate) * (acc[tg][i] * ((i & 1) ? sc1 : sc0));
-                        a.out[static_cast<uint64_t>(tok) * out_cols + rt_base * 16u + rr] = v;
+                        float v = gate * sigmoidf(gate) * (acc[tg][i] * ((i & 1) ? sc1 : sc0));
+                        if (a.ygu_bf16 != 0u) {
+                            const __nv_bfloat16 bv = __float2bfloat16_rn(v);
+                            reinterpret_cast<__nv_bfloat16*>(a.out)[static_cast<uint64_t>(tok) * out_cols + rt_base * 16u + rr] = bv;
+                            v = __bfloat162float(bv);
+                        } else {
+                            a.out[static_cast<uint64_t>(tok) * out_cols + rt_base * 16u + rr] = v;
+                        }
                         const float av = fabsf(v);
                         if (i & 1) mb = fmaxf(mb, av);
                         else ma = fmaxf(ma, av);
@@ -1957,8 +1976,14 @@ __global__ void __launch_bounds__(WARPS * 32, PIPE ? 1 : (WARPS <= 4 ? 4 : (WARP
                     const uint32_t row = (local / 2u) * 16u + grp + (i >= 2 ? 8u : 0u);
                     const float sc = (i & 1) ? sb : sa;
                     const float gate = gates[o * 128 + i] * sc;
-                    const float v = gate * sigmoidf(gate) * (acc[o][i] * sc);
-                    a.out[static_cast<uint64_t>(tok) * (a.out_stride >> 1) + row] = v;
+                    float v = gate * sigmoidf(gate) * (acc[o][i] * sc);
+                    if (a.ygu_bf16 != 0u) {
+                        const __nv_bfloat16 bv = __float2bfloat16_rn(v);
+                        reinterpret_cast<__nv_bfloat16*>(a.out)[static_cast<uint64_t>(tok) * (a.out_stride >> 1) + row] = bv;
+                        v = __bfloat162float(bv);
+                    } else {
+                        a.out[static_cast<uint64_t>(tok) * (a.out_stride >> 1) + row] = v;
+                    }
                     const float av = fabsf(v);
                     if (i & 1) mb = fmaxf(mb, av);
                     else ma = fmaxf(ma, av);
@@ -2045,6 +2070,8 @@ __global__ void __launch_bounds__(WARPS * 32, PIPE ? 1 : (WARPS <= 4 ? 4 : (WARP
         }
     }
 }
+
+#include "glimmer_gemm_v5.cuh"
 
 // ---------------------------------------------------------------------------------------------
 // Opt-in Blackwell precision experiment. Repack a single projection at a
@@ -4363,6 +4390,11 @@ struct Launcher {
     }
 
     cudaError_t quant_direct(const QuantDirectArgs& qa, uint32_t n_tok) const {
+        if (env_u32("LOOPY_GLIMMER_QUANT_WARPS", 8u) == 4u) {
+            const dim3 grid((qa.k / 256u + 3u) / 4u, n_tok);
+            return pdl ? run(glm_quant_direct_v5_kernel<4u, true>, grid, dim3(128), 0, qa)
+                       : run(glm_quant_direct_v5_kernel<4u, false>, grid, dim3(128), 0, qa);
+        }
         const dim3 grid((qa.k / 256u + 7u) / 8u, n_tok);
         return pdl ? run(glm_quant_direct_pdl_kernel, grid, dim3(256), 0, qa)
                    : run(glm_quant_direct_kernel, grid, dim3(256), 0, qa);
@@ -4374,6 +4406,21 @@ struct Launcher {
         }
         if (a.mode == 0u && a.conv_dyn == nullptr && a.wide == nullptr && a.k <= 8192u && a.k % 256u == 0u
             && env_u32("LOOPY_GLIMMER_VEC_REG", 1u)) {
+            if (env_u32("LOOPY_GLIMMER_VEC_REG_V5", 0u)) {
+                const dim3 blk((a.k / 256u) * 32u);
+                if (a.raw_seg <= 1u) {
+                    return pdl ? run(glm_vec_reg_v5_kernel<true, 1>, dim3(n_tok), blk, 0, a)
+                               : run(glm_vec_reg_v5_kernel<false, 1>, dim3(n_tok), blk, 0, a);
+                }
+                if (a.raw_seg == 4u) {
+                    return pdl ? run(glm_vec_reg_v5_kernel<true, 4>, dim3(n_tok), blk, 0, a)
+                               : run(glm_vec_reg_v5_kernel<false, 4>, dim3(n_tok), blk, 0, a);
+                }
+                if (a.raw_seg == 6u) {
+                    return pdl ? run(glm_vec_reg_v5_kernel<true, 6>, dim3(n_tok), blk, 0, a)
+                               : run(glm_vec_reg_v5_kernel<false, 6>, dim3(n_tok), blk, 0, a);
+                }
+            }
             return pdl ? run(glm_vec_reg_kernel<true>, dim3(n_tok), dim3((a.k / 256u) * 32u), 0, a)
                        : run(glm_vec_reg_kernel<false>, dim3(n_tok), dim3((a.k / 256u) * 32u), 0, a);
         }
@@ -4388,7 +4435,7 @@ struct Launcher {
     }
 
     // out[split][..][m.rows] = m . codes for tokens tok_off .. tok_off + n_tok of the buffers.
-    cudaError_t gemm(const Mat& m, const ActBufs& b, uint32_t tok_off, uint32_t n_tok, float* out, uint64_t out_seg_stride, bool fuse_gu = false, uint64_t* head_best = nullptr) const {
+    cudaError_t gemm(const Mat& m, const ActBufs& b, uint32_t tok_off, uint32_t n_tok, float* out, uint64_t out_seg_stride, bool fuse_gu = false, uint64_t* head_best = nullptr, bool ygu_bf16 = false) const {
         const char* label = tag != nullptr ? tag : "gemm";
         const auto args = [&](uint32_t off, uint32_t n) {
             GemmArgs a = {};
@@ -4409,6 +4456,7 @@ struct Launcher {
             a.gsum_stride = b.gsum_stride;
             a.out_stride = m.rows;
             a.intra_k = m.intra_k;
+            a.ygu_bf16 = (fuse_gu && ygu_bf16) ? 1u : 0u;
             return a;
         };
         if (fp_weights && n_tok >= 128 && m.split == 1 && !act16 && head_best == nullptr) {
@@ -4418,16 +4466,17 @@ struct Launcher {
             GLM_TRY(run(glm_fp4::convert<false>, dim3((n_tok * k + 63) / 64), dim3(256), 0, p));
             return run(glm_fp4::product, dim3((m.n_rt + 7) / 8, (n_tok + 63) / 64), dim3(256), 0, p);
         }
-        // Vocab LM head (n_rt >= 4096) and fused GU use piped glm_gemm_tiled_kernel for n_tok > 16;
-        // o/qkvg/down use zero-spill glm_gemm_intra_split_kernel (y_seg=1) when pass_matrix activates
-        // intra_k (n <= LOOPY_GLIMMER_INTRA_MAX_N, default 16), and exact matching external split-K
-        // for n > LOOPY_GLIMMER_INTRA_MAX_N (R024..T512, 0 ULP bit-exact across all n).
+        // Vocab LM head (n_rt >= 4096) and fused GU use SMEM-tiled kernels for n_tok > 16;
+        // o/qkvg/down use zero-spill glm_gemm_intra_split_kernel (y_seg=1) when pass_matrix
+        // activates intra_k (n <= LOOPY_GLIMMER_INTRA_MAX_N, default 16), and exact matching
+        // external split-K with 170-SM balanced WARPS=16 glm_gemm_v5_w16_kernel for n = 17..64.
         const uint32_t tiled_min = m.n_rt >= 4096u
             ? env_u32("LOOPY_GLIMMER_TILED_MIN_HEAD", 16u)
             : (fuse_gu ? env_u32("LOOPY_GLIMMER_TILED_MIN_GU", 16u) : gemm_tiled_min());
         const bool use_intra = !act16 && !is_dfl && !fuse_gu && head_best == nullptr && m.split == 1u && m.intra_k > 1u;
         if (use_intra) {
             const uint32_t wk = m.intra_k;
+            const bool gemm4_v5 = env_u32("LOOPY_GLIMMER_GEMM4_V5", 1u) != 0u;
             const auto run_intra = [&](auto ntg_c, auto wk_c, auto f16_c, const GemmArgs& a) {
                 constexpr int N = decltype(ntg_c)::value;
                 constexpr int WK = decltype(wk_c)::value;
@@ -4435,6 +4484,14 @@ struct Launcher {
                 return pdl
                     ? run(glm_gemm_intra_split_kernel<N, WK, F, true>, dim3(m.n_rt), dim3(WK * 32u), 0, a)
                     : run(glm_gemm_intra_split_kernel<N, WK, F, false>, dim3(m.n_rt), dim3(WK * 32u), 0, a);
+            };
+            const auto run_intra_v5 = [&](auto noct_c, auto wk_c, auto f16_c, const GemmArgs& a) {
+                constexpr int NC = decltype(noct_c)::value;
+                constexpr int WK = decltype(wk_c)::value;
+                constexpr bool F = decltype(f16_c)::value;
+                return pdl
+                    ? run(glm_gemm_intra_v5_kernel<NC, WK, F, true>, dim3(m.n_rt), dim3(WK * 32u), 0, a)
+                    : run(glm_gemm_intra_v5_kernel<NC, WK, F, false>, dim3(m.n_rt), dim3(WK * 32u), 0, a);
             };
             const auto disp_wk = [&](auto ntg_c, auto f16_c, const GemmArgs& a) -> cudaError_t {
                 if (wk == 2u) return run_intra(ntg_c, std::integral_constant<int, 2>{}, f16_c, a);
@@ -4449,15 +4506,114 @@ struct Launcher {
                 if (ntg == 6u) return disp_wk(std::integral_constant<int, 6>{}, f16_c, a);
                 return disp_wk(std::integral_constant<int, 8>{}, f16_c, a);
             };
+            const auto disp_intra_v5 = [&](uint32_t n_sub, auto f16_c, const GemmArgs& a) -> cudaError_t {
+                if (n_sub <= 24u) {
+                    return (wk == 6u)
+                        ? run_intra_v5(std::integral_constant<int, 3>{}, std::integral_constant<int, 6>{}, f16_c, a)
+                        : run_intra_v5(std::integral_constant<int, 3>{}, std::integral_constant<int, 4>{}, f16_c, a);
+                }
+                return (wk == 6u)
+                    ? run_intra_v5(std::integral_constant<int, 4>{}, std::integral_constant<int, 6>{}, f16_c, a)
+                    : run_intra_v5(std::integral_constant<int, 4>{}, std::integral_constant<int, 4>{}, f16_c, a);
+            };
             for (uint32_t off = 0u; off < n_tok; off += 64u) {
                 const uint32_t n = n_tok - off < 64u ? n_tok - off : 64u;
                 const GemmArgs a = args(off, n);
-                const uint32_t ntg = n <= 8u ? 1u : (n <= 16u ? 2u : (n <= 32u ? 4u : (n <= 48u ? 6u : 8u)));
                 tag = label;
-                GLM_TRY(m.f16_scales ? disp_intra(ntg, std::true_type{}, a) : disp_intra(ntg, std::false_type{}, a));
+                if (gemm4_v5 && (wk == 4u || wk == 6u) && n >= 17u && n <= 32u) {
+                    GLM_TRY(m.f16_scales ? disp_intra_v5(n, std::true_type{}, a) : disp_intra_v5(n, std::false_type{}, a));
+                } else {
+                    const uint32_t ntg = n <= 8u ? 1u : (n <= 16u ? 2u : (n <= 32u ? 4u : (n <= 48u ? 6u : 8u)));
+                    GLM_TRY(m.f16_scales ? disp_intra(ntg, std::true_type{}, a) : disp_intra(ntg, std::false_type{}, a));
+                }
             }
             tag = nullptr;
             return cudaSuccess;
+        }
+        // Wave 5.4: Full-NOCT single-pass weight-unpack WARPS=16 piped GEMM (NOCT=2|4|6|8, 1-group-ahead
+        // scale prefetch, wide 2/4-barrier coalesced float4 GU epilogue, 170-SM balanced, STACK == 0).
+        // Knobs (defaults match #157 proven winner: GU=1, GU_MIN_N=8, BAL=1, OTHER=0, COALESCE_EPI=1):
+        //   LOOPY_GLIMMER_V5_W16_GU=1|0          (default 1: piped full-NOCT; 0: legacy)
+        //   LOOPY_GLIMMER_V5_W16_GU_MIN_N=8      (default 8: R016..R064; sweep 8|16|32)
+        //   LOOPY_GLIMMER_V5_W16_OTHER=0|1|2     (default 0: legacy; 1: piped; 2: unpiped __ldg-w 168-SM)
+        //   LOOPY_GLIMMER_V5_W16_OTHER_MIN_N=32  (default 32; sweep 16|32)
+        //   LOOPY_GLIMMER_V5_W16_BAL=1|0         (default 1: 170/168-SM balanced; 0: 156/136/104)
+        //   LOOPY_GLIMMER_V5_GU_COALESCE_EPI=1|0 (default 1: wide float4 2/4-bar; 0: 2-bar direct)
+        if (!act16 && !is_dfl && tiled && head_best == nullptr && m.n_rt < 4096u && n_tok <= 64u) {
+            const uint32_t gu_min_n = env_u32("LOOPY_GLIMMER_V5_W16_GU_MIN_N", 8u);
+            const uint32_t oth_min_n = env_u32("LOOPY_GLIMMER_V5_W16_OTHER_MIN_N", 32u);
+            const uint32_t oth_mode = env_u32("LOOPY_GLIMMER_V5_W16_OTHER", 0u);
+            if (!fuse_gu && oth_mode == 2u && n_tok > oth_min_n && n_tok > 16u) {
+                const uint32_t noct = n_tok <= 32u ? 4u : (n_tok <= 48u ? 6u : 8u);
+                const uint32_t smem_u = 2u * GLM_TILED_SLAB(noct);
+                const GemmArgs a = args(0u, n_tok);
+                const bool bal = env_u32("LOOPY_GLIMMER_V5_W16_BAL", 1u) != 0u;
+                const uint32_t min_rb = (m.n_rt + 15u) / 16u;
+                const uint32_t target_rb = (n_sm > 0u) ? (n_sm / m.split) : min_rb;
+                const uint32_t n_rb = (bal && target_rb > 0u && m.n_rt >= target_rb && min_rb <= target_rb) ? target_rb : min_rb;
+                const dim3 ugrid(n_rb, m.split);
+                tag = label;
+                const auto run_unp = [&](auto noct_c, auto f16_c) {
+                    constexpr int NC = decltype(noct_c)::value;
+                    constexpr bool F = decltype(f16_c)::value;
+                    return pdl
+                        ? run(glm_gemm_v5_other_unpiped_kernel<NC, F, true>, ugrid, dim3(512), smem_u, a)
+                        : run(glm_gemm_v5_other_unpiped_kernel<NC, F, false>, ugrid, dim3(512), smem_u, a);
+                };
+                const auto disp_unp = [&](auto f16_c) -> cudaError_t {
+                    if (noct == 4u) return run_unp(std::integral_constant<int, 4>{}, f16_c);
+                    if (noct == 6u) return run_unp(std::integral_constant<int, 6>{}, f16_c);
+                    return run_unp(std::integral_constant<int, 8>{}, f16_c);
+                };
+                return m.f16_scales ? disp_unp(std::true_type{}) : disp_unp(std::false_type{});
+            }
+            const bool use_v5 = !pdl && (fuse_gu
+                ? (m.split == 1u && n_tok > gu_min_n && env_u32("LOOPY_GLIMMER_V5_W16_GU", 1u) != 0u)
+                : (n_tok > oth_min_n && oth_mode == 1u));
+            if (use_v5) {
+                const uint32_t noct = n_tok <= 16u ? 2u : (n_tok <= 32u ? 4u : (n_tok <= 48u ? 6u : 8u));
+                const bool coal_epi = fuse_gu && env_u32("LOOPY_GLIMMER_V5_GU_COALESCE_EPI", 1u) != 0u;
+                const uint32_t smem_v5 = 2u * GLM_TILED_PIPE_SLAB(noct, 16u);
+                if (smem_v5 <= max_smem_optin()) {
+                    const GemmArgs a = args(0u, n_tok);
+                    const bool bal = env_u32("LOOPY_GLIMMER_V5_W16_BAL", 1u) != 0u;
+                    dim3 v5_grid;
+                    if (fuse_gu) {
+                        const uint32_t half_rt = m.n_rt >> 1;
+                        const uint32_t min_ctas = (half_rt + 7u) / 8u;
+                        const uint32_t g_ctas = (bal && n_sm > 0u && half_rt >= n_sm && min_ctas <= n_sm) ? n_sm : min_ctas;
+                        v5_grid = dim3(g_ctas, 1u);
+                    } else {
+                        const uint32_t min_rb = (m.n_rt + 15u) / 16u;
+                        const uint32_t target_rb = (n_sm > 0u) ? (n_sm / m.split) : min_rb;
+                        const uint32_t n_rb = (bal && target_rb > 0u && m.n_rt >= target_rb && min_rb <= target_rb) ? target_rb : min_rb;
+                        v5_grid = dim3(n_rb, m.split);
+                    }
+                    tag = label;
+                    const auto run_v5_w16 = [&](auto noct_c, auto gu_c, auto f16_c, auto coal_c) {
+                        constexpr int NC = decltype(noct_c)::value;
+                        constexpr bool G = decltype(gu_c)::value;
+                        constexpr bool F = decltype(f16_c)::value;
+                        constexpr bool CE = decltype(coal_c)::value;
+                        return run(glm_gemm_v5_w16_kernel<NC, G, F, false, CE>, v5_grid, dim3(512), smem_v5, a);
+                    };
+                    const auto disp_v5_gp = [&](auto noct_c, auto f16_c) -> cudaError_t {
+                        if (fuse_gu) {
+                            return coal_epi
+                                ? run_v5_w16(noct_c, std::true_type{}, f16_c, std::true_type{})
+                                : run_v5_w16(noct_c, std::true_type{}, f16_c, std::false_type{});
+                        }
+                        return run_v5_w16(noct_c, std::false_type{}, f16_c, std::false_type{});
+                    };
+                    const auto disp_v5 = [&](auto f16_c) -> cudaError_t {
+                        if (noct == 2u) return disp_v5_gp(std::integral_constant<int, 2>{}, f16_c);
+                        if (noct == 4u) return disp_v5_gp(std::integral_constant<int, 4>{}, f16_c);
+                        if (noct == 6u) return disp_v5_gp(std::integral_constant<int, 6>{}, f16_c);
+                        return disp_v5_gp(std::integral_constant<int, 8>{}, f16_c);
+                    };
+                    return m.f16_scales ? disp_v5(std::true_type{}) : disp_v5(std::false_type{});
+                }
+            }
         }
         if (!act16 && tiled && n_tok > tiled_min) {
             const GemmArgs a = args(0u, n_tok);
@@ -4646,6 +4802,28 @@ struct Launcher {
             const dim3 block(warps * 32u);
             tag = label;
             if (!act16 && ntg >= 4u && chunks == 1u) {
+                // Wave 5.5: zero-SMEM 3/4-octet single-pass rolling-prefetch upgrade to glm_gemm_kernel<4>
+                // for qkvg/o/down at n=17..32 (LOOPY_GLIMMER_GEMM4_V5=1|0, default 1).
+                if (!is_dfl && head_best == nullptr && n >= 17u && n <= 32u
+                    && (m.rows & 15u) == 0u && (out_seg_stride & 3u) == 0u
+                    && env_u32("LOOPY_GLIMMER_GEMM4_V5", 1u) != 0u) {
+                    const dim3 g4_grid(m.n_rt, m.split);
+                    const dim3 g4_block(32u);
+                    const auto run_g4 = [&](auto noct_c, auto f16_c) {
+                        constexpr int NC = decltype(noct_c)::value;
+                        constexpr bool F = decltype(f16_c)::value;
+                        return pdl
+                            ? run(glm_gemm4_v5_kernel<NC, F, true>, g4_grid, g4_block, 0, a)
+                            : run(glm_gemm4_v5_kernel<NC, F, false>, g4_grid, g4_block, 0, a);
+                    };
+                    const auto disp_g4 = [&](auto f16_c) -> cudaError_t {
+                        return (n <= 24u)
+                            ? run_g4(std::integral_constant<int, 3>{}, f16_c)
+                            : run_g4(std::integral_constant<int, 4>{}, f16_c);
+                    };
+                    GLM_TRY(m.f16_scales ? disp_g4(std::true_type{}) : disp_g4(std::false_type{}));
+                    continue;
+                }
                 const uint32_t wn = (warps == 2u) ? 2u : 1u;
                 a.upc = wn;
                 const dim3 ngrid((units + wn - 1u) / wn);
@@ -4727,6 +4905,8 @@ struct Launcher {
     }
 };
 
+#include "glimmer_attn_fd.cuh"
+
 // Attention slices of every (KV head, token group): LOOPY_GLIMMER_ATTN_SLICES, 1 to 16.
 uint32_t attn_slices() {
     static const uint32_t n = [] {
@@ -4764,14 +4944,21 @@ uint32_t target_attn_prec(bool act16) {
 }
 
 uint32_t clamp_slices(int x) {
-    return static_cast<uint32_t>(x < 1 ? 1 : (x > 16 ? 16 : x));
+    return static_cast<uint32_t>(x < 1 ? 1 : (x > 32 ? 32 : x));
 }
 
 // Target attention slice policy: uniform across T001..R064 per layer (bit-exact verify parity).
-// Defaults to 2 slices on both SWA and global layers (optimal at real ctx=512..2870);
-// LOOPY_GLIMMER_ATTN_GLOBAL_SLICES independently overrides global (!swa) layers (e.g. 2 or 4).
+// Supports independent LOOPY_GLIMMER_ATTN_SWA_SLICES and LOOPY_GLIMMER_ATTN_GLOBAL_SLICES
+// overrides (1..32), plus opt-in device-side n_ctx-adaptive slicing via
+// LOOPY_GLIMMER_ATTN_ADAPTIVE_SLICE (0=off, 1=Global 2->4, 2=SWA+Global 2->4 at ADAPT_TILES).
 uint32_t target_attn_slices(bool act16, bool swa) {
-    if (!swa && !act16 && env_u32("LOOPY_GLIMMER_F16_SCALES", 1u) != 0u) {
+    (void)act16;
+    if (swa) {
+        const char* sv = std::getenv("LOOPY_GLIMMER_ATTN_SWA_SLICES");
+        if (sv != nullptr && sv[0] != '\0') {
+            return clamp_slices(atoi(sv));
+        }
+    } else {
         const char* gv = std::getenv("LOOPY_GLIMMER_ATTN_GLOBAL_SLICES");
         if (gv != nullptr && gv[0] != '\0') {
             return clamp_slices(atoi(gv));
@@ -4780,6 +4967,10 @@ uint32_t target_attn_slices(bool act16, bool swa) {
     const char* v = std::getenv("LOOPY_GLIMMER_ATTN_SLICES");
     if (v != nullptr && v[0] != '\0') {
         return clamp_slices(atoi(v));
+    }
+    const uint32_t adapt = target_attn_adaptive_mode();
+    if ((!swa && adapt >= 1u) || (swa && adapt >= 2u)) {
+        return 4u;
     }
     return attn_slices();
 }
@@ -5176,6 +5367,11 @@ cudaError_t record_forward(Ctx* c, uint32_t n, uint32_t head_mode, bool tree = f
         const Mat gu = pass_matrix(l.gu, prefill_n, n, "LOOPY_GLIMMER_SPLIT_GU");
         const Mat down = pass_matrix(l.down, prefill_n, n, "LOOPY_GLIMMER_SPLIT_DOWN");
         const uint32_t layer_slices = target_attn_slices(a16, l.swa);
+        const uint32_t layer_prec = target_attn_prec(a16);
+        const bool use_fd = layer_slices >= 2u && target_attn_fd_enabled()
+            && (d.head_dim == 128u || layer_prec <= 1u)
+            && !(prefill && !tree && d.head_dim == 128u && d.n_heads == 16u * d.n_kv_heads
+                 && n >= 32u && env_u32("LOOPY_GLIMMER_PF_ATTN", 0u));
         const bool fuse_attn_quant = !a16 && layer_slices == 1u && c->act.amax_u32 != nullptr;
         v.gamma = l.attn_norm;
         v.amax_reset = fuse_attn_quant ? c->act.amax_u32 : nullptr;
@@ -5218,6 +5414,8 @@ cudaError_t record_forward(Ctx* c, uint32_t n, uint32_t head_mode, bool tree = f
         at.prefill = prefill;
         if (fuse_kv) {
             at.append = kv;
+        } else if (use_fd) {
+            GLM_TRY(launch_kv_v5(ln, kv, n));
         } else {
             ln.tag = "kv";
             GLM_TRY(ln.run(glm_kv_kernel, dim3(d.n_kv_heads, n), dim3(32), 0, kv));
@@ -5249,7 +5447,15 @@ cudaError_t record_forward(Ctx* c, uint32_t n, uint32_t head_mode, bool tree = f
             at.node_v = l.node_v;
         }
         VecArgs vq = vec_base(c, c->act, q_dim, a16);
-        GLM_TRY(launch_attn(ln, l.swa ? "attn_local" : "attn_global", at, 1u, c->attn_out, q_dim + 2u * kv_dim, &vq));
+        if (use_fd) {
+            at.tpc = 1u;
+            at.prec = layer_prec;
+            at.fast = (layer_prec == 1u);
+            at.n_slice = layer_slices;
+            GLM_TRY(launch_attn_v5(ln, l.swa ? "attn_local" : "attn_global", at, c->attn_out, q_dim + 2u * kv_dim, &vq));
+        } else {
+            GLM_TRY(launch_attn(ln, l.swa ? "attn_local" : "attn_global", at, 1u, c->attn_out, q_dim + 2u * kv_dim, &vq));
+        }
 
         // Gated attention output -> codes -> attn_output.
         if (fuse_attn_quant) {
@@ -5282,16 +5488,19 @@ cudaError_t record_forward(Ctx* c, uint32_t n, uint32_t head_mode, bool tree = f
         const bool fuse_gu = !ln.fp_weights && !a16 && gu.split == 1u && c->act.amax_u32 != nullptr && n <= fuse_gu_max
             && ((n <= 64u && n <= tiled_min_gu && env_u32("LOOPY_GLIMMER_FUSE_GU_SMALL", 1u))
                 || (ln.tiled && n > tiled_min_gu && env_u32("LOOPY_GLIMMER_FUSE_GU", 1u)));
+        const bool ygu_bf16 = fuse_gu && !ln.is_dfl && n <= 64u
+            && env_u32("LOOPY_GLIMMER_INTRA_SPLIT_GU", 0u) != 2u
+            && env_u32("LOOPY_GLIMMER_YGU_BF16", 0u) != 0u;
         vf.amax_reset = fuse_gu ? c->act.amax_u32 : nullptr;
         ln.tag = "vec_ffn_in";
         GLM_TRY(ln.vec(vf, n));
         ln.tag = "gemm_gu";
-        GLM_TRY(ln.gemm(gu, c->act, 0, n, c->y_gu, ns * l.gu.rows, fuse_gu));
+        GLM_TRY(ln.gemm(gu, c->act, 0, n, c->y_gu, ns * l.gu.rows, fuse_gu, nullptr, ygu_bf16));
 
         if (fuse_gu) {
             QuantDirectArgs qa = {
                 c->y_gu, c->act.amax_u32, c->act.codes, c->act.scale, c->act.gsum,
-                d.ff, c->act.code_stride, c->act.gsum_stride
+                d.ff, c->act.code_stride, c->act.gsum_stride, ygu_bf16 ? 1u : 0u
             };
             ln.tag = "quant_gu";
             GLM_TRY(ln.quant_direct(qa, n));
@@ -5427,7 +5636,7 @@ struct DflPinnedHost {
     uint32_t pos0;
     uint32_t n_tok;
     uint32_t tok[GLM_MAX_BLOCK];
-    uint32_t inj_pos[2];
+    uint32_t inj_pos[4][2];
     DflDevOut out;
 };
 
@@ -5451,6 +5660,8 @@ struct DflLayer {
     DflQ3Mat o_q3;
     DflQ3Mat gu_q3;
     DflQ3Mat down_q3;
+    DflQ2Mat gu_q2;
+    DflQ2Mat down_q2;
     __half* ctx_k = nullptr;
     __half* ctx_v = nullptr;
 };
@@ -5465,6 +5676,7 @@ struct Dfl {
     bool conv_fp8 = false;
     bool conv_i8 = false;
     bool ffn_q3 = false;
+    bool ffn_q2 = false;
     bool attn_q3 = false;
     std::vector<DflLayer> layers;
     Mat shortlist;
@@ -5490,6 +5702,7 @@ struct Dfl {
     cudaEvent_t sel_join_ev = nullptr;
     GlmStep* inj_step = nullptr;
     uint32_t inj_host_pos[2] = {};
+    uint32_t inj_ring = 0;
     ActBufs inj_act;
     Mat fc, kv_all;
     float* enc_norm = nullptr;
@@ -5601,10 +5814,25 @@ cudaError_t dfl_run_vec(
         if (ln.tag == nullptr) ln.tag = "vec";
         DflVecConvArgs ca = {a, h_bf16, h_fp8, h_fp8_sc};
         const dim3 blk((a.k / 256u) * 32u);
-        if (has_gamma && has_codes) return ln.run(glm_dfl_vec_conv_reg_kernel<true, true>, dim3(nb), blk, 0, ca);
-        if (has_gamma) return ln.run(glm_dfl_vec_conv_reg_kernel<true, false>, dim3(nb), blk, 0, ca);
-        if (has_codes) return ln.run(glm_dfl_vec_conv_reg_kernel<false, true>, dim3(nb), blk, 0, ca);
-        return ln.run(glm_dfl_vec_conv_reg_kernel<false, false>, dim3(nb), blk, 0, ca);
+        const bool vec_fast = env_u32("LOOPY_GLIMMER_DFL_VEC_FAST", 1u) != 0u;
+        const uint32_t rs = vec_fast ? a.raw_seg : 0u;
+        if (has_gamma && has_codes) {
+            if (rs == 3u) return ln.run(glm_dfl_vec_conv_reg_kernel<true, true, 3>, dim3(nb), blk, 0, ca);
+            if (rs == 2u) return ln.run(glm_dfl_vec_conv_reg_kernel<true, true, 2>, dim3(nb), blk, 0, ca);
+            if (rs == 1u) return ln.run(glm_dfl_vec_conv_reg_kernel<true, true, 1>, dim3(nb), blk, 0, ca);
+            return ln.run(glm_dfl_vec_conv_reg_kernel<true, true, 0>, dim3(nb), blk, 0, ca);
+        }
+        if (has_gamma) {
+            if (rs == 3u) return ln.run(glm_dfl_vec_conv_reg_kernel<true, false, 3>, dim3(nb), blk, 0, ca);
+            if (rs == 2u) return ln.run(glm_dfl_vec_conv_reg_kernel<true, false, 2>, dim3(nb), blk, 0, ca);
+            if (rs == 1u) return ln.run(glm_dfl_vec_conv_reg_kernel<true, false, 1>, dim3(nb), blk, 0, ca);
+            return ln.run(glm_dfl_vec_conv_reg_kernel<true, false, 0>, dim3(nb), blk, 0, ca);
+        }
+        if (has_codes) {
+            if (rs == 1u) return ln.run(glm_dfl_vec_conv_reg_kernel<false, true, 1>, dim3(nb), blk, 0, ca);
+            return ln.run(glm_dfl_vec_conv_reg_kernel<false, true, 0>, dim3(nb), blk, 0, ca);
+        }
+        return ln.run(glm_dfl_vec_conv_reg_kernel<false, false, 0>, dim3(nb), blk, 0, ca);
     }
     return ln.vec(a, nb);
 }
@@ -5652,15 +5880,26 @@ cudaError_t dfl_run_gemv(
             f->act.code_stride
         };
         const dim3 grid(fp8m.n_rt, split);
+        const bool fp8_pair = env_u32("LOOPY_GLIMMER_DFL_FP8_PAIR", 0u) != 0u;
         if (fp8_warps == 1u) {
             return n_tok <= 8u
                 ? ln.run(glm_dfl_gemv_fp8_kernel<1, 1>, grid, dim3(32), 0, fa)
                 : ln.run(glm_dfl_gemv_fp8_kernel<2, 1>, grid, dim3(32), 0, fa);
         }
         if (fp8_warps == 8u) {
+            if (fp8_pair) {
+                return n_tok <= 8u
+                    ? ln.run(glm_dfl_gemv_fp8_pair_kernel<1, 8>, grid, dim3(256), 0, fa)
+                    : ln.run(glm_dfl_gemv_fp8_pair_kernel<2, 8>, grid, dim3(256), 0, fa);
+            }
             return n_tok <= 8u
                 ? ln.run(glm_dfl_gemv_fp8_kernel<1, 8>, grid, dim3(256), 0, fa)
                 : ln.run(glm_dfl_gemv_fp8_kernel<2, 8>, grid, dim3(256), 0, fa);
+        }
+        if (fp8_pair) {
+            return n_tok <= 8u
+                ? ln.run(glm_dfl_gemv_fp8_pair_kernel<1, 4>, grid, dim3(128), 0, fa)
+                : ln.run(glm_dfl_gemv_fp8_pair_kernel<2, 4>, grid, dim3(128), 0, fa);
         }
         return n_tok <= 8u
             ? ln.run(glm_dfl_gemv_fp8_kernel<1, 4>, grid, dim3(128), 0, fa)
@@ -5725,18 +5964,142 @@ cudaError_t dfl_run_gemm_q3(
     a.gsum_stride = b.gsum_stride;
     a.out_stride = m.rows;
     a.tcc = 1u;
+    const bool use_pipe = nb <= 16u && m.n_groups > 0u && env_u32("LOOPY_GLIMMER_DFL_Q3_PIPE", 1u) != 0u;
+    if (use_pipe) {
+        const uint32_t stages = env_u32("LOOPY_GLIMMER_DFL_Q3_PIPE_STAGES", 3u) == 2u ? 2u : 3u;
+        const uint32_t ntg = nb <= 8u ? 1u : 2u;
+        if (fuse_gu && m.split == 1u) {
+            const uint32_t gu_env = env_u32("LOOPY_GLIMMER_DFL_Q3_GU_WARPS", 12u);
+            const uint32_t gu_w = (gu_env == 6u || gu_env == 8u) ? gu_env : 12u;
+            const uint32_t pairs_per_cta = gu_w >> 1;
+            const dim3 grid(((m.n_rt >> 1) + pairs_per_cta - 1u) / pairs_per_cta);
+            const size_t smem = static_cast<size_t>(stages) * dfl_q3_pipe_slab(ntg, gu_w);
+            if (gu_w == 6u) {
+                return nb <= 8u
+                    ? ln.run(glm_dfl_gemm_q3_pipe_kernel<1, 6, true, 3>, grid, dim3(192), static_cast<size_t>(3u) * dfl_q3_pipe_slab(1u, 6u), a)
+                    : ln.run(glm_dfl_gemm_q3_pipe_kernel<2, 6, true, 3>, grid, dim3(192), static_cast<size_t>(3u) * dfl_q3_pipe_slab(2u, 6u), a);
+            }
+            if (gu_w == 8u) {
+                return nb <= 8u
+                    ? ln.run(glm_dfl_gemm_q3_pipe_kernel<1, 8, true, 2>, grid, dim3(256), static_cast<size_t>(2u) * dfl_q3_pipe_slab(1u, 8u), a)
+                    : ln.run(glm_dfl_gemm_q3_pipe_kernel<2, 8, true, 2>, grid, dim3(256), static_cast<size_t>(2u) * dfl_q3_pipe_slab(2u, 8u), a);
+            }
+            if (stages == 2u) {
+                return nb <= 8u
+                    ? ln.run(glm_dfl_gemm_q3_pipe_kernel<1, 12, true, 2>, grid, dim3(384), smem, a)
+                    : ln.run(glm_dfl_gemm_q3_pipe_kernel<2, 12, true, 2>, grid, dim3(384), smem, a);
+            }
+            return nb <= 8u
+                ? ln.run(glm_dfl_gemm_q3_pipe_kernel<1, 12, true, 3>, grid, dim3(384), smem, a)
+                : ln.run(glm_dfl_gemm_q3_pipe_kernel<2, 12, true, 3>, grid, dim3(384), smem, a);
+        }
+        const uint32_t ow_env = env_u32("LOOPY_GLIMMER_DFL_Q3_OTHER_WARPS", 0u);
+        const uint32_t ow = (ow_env == 4u || ow_env == 6u || ow_env == 8u)
+            ? ow_env
+            : (m.n_rt * m.split <= 1020u ? 6u : 8u);
+        const uint32_t n_rb = (m.n_rt + ow - 1u) / ow;
+        const dim3 grid(n_rb * m.split);
+        const size_t smem = static_cast<size_t>(stages) * dfl_q3_pipe_slab(ntg, ow);
+        if (ow == 4u) {
+            return nb <= 8u
+                ? ln.run(glm_dfl_gemm_q3_pipe_kernel<1, 4, false, 3>, grid, dim3(128), static_cast<size_t>(3u) * dfl_q3_pipe_slab(1u, 4u), a)
+                : ln.run(glm_dfl_gemm_q3_pipe_kernel<2, 4, false, 3>, grid, dim3(128), static_cast<size_t>(3u) * dfl_q3_pipe_slab(2u, 4u), a);
+        }
+        if (ow == 6u) {
+            if (stages == 2u) {
+                return nb <= 8u
+                    ? ln.run(glm_dfl_gemm_q3_pipe_kernel<1, 6, false, 2>, grid, dim3(192), smem, a)
+                    : ln.run(glm_dfl_gemm_q3_pipe_kernel<2, 6, false, 2>, grid, dim3(192), smem, a);
+            }
+            return nb <= 8u
+                ? ln.run(glm_dfl_gemm_q3_pipe_kernel<1, 6, false, 3>, grid, dim3(192), smem, a)
+                : ln.run(glm_dfl_gemm_q3_pipe_kernel<2, 6, false, 3>, grid, dim3(192), smem, a);
+        }
+        if (stages == 2u) {
+            return nb <= 8u
+                ? ln.run(glm_dfl_gemm_q3_pipe_kernel<1, 8, false, 2>, grid, dim3(256), smem, a)
+                : ln.run(glm_dfl_gemm_q3_pipe_kernel<2, 8, false, 2>, grid, dim3(256), smem, a);
+        }
+        return nb <= 8u
+            ? ln.run(glm_dfl_gemm_q3_pipe_kernel<1, 8, false, 3>, grid, dim3(256), smem, a)
+            : ln.run(glm_dfl_gemm_q3_pipe_kernel<2, 8, false, 3>, grid, dim3(256), smem, a);
+    }
+    const bool wide_w = env_u32("LOOPY_GLIMMER_DFL_Q_WARPS", 0u) != 0u;
     if (fuse_gu && m.split == 1u) {
+        if (wide_w) {
+            a.upc = 8u;
+            const dim3 grid(((m.n_rt / 2u) + 3u) / 4u);
+            return nb <= 8u
+                ? ln.run(glm_dfl_gemm_q3_kernel<1, 8, true>, grid, dim3(256), 0, a)
+                : ln.run(glm_dfl_gemm_q3_kernel<2, 8, true>, grid, dim3(256), 0, a);
+        }
         a.upc = 2u;
         const dim3 grid(m.n_rt / 2u);
         return nb <= 8u
             ? ln.run(glm_dfl_gemm_q3_kernel<1, 2, true>, grid, dim3(64), 0, a)
             : ln.run(glm_dfl_gemm_q3_kernel<2, 2, true>, grid, dim3(64), 0, a);
     }
+    if (wide_w) {
+        a.upc = 4u;
+        const dim3 grid((m.n_rt * m.split + 3u) / 4u);
+        return nb <= 8u
+            ? ln.run(glm_dfl_gemm_q3_kernel<1, 4, false>, grid, dim3(128), 0, a)
+            : ln.run(glm_dfl_gemm_q3_kernel<2, 4, false>, grid, dim3(128), 0, a);
+    }
     a.upc = 1u;
     const dim3 grid(m.n_rt * m.split);
     return nb <= 8u
         ? ln.run(glm_dfl_gemm_q3_kernel<1, 1, false>, grid, dim3(32), 0, a)
         : ln.run(glm_dfl_gemm_q3_kernel<2, 1, false>, grid, dim3(32), 0, a);
+}
+
+cudaError_t dfl_run_gemm_q2(
+    const Launcher& ln, const DflQ2Mat& m, const ActBufs& b, uint32_t nb,
+    float* out, uint64_t out_seg_stride, bool fuse_gu
+) {
+    GemmArgs a = {};
+    a.tiles = m.tiles;
+    a.codes = b.codes;
+    a.scale = b.scale;
+    a.gsum = b.gsum;
+    a.out = out;
+    a.amax = (fuse_gu && b.amax_u32 != nullptr) ? b.amax_u32 : nullptr;
+    a.out_seg_stride = out_seg_stride;
+    a.n_rt = m.n_rt;
+    a.n_groups = m.n_groups;
+    a.k_split = m.split;
+    a.n_tok = nb;
+    a.code_stride = b.code_stride;
+    a.gsum_stride = b.gsum_stride;
+    a.out_stride = m.rows;
+    a.tcc = 1u;
+    const bool wide_w = env_u32("LOOPY_GLIMMER_DFL_Q_WARPS", 0u) != 0u;
+    if (fuse_gu && m.split == 1u) {
+        if (wide_w) {
+            a.upc = 8u;
+            const dim3 grid(((m.n_rt / 2u) + 3u) / 4u);
+            return nb <= 8u
+                ? ln.run(glm_dfl_gemm_q2_kernel<1, 8, true>, grid, dim3(256), 0, a)
+                : ln.run(glm_dfl_gemm_q2_kernel<2, 8, true>, grid, dim3(256), 0, a);
+        }
+        a.upc = 2u;
+        const dim3 grid(m.n_rt / 2u);
+        return nb <= 8u
+            ? ln.run(glm_dfl_gemm_q2_kernel<1, 2, true>, grid, dim3(64), 0, a)
+            : ln.run(glm_dfl_gemm_q2_kernel<2, 2, true>, grid, dim3(64), 0, a);
+    }
+    if (wide_w) {
+        a.upc = 4u;
+        const dim3 grid((m.n_rt * m.split + 3u) / 4u);
+        return nb <= 8u
+            ? ln.run(glm_dfl_gemm_q2_kernel<1, 4, false>, grid, dim3(128), 0, a)
+            : ln.run(glm_dfl_gemm_q2_kernel<2, 4, false>, grid, dim3(128), 0, a);
+    }
+    a.upc = 1u;
+    const dim3 grid(m.n_rt * m.split);
+    return nb <= 8u
+        ? ln.run(glm_dfl_gemm_q2_kernel<1, 1, false>, grid, dim3(32), 0, a)
+        : ln.run(glm_dfl_gemm_q2_kernel<2, 1, false>, grid, dim3(32), 0, a);
 }
 
 KvArgs dfl_kv(const Dfl* f, const DflLayer& l, const float* y, const Mat& m, uint32_t k_off, uint32_t v_off) {
@@ -5842,9 +6205,23 @@ cudaError_t record_inject(Dfl* f, uint32_t n) {
     const uint64_t ns = n;
     const uint32_t fc_in = d.n_taps * d.d;
 
-    VecArgs v = vec(fc_in);
-    v.res = f->target->taps;
-    GLM_TRY(ln.vec(v, n));
+    if (!ln.act16 && (fc_in % 256u == 0u) && env_u32("LOOPY_GLIMMER_DFL_QUANT_TAPS", 1u) != 0u) {
+        DflQuantTapsArgs qt = {
+            f->target->taps,
+            f->inj_act.codes,
+            f->inj_act.scale,
+            f->inj_act.gsum,
+            fc_in,
+            f->act.code_stride,
+            f->act.gsum_stride
+        };
+        ln.tag = "vec";
+        GLM_TRY(ln.run(glm_dfl_quant_taps_kernel, dim3(n), dim3(512), 0, qt));
+    } else {
+        VecArgs v = vec(fc_in);
+        v.res = f->target->taps;
+        GLM_TRY(ln.vec(v, n));
+    }
 
     // Once vec(fc_in) finishes reading target->taps into inj_act, the next target forward pass
     // (e.g. on a lookup-skip step) can overwrite target->taps without blocking on fc + kv_all.
@@ -5896,7 +6273,7 @@ cudaError_t record_inject(Dfl* f, uint32_t n) {
 
 // One draft pass over a block of `nb` tokens, up to the selector scores.
 // phase: 0 = full pass, 1 = embed..L0 qkv, 2 = L0 attn..L1 qkv, 3 = L1 attn..end, 4 = L0 attn..end (1L).
-cudaError_t record_draft(Dfl* f, uint32_t nb, int phase, bool attn_2slice = false) {
+cudaError_t record_draft(Dfl* f, uint32_t nb, int phase, uint32_t attn_n_slice = 1u) {
     const GlmDflDesc& d = f->d;
     const Launcher& ln = f->ln;
     snprintf(ln.pass, sizeof(ln.pass), "D%03u", nb);
@@ -5924,10 +6301,10 @@ cudaError_t record_draft(Dfl* f, uint32_t nb, int phase, bool attn_2slice = fals
     const uint32_t gemv_split = std::max(1u, std::min(max_split, raw_gemv_split));
     const bool dfl_fuse_attn = !f->d.act16 && f->act.amax_u32 != nullptr && env_u32("LOOPY_GLIMMER_DFL_FUSE_ATTN", 0u) != 0u;
     const bool dfl_fuse_gu = !f->d.act16 && f->act.amax_u32 != nullptr && env_u32("LOOPY_GLIMMER_DFL_FUSE_GU", 1u) != 0u;
-    const bool dfl_fast_attn = env_u32("LOOPY_GLIMMER_DFL_FAST_ATTN", 0u) != 0u;
+    const bool dfl_fast_attn = env_u32("LOOPY_GLIMMER_DFL_FAST_ATTN", 1u) != 0u;
     const bool use_dfl_attn = dfl_fast_attn && (d.head_dim == 64u || d.head_dim == 128u);
     const bool fuse_dfl_attn_quant = use_dfl_attn && !f->d.act16 && f->act.amax_u32 != nullptr
-        && env_u32("LOOPY_GLIMMER_DFL_ATTN_FUSE_QUANT", 0u) != 0u;
+        && env_u32("LOOPY_GLIMMER_DFL_ATTN_FUSE_QUANT", 1u) != 0u;
 
     if (phase == 0 || phase == 1) {
         if (d.d <= 8192u && d.d % 256u == 0u && d.d <= f->smem_max) {
@@ -6030,7 +6407,17 @@ cudaError_t record_draft(Dfl* f, uint32_t nb, int phase, bool attn_2slice = fals
             da.eps = d.eps;
             da.kq_scale = 1.0f / sqrtf(static_cast<float>(d.head_dim));
             ln.tag = "attn";
-            if (attn_2slice) {
+            if (attn_n_slice >= 4u) {
+                const dim3 grid(d.n_kv_heads, n_tg, 4u);
+                if (d.head_dim == 64u) GLM_TRY(ln.run(glm_dfl_attn_kernel<64, 4>, grid, dim3(256), 0, da));
+                else GLM_TRY(ln.run(glm_dfl_attn_kernel<128, 4>, grid, dim3(256), 0, da));
+                DflAttnMergeArgs mg = {
+                    f->attn_part, f->attn_out, fuse_dfl_attn_quant ? f->act.amax_u32 : nullptr,
+                    nb, d.n_heads, d.n_kv_heads, d.head_dim, tpc, 4u
+                };
+                ln.tag = "attn_merge";
+                GLM_TRY(ln.run(glm_dfl_attn_merge_kernel<4>, dim3(d.n_kv_heads, n_tg), dim3(256), 0, mg));
+            } else if (attn_n_slice >= 2u) {
                 const dim3 grid(d.n_kv_heads, n_tg, 2u);
                 if (d.head_dim == 64u) GLM_TRY(ln.run(glm_dfl_attn_kernel<64, 2>, grid, dim3(256), 0, da));
                 else GLM_TRY(ln.run(glm_dfl_attn_kernel<128, 2>, grid, dim3(256), 0, da));
@@ -6039,7 +6426,7 @@ cudaError_t record_draft(Dfl* f, uint32_t nb, int phase, bool attn_2slice = fals
                     nb, d.n_heads, d.n_kv_heads, d.head_dim, tpc, 2u
                 };
                 ln.tag = "attn_merge";
-                GLM_TRY(ln.run(glm_dfl_attn_merge_kernel, dim3(d.n_kv_heads, n_tg), dim3(256), 0, mg));
+                GLM_TRY(ln.run(glm_dfl_attn_merge_kernel<2>, dim3(d.n_kv_heads, n_tg), dim3(256), 0, mg));
             } else {
                 const dim3 grid(d.n_kv_heads, n_tg, 1u);
                 if (d.head_dim == 64u) GLM_TRY(ln.run(glm_dfl_attn_kernel<64, 1>, grid, dim3(256), 0, da));
@@ -6051,7 +6438,9 @@ cudaError_t record_draft(Dfl* f, uint32_t nb, int phase, bool attn_2slice = fals
                     q_dim, f->act.code_stride, f->act.gsum_stride
                 };
                 ln.tag = "quant_attn";
-                GLM_TRY(ln.run(glm_quant_direct_kernel, dim3((q_dim / 256u + 7u) / 8u, nb), dim3(256), 0, qa));
+                GLM_TRY(ln.pdl
+                    ? ln.run(glm_quant_direct_pdl_kernel, dim3((q_dim / 256u + 7u) / 8u, nb), dim3(256), 0, qa)
+                    : ln.run(glm_quant_direct_kernel, dim3((q_dim / 256u + 7u) / 8u, nb), dim3(256), 0, qa));
             } else {
                 VecArgs vq = dfl_vec(f, q_dim);
                 vq.res = f->attn_out;
@@ -6142,7 +6531,9 @@ cudaError_t record_draft(Dfl* f, uint32_t nb, int phase, bool attn_2slice = fals
         fi.amax_reset = fuse_this_gu ? f->act.amax_u32 : nullptr;
         GLM_TRY(dfl_run_vec(ln, f, fi, nb));
         ln.tag = "gemm_gu";
-        if (f->ffn_q3 && l.gu_q3.tiles != nullptr) {
+        if (f->ffn_q2 && l.gu_q2.tiles != nullptr) {
+            GLM_TRY(dfl_run_gemm_q2(ln, l.gu_q2, f->act, nb, f->y_gu, mt * l.gu.rows, fuse_this_gu));
+        } else if (f->ffn_q3 && l.gu_q3.tiles != nullptr) {
             GLM_TRY(dfl_run_gemm_q3(ln, l.gu_q3, f->act, nb, f->y_gu, mt * l.gu.rows, fuse_this_gu));
         } else {
             GLM_TRY(ln.gemm(l.gu, f->act, 0, nb, f->y_gu, mt * l.gu.rows, fuse_this_gu));
@@ -6154,7 +6545,9 @@ cudaError_t record_draft(Dfl* f, uint32_t nb, int phase, bool attn_2slice = fals
                 d.ff, f->act.code_stride, f->act.gsum_stride
             };
             ln.tag = "quant_gu";
-            GLM_TRY(ln.run(glm_quant_direct_kernel, dim3((d.ff / 256u + 7u) / 8u, nb), dim3(256), 0, qa));
+            GLM_TRY(ln.pdl
+                ? ln.run(glm_quant_direct_pdl_kernel, dim3((d.ff / 256u + 7u) / 8u, nb), dim3(256), 0, qa)
+                : ln.run(glm_quant_direct_kernel, dim3((d.ff / 256u + 7u) / 8u, nb), dim3(256), 0, qa));
         } else {
             VecArgs vs = dfl_vec(f, d.ff);
             vs.mode = 1;
@@ -6165,7 +6558,9 @@ cudaError_t record_draft(Dfl* f, uint32_t nb, int phase, bool attn_2slice = fals
             GLM_TRY(ln.vec(vs, nb));
         }
         ln.tag = "gemm_down";
-        if (f->ffn_q3 && l.down_q3.tiles != nullptr) {
+        if (f->ffn_q2 && l.down_q2.tiles != nullptr) {
+            GLM_TRY(dfl_run_gemm_q2(ln, l.down_q2, f->act, nb, f->y_dn, mt * l.down.rows, false));
+        } else if (f->ffn_q3 && l.down_q3.tiles != nullptr) {
             GLM_TRY(dfl_run_gemm_q3(ln, l.down_q3, f->act, nb, f->y_dn, mt * l.down.rows, false));
         } else {
             GLM_TRY(ln.gemm(l.down, f->act, 0, nb, f->y_dn, mt * l.down.rows));
@@ -6182,7 +6577,7 @@ cudaError_t record_draft(Dfl* f, uint32_t nb, int phase, bool attn_2slice = fals
         dfl_conv(f, fo, f->dyn_f, l.ffn_conv_base, 1);
         fo.conv_dyn_seg = gemv_split;
         fo.conv_dyn_seg_stride = dyn_seg_stride;
-        fo.x_out = f->x;
+        fo.x_out = last ? nullptr : f->x;
         if (last) {
             fo.gamma = f->out_norm;
             fo.h_out = f->hidden;
@@ -6219,7 +6614,14 @@ cudaError_t record_draft(Dfl* f, uint32_t nb, int phase, bool attn_2slice = fals
 
     if (f->head_2stage) {
         const uint32_t n_groups = f->shortlist.n_groups;
-        const uint32_t n_rt = f->shortlist.n_rt;
+        const uint32_t full_vocab = f->target->d.vocab;
+        // Opt-in BPE-frequency prefix vocab shortlist for drafter head_1b + topm only
+        // (target ALWAYS verifies full vocab 100% losslessly; zero token remap needed!).
+        const uint32_t vlim_env = env_u32("LOOPY_GLIMMER_DFL_VOCAB_LIMIT", 0u);
+        const uint32_t dfl_vocab = (vlim_env >= 1024u && vlim_env < full_vocab)
+            ? (vlim_env & ~15u)
+            : full_vocab;
+        const uint32_t n_rt = (dfl_vocab < full_vocab) ? (dfl_vocab / 16u) : f->shortlist.n_rt;
         const bool pruned = f->head_keep_grps > 0u && f->head_keep_grps < n_groups && f->head_1b_pruned != nullptr;
         const uint32_t hw = f->head_warps;
         const dim3 hgrid((n_rt + hw - 1u) / hw);
@@ -6232,7 +6634,7 @@ cudaError_t record_draft(Dfl* f, uint32_t nb, int phase, bool attn_2slice = fals
                 f->act.codes + f->act.code_stride,
                 f->head_coarse,
                 n_rt,
-                f->target->d.vocab,
+                dfl_vocab,
                 f->head_keep_grps,
                 ns,
                 f->act.code_stride
@@ -6249,7 +6651,7 @@ cudaError_t record_draft(Dfl* f, uint32_t nb, int phase, bool attn_2slice = fals
                 f->act.codes + f->act.code_stride,
                 f->head_coarse,
                 n_rt,
-                f->target->d.vocab,
+                dfl_vocab,
                 n_groups,
                 ns,
                 f->act.code_stride
@@ -6279,9 +6681,16 @@ cudaError_t record_draft(Dfl* f, uint32_t nb, int phase, bool attn_2slice = fals
                 }
             }
         }
-        CoarseTopmArgs tm = {f->head_coarse, f->head_cands, f->target->d.vocab, f->head_m};
+        const uint32_t topm_fast_def = env_u32("LOOPY_GLIMMER_DFL_TOPM_FAST", 1u);
+        const bool topm_exact = env_u32("LOOPY_GLIMMER_DFL_TOPM_EXACT", topm_fast_def) != 0u;
+        const bool refine_fast = env_u32("LOOPY_GLIMMER_DFL_HEAD_REFINE_FAST", topm_fast_def) != 0u;
+        CoarseTopmArgs tm = {f->head_coarse, f->head_cands, dfl_vocab, f->head_m};
         ln.tag = "head_topm";
-        GLM_TRY(ln.run(glm_coarse_topm_kernel, dim3(ns), dim3(1024), 0, tm));
+        if (topm_exact) {
+            GLM_TRY(ln.run(glm_dfl_topm_exact_kernel, dim3(ns), dim3(1024), 0, tm));
+        } else {
+            GLM_TRY(ln.run(glm_coarse_topm_kernel, dim3(ns), dim3(1024), 0, tm));
+        }
         HeadRefineArgs rf = {
             f->head_row_q,
             f->head_row_sc,
@@ -6296,7 +6705,11 @@ cudaError_t record_draft(Dfl* f, uint32_t nb, int phase, bool attn_2slice = fals
             f->act.gsum_stride
         };
         ln.tag = "head_refine";
-        GLM_TRY(ln.run(glm_head_refine_kernel, dim3((f->head_m + 3u) / 4u, ns), dim3(128), 0, rf));
+        if (refine_fast) {
+            GLM_TRY(ln.run(glm_dfl_head_refine_fast_kernel, dim3((f->head_m + 3u) / 4u, ns), dim3(128), 0, rf));
+        } else {
+            GLM_TRY(ln.run(glm_head_refine_kernel, dim3((f->head_m + 3u) / 4u, ns), dim3(128), 0, rf));
+        }
         DflTopkIndexedArgs tki = {
             f->head_refine,
             f->head_cands,
@@ -6310,7 +6723,11 @@ cudaError_t record_draft(Dfl* f, uint32_t nb, int phase, bool attn_2slice = fals
             d.softcap
         };
         ln.tag = "head_topk";
-        GLM_TRY(ln.run(glm_dfl_topk_indexed_kernel, dim3(ns), dim3(256), 0, tki));
+        if (refine_fast && f->head_m <= 512u) {
+            GLM_TRY(ln.run(glm_dfl_topk_small_kernel, dim3(ns), dim3(256), 0, tki));
+        } else {
+            GLM_TRY(ln.run(glm_dfl_topk_indexed_kernel, dim3(ns), dim3(256), 0, tki));
+        }
     } else {
         ln.tag = "gemm_head";
         GLM_TRY(ln.gemm(f->shortlist, f->act, 1, ns, f->y_head, static_cast<uint64_t>(GLM_MAX_BLOCK) * f->shortlist.rows));
@@ -6700,6 +7117,29 @@ int32_t loopy_glm_finalize(uint64_t handle) {
     GLM_TRY(reg_pipe_pair(std::integral_constant<int, 8>{}, std::true_type{},  std::integral_constant<int, 8>{},  std::integral_constant<int, 2>{}));
     GLM_TRY(reg_pipe_pair(std::integral_constant<int, 8>{}, std::false_type{}, std::integral_constant<int, 8>{},  std::integral_constant<int, 3>{}));
     GLM_TRY(reg_pipe_pair(std::integral_constant<int, 8>{}, std::true_type{},  std::integral_constant<int, 8>{},  std::integral_constant<int, 3>{}));
+    // Opt-in dynamic SMEM (>48 KB) for Wave 5.4 WARPS=16 piped GEMM
+    // (NOCT=2: 73856 B, NOCT=4: 82176 B, NOCT=6: 90496 B, NOCT=8: 98816 B <= 101376 B on RTX 5090).
+    const auto reg_v5_w16 = [&](auto noct_c, auto gu_c, auto coal_c) -> cudaError_t {
+        constexpr int NC = decltype(noct_c)::value;
+        constexpr bool G = decltype(gu_c)::value;
+        constexpr bool CE = decltype(coal_c)::value;
+        constexpr uint32_t bytes = 2u * GLM_TILED_PIPE_SLAB(NC, 16u);
+        GLM_TRY(allow_pipe(reinterpret_cast<const void*>(glm_gemm_v5_w16_kernel<NC, G, false, false, CE>), bytes));
+        GLM_TRY(allow_pipe(reinterpret_cast<const void*>(glm_gemm_v5_w16_kernel<NC, G, true, false, CE>), bytes));
+        return cudaSuccess;
+    };
+    GLM_TRY(reg_v5_w16(std::integral_constant<int, 2>{}, std::false_type{}, std::false_type{}));
+    GLM_TRY(reg_v5_w16(std::integral_constant<int, 2>{}, std::true_type{},  std::true_type{}));
+    GLM_TRY(reg_v5_w16(std::integral_constant<int, 2>{}, std::true_type{},  std::false_type{}));
+    GLM_TRY(reg_v5_w16(std::integral_constant<int, 4>{}, std::false_type{}, std::false_type{}));
+    GLM_TRY(reg_v5_w16(std::integral_constant<int, 4>{}, std::true_type{},  std::true_type{}));
+    GLM_TRY(reg_v5_w16(std::integral_constant<int, 4>{}, std::true_type{},  std::false_type{}));
+    GLM_TRY(reg_v5_w16(std::integral_constant<int, 6>{}, std::false_type{}, std::false_type{}));
+    GLM_TRY(reg_v5_w16(std::integral_constant<int, 6>{}, std::true_type{},  std::true_type{}));
+    GLM_TRY(reg_v5_w16(std::integral_constant<int, 6>{}, std::true_type{},  std::false_type{}));
+    GLM_TRY(reg_v5_w16(std::integral_constant<int, 8>{}, std::false_type{}, std::false_type{}));
+    GLM_TRY(reg_v5_w16(std::integral_constant<int, 8>{}, std::true_type{},  std::true_type{}));
+    GLM_TRY(reg_v5_w16(std::integral_constant<int, 8>{}, std::true_type{},  std::false_type{}));
     std::vector<LayerKV> table;
     for (const Layer& l : c->layers) table.push_back({l.node_k, l.node_v, l.kv_k, l.kv_v});
     GLM_TRY(ar.upload(&c->kv_table, table.data(), table.size()));
@@ -7186,7 +7626,7 @@ int32_t loopy_glm_dfl_finalize(uint64_t handle) {
     GLM_TRY(ar.alloc(&f->attn_out, nb * q_dim));
     {
         const uint64_t n_tg = (nb + attn_tpc(d.n_heads, d.n_kv_heads) - 1u) / attn_tpc(d.n_heads, d.n_kv_heads);
-        const uint64_t n_sl = std::max(2u, attn_slices());
+        const uint64_t n_sl = std::max(4u, attn_slices());
         GLM_TRY(ar.alloc(&f->attn_part, n_tg * d.n_kv_heads * n_sl * attn_part_stride(d.head_dim)));
     }
     uint32_t s_qkv = 1, s_o = 1, s_gu = 1, s_dn = 1;
@@ -7285,10 +7725,35 @@ int32_t loopy_glm_dfl_finalize(uint64_t handle) {
         GLM_TRY(cudaStreamSynchronize(f->ln.stream));
         f->conv_bf16_packed = true;
     }
+    // LOOPY_GLIMMER_DFL_2BIT: 0 = off, 1 = all layers FFN Q2_G32, 2 = middle layers (1..n_layers-2) Q2_G32 + first/last Q3_G64.
+    const uint32_t q2_mode = !d.act16 ? env_u32("LOOPY_GLIMMER_DFL_2BIT", 0u) : 0u;
+    const auto layer_is_q2 = [&](uint32_t il) -> bool {
+        if (q2_mode == 1u) return true;
+        if (q2_mode == 2u) return d.n_layers >= 3u && il > 0u && il + 1u < d.n_layers;
+        return false;
+    };
+    if (q2_mode != 0u) {
+        const auto pack_q2 = [&](const Mat& src, DflQ2Mat& dst) -> cudaError_t {
+            dst.rows = src.rows;
+            dst.n_rt = src.n_rt;
+            dst.n_groups = src.n_groups;
+            dst.split = src.split;
+            const uint64_t n_tiles = static_cast<uint64_t>(src.n_rt) * src.n_groups;
+            GLM_TRY(ar.alloc(&dst.tiles, n_tiles * kDflQ2Tile));
+            glm_dfl_pack_g256_to_q2_kernel<<<dim3(src.n_rt, src.n_groups), dim3(32), 0, f->ln.stream>>>(
+                src.tiles, dst.tiles, src.n_groups, src.f16_scales);
+            return cudaGetLastError();
+        };
+        for (uint32_t il = 0; il < d.n_layers; ++il) {
+            if (layer_is_q2(il)) {
+                GLM_TRY(pack_q2(f->layers[il].gu, f->layers[il].gu_q2));
+                GLM_TRY(pack_q2(f->layers[il].down, f->layers[il].down_q2));
+            }
+        }
+        GLM_TRY(cudaStreamSynchronize(f->ln.stream));
+        f->ffn_q2 = true;
+    }
     if (!d.act16 && env_u32("LOOPY_GLIMMER_DFL_3BIT", 1u) != 0u) {
-        // Default load-time Q3_G64 signed 3-bit repacking of DFlash-2 FFN (gu + down) and
-        // attention (qkv + o when LOOPY_GLIMMER_DFL_3BIT_ATTN=1); cuts 5L weight traffic by ~21-24%
-        // (~285 MB -> ~200+ us/step saved, 100% lossless target verification).
         const bool pack_attn = env_u32("LOOPY_GLIMMER_DFL_3BIT_ATTN", 1u) != 0u;
         const auto pack_q3 = [&](const Mat& src, DflQ3Mat& dst) -> cudaError_t {
             dst.rows = src.rows;
@@ -7301,17 +7766,26 @@ int32_t loopy_glm_dfl_finalize(uint64_t handle) {
                 src.tiles, dst.tiles, src.n_groups, src.f16_scales);
             return cudaGetLastError();
         };
-        for (DflLayer& l : f->layers) {
+        bool any_ffn_q3 = false;
+        for (uint32_t il = 0; il < d.n_layers; ++il) {
+            DflLayer& l = f->layers[il];
             if (pack_attn) {
                 GLM_TRY(pack_q3(l.qkv, l.qkv_q3));
                 GLM_TRY(pack_q3(l.o, l.o_q3));
             }
-            GLM_TRY(pack_q3(l.gu, l.gu_q3));
-            GLM_TRY(pack_q3(l.down, l.down_q3));
+            if (!layer_is_q2(il)) {
+                GLM_TRY(pack_q3(l.gu, l.gu_q3));
+                GLM_TRY(pack_q3(l.down, l.down_q3));
+                any_ffn_q3 = true;
+            }
         }
         GLM_TRY(cudaStreamSynchronize(f->ln.stream));
-        f->ffn_q3 = true;
+        f->ffn_q3 = any_ffn_q3;
         f->attn_q3 = pack_attn;
+        GLM_TRY(allow_smem(reinterpret_cast<const void*>(glm_dfl_gemm_q3_pipe_kernel<1, 12, true, 3>), 3u * dfl_q3_pipe_slab(1u, 12u)));
+        GLM_TRY(allow_smem(reinterpret_cast<const void*>(glm_dfl_gemm_q3_pipe_kernel<2, 12, true, 3>), 3u * dfl_q3_pipe_slab(2u, 12u)));
+        GLM_TRY(allow_smem(reinterpret_cast<const void*>(glm_dfl_gemm_q3_pipe_kernel<1, 8, false, 3>), 3u * dfl_q3_pipe_slab(1u, 8u)));
+        GLM_TRY(allow_smem(reinterpret_cast<const void*>(glm_dfl_gemm_q3_pipe_kernel<2, 8, false, 3>), 3u * dfl_q3_pipe_slab(2u, 8u)));
     }
     for (DflLayer& l : f->layers) {
         const uint64_t cap16 = (static_cast<uint64_t>(d.ctx_cap) + 15u) / 16u * 16u;
@@ -7478,6 +7952,9 @@ int32_t loopy_glm_dfl_inject(uint64_t handle, uint32_t n) {
         return cudaErrorInvalidValue;
     }
     if (f->target->auto_inject_len >= n && f->target->auto_inject_pos == f->n_ctx && !f->target->tree_pending) {
+        if (f->ready != nullptr && f->inject_kv_done != nullptr) {
+            GLM_TRY(cudaEventRecord(f->inject_kv_done, f->inj.stream));
+        }
         f->n_ctx += n;
         f->target->auto_inject_len = 0;
         return cudaSuccess;
@@ -7499,9 +7976,10 @@ int32_t loopy_glm_dfl_inject(uint64_t handle, uint32_t n) {
             GLM_TRY(cudaStreamWaitEvent(s, f->ready, 0));
         }
     }
-    f->host->inj_pos[0] = f->n_ctx;
-    f->host->inj_pos[1] = n;
-    GLM_TRY(cudaMemcpyAsync(f->inj_step, f->host->inj_pos, 2u * sizeof(uint32_t), cudaMemcpyHostToDevice, s));
+    const uint32_t rslot = (f->inj_ring++) & 3u;
+    f->host->inj_pos[rslot][0] = f->n_ctx;
+    f->host->inj_pos[rslot][1] = n;
+    GLM_TRY(cudaMemcpyAsync(f->inj_step, f->host->inj_pos[rslot], 2u * sizeof(uint32_t), cudaMemcpyHostToDevice, s));
     GLM_TRY(run_pass(s, f->target->use_graph, f->graphs, static_cast<uint64_t>(n), [&] { return record_inject(f, n); }));
     if (f->ready) {
         if (prof().on || env_u32("LOOPY_GLIMMER_DFL_TAPS_EARLY_RELEASE", 1u) == 0u) {
@@ -7563,27 +8041,40 @@ static int32_t dfl_draft_impl(
     }
     // Pinned H2D of only (2 + n_block) u32s = 72 B at n_block=16 (vs 8,200 B pageable GlmStep).
     GLM_TRY(cudaMemcpyAsync(f->step, f->host, (2u + n_block) * sizeof(uint32_t), cudaMemcpyHostToDevice, s));
-    const bool use_2slice = f->n_ctx > 512u;
-    const uint64_t sbit = use_2slice ? (1ull << 43) : 0ull;
+    const uint32_t sl_env = env_u32("LOOPY_GLIMMER_DFL_ATTN_SLICES", 0u);
+    const uint32_t attn_sl = sl_env >= 4u ? 4u
+        : (sl_env >= 2u ? 2u
+        : (sl_env == 1u ? 1u
+        : (f->n_ctx > 512u ? 2u : 1u)));
+    const uint64_t sbit = (attn_sl >= 4u ? 2ull : (attn_sl >= 2u ? 1ull : 0ull)) << 43;
     const uint64_t key = (1ull << 32) | n_block;
-    if (wait_inject && f->ready != nullptr) {
+    bool need_wait = wait_inject && f->ready != nullptr;
+    if (need_wait && f->inject_kv_done != nullptr && !prof().on) {
+        const cudaError_t eq = cudaEventQuery(f->inject_kv_done);
+        if (eq == cudaSuccess) {
+            need_wait = false;
+        } else if (eq != cudaErrorNotReady) {
+            return eq;
+        }
+    }
+    if (need_wait) {
         GLM_TRY(run_pass(s, f->target->use_graph, f->graphs, key | (1ull << 40),
-                         [&] { return record_draft(f, n_block, 1, false); }));
+                         [&] { return record_draft(f, n_block, 1, 1u); }));
         if (f->inject_l0_done != nullptr && f->d.n_layers > 1u && !prof().on) {
             GLM_TRY(cudaStreamWaitEvent(s, f->inject_l0_done, 0));
             GLM_TRY(run_pass(s, f->target->use_graph, f->graphs, key | sbit | (2ull << 40),
-                             [&] { return record_draft(f, n_block, 2, use_2slice); }));
+                             [&] { return record_draft(f, n_block, 2, attn_sl); }));
             GLM_TRY(cudaStreamWaitEvent(s, f->inject_kv_done, 0));
             GLM_TRY(run_pass(s, f->target->use_graph, f->graphs, key | sbit | (3ull << 40),
-                             [&] { return record_draft(f, n_block, 3, use_2slice); }));
+                             [&] { return record_draft(f, n_block, 3, attn_sl); }));
         } else {
             GLM_TRY(cudaStreamWaitEvent(s, f->inject_kv_done, 0));
             GLM_TRY(run_pass(s, f->target->use_graph, f->graphs, key | sbit | (4ull << 40),
-                             [&] { return record_draft(f, n_block, 4, use_2slice); }));
+                             [&] { return record_draft(f, n_block, 4, attn_sl); }));
         }
     } else {
         GLM_TRY(run_pass(s, f->target->use_graph, f->graphs, key | sbit,
-                         [&] { return record_draft(f, n_block, 0, use_2slice); }));
+                         [&] { return record_draft(f, n_block, 0, attn_sl); }));
     }
     // Single contiguous pinned D2H copy for cand + scores + lse.
     GLM_TRY(cudaMemcpyAsync(&f->host->out, f->dev_out, sizeof(DflDevOut), cudaMemcpyDeviceToHost, s));
