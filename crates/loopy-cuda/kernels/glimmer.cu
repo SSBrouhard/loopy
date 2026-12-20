@@ -4382,14 +4382,19 @@ struct Launcher {
         if (a.mode == 0u && a.conv_dyn == nullptr && a.wide == nullptr && a.k <= 8192u && a.k % 256u == 0u
             && env_u32("LOOPY_GLIMMER_VEC_REG", 1u)) {
             if (env_u32("LOOPY_GLIMMER_VEC_REG_V5", 0u)) {
-                const bool seg1 = a.raw_seg <= 1u;
                 const dim3 blk((a.k / 256u) * 32u);
-                if (seg1) {
-                    return pdl ? run(glm_vec_reg_v5_kernel<true, true>, dim3(n_tok), blk, 0, a)
-                               : run(glm_vec_reg_v5_kernel<false, true>, dim3(n_tok), blk, 0, a);
+                if (a.raw_seg <= 1u) {
+                    return pdl ? run(glm_vec_reg_v5_kernel<true, 1>, dim3(n_tok), blk, 0, a)
+                               : run(glm_vec_reg_v5_kernel<false, 1>, dim3(n_tok), blk, 0, a);
                 }
-                return pdl ? run(glm_vec_reg_v5_kernel<true, false>, dim3(n_tok), blk, 0, a)
-                           : run(glm_vec_reg_v5_kernel<false, false>, dim3(n_tok), blk, 0, a);
+                if (a.raw_seg == 4u) {
+                    return pdl ? run(glm_vec_reg_v5_kernel<true, 4>, dim3(n_tok), blk, 0, a)
+                               : run(glm_vec_reg_v5_kernel<false, 4>, dim3(n_tok), blk, 0, a);
+                }
+                if (a.raw_seg == 6u) {
+                    return pdl ? run(glm_vec_reg_v5_kernel<true, 6>, dim3(n_tok), blk, 0, a)
+                               : run(glm_vec_reg_v5_kernel<false, 6>, dim3(n_tok), blk, 0, a);
+                }
             }
             return pdl ? run(glm_vec_reg_kernel<true>, dim3(n_tok), dim3((a.k / 256u) * 32u), 0, a)
                        : run(glm_vec_reg_kernel<false>, dim3(n_tok), dim3((a.k / 256u) * 32u), 0, a);
@@ -4476,28 +4481,25 @@ struct Launcher {
             tag = nullptr;
             return cudaSuccess;
         }
-        // Wave 5.3: Tensor-Core-saturated WARPS=16 GEMM (NOCT=2|4|6|8, kSub=2|4|3|4 inner MMA block
-        // eliminating TC RAW stalls & halving INT4 unpack ALU, STACK == 0, 170-SM balanced).
-        // Knobs (defaults match #146 proven winner: GU=1 PIPE + BAL=1, OTHER=0):
-        //   LOOPY_GLIMMER_V5_W16_GU=1|2|0          (default 1: contiguous PIPE; 2: !PIPE rolling; 0: legacy)
-        //   LOOPY_GLIMMER_V5_W16_GU_MIN_N=16       (default 16; sweep 8|16|32)
-        //   LOOPY_GLIMMER_V5_W16_OTHER=0|1|2       (default 0: legacy; 1: 0-bar PIPE; 2: 0-bar !PIPE)
-        //   LOOPY_GLIMMER_V5_W16_OTHER_MIN_N=32    (default 32; sweep 16|32)
-        //   LOOPY_GLIMMER_V5_W16_BAL=1|0           (default 1: 170/168-SM balanced; 0: 156/136/104)
-        //   LOOPY_GLIMMER_V5_GU_COALESCE_EPI=1|0   (default 1: 2-octet float4; 0: 2-bar direct+filtered atomic)
+        // Wave 5.4: Full-NOCT single-pass weight-unpack WARPS=16 piped GEMM (NOCT=2|4|6|8, 1-group-ahead
+        // scale prefetch, wide 2/4-barrier coalesced float4 GU epilogue, 170-SM balanced, STACK == 0).
+        // Knobs (defaults match #157 proven winner: GU=1, GU_MIN_N=8, BAL=1, OTHER=0, COALESCE_EPI=1):
+        //   LOOPY_GLIMMER_V5_W16_GU=1|0          (default 1: piped full-NOCT; 0: legacy)
+        //   LOOPY_GLIMMER_V5_W16_GU_MIN_N=8      (default 8: R016..R064; sweep 8|16|32)
+        //   LOOPY_GLIMMER_V5_W16_OTHER=0|1       (default 0: legacy; 1: 0-bar piped full-NOCT)
+        //   LOOPY_GLIMMER_V5_W16_OTHER_MIN_N=32  (default 32; sweep 16|32)
+        //   LOOPY_GLIMMER_V5_W16_BAL=1|0         (default 1: 170/168-SM balanced; 0: 156/136/104)
+        //   LOOPY_GLIMMER_V5_GU_COALESCE_EPI=1|0 (default 1: wide float4 2/4-bar; 0: 2-bar direct)
         if (!act16 && !is_dfl && !pdl && tiled && head_best == nullptr && m.n_rt < 4096u && n_tok <= 64u) {
-            const uint32_t gu_min_n = env_u32("LOOPY_GLIMMER_V5_W16_GU_MIN_N", 16u);
+            const uint32_t gu_min_n = env_u32("LOOPY_GLIMMER_V5_W16_GU_MIN_N", 8u);
             const uint32_t oth_min_n = env_u32("LOOPY_GLIMMER_V5_W16_OTHER_MIN_N", 32u);
-            const uint32_t v5_mode = fuse_gu
-                ? (m.split == 1u && n_tok > gu_min_n ? env_u32("LOOPY_GLIMMER_V5_W16_GU", 1u) : 0u)
-                : (n_tok > oth_min_n ? env_u32("LOOPY_GLIMMER_V5_W16_OTHER", 0u) : 0u);
-            if (v5_mode == 1u || v5_mode == 2u) {
+            const bool use_v5 = fuse_gu
+                ? (m.split == 1u && n_tok > gu_min_n && env_u32("LOOPY_GLIMMER_V5_W16_GU", 1u) != 0u)
+                : (n_tok > oth_min_n && env_u32("LOOPY_GLIMMER_V5_W16_OTHER", 0u) != 0u);
+            if (use_v5) {
                 const uint32_t noct = n_tok <= 16u ? 2u : (n_tok <= 32u ? 4u : (n_tok <= 48u ? 6u : 8u));
-                const bool use_pipe_v5 = (v5_mode == 1u);
-                const bool coal_epi = !fuse_gu || !use_pipe_v5 || env_u32("LOOPY_GLIMMER_V5_GU_COALESCE_EPI", 1u) != 0u;
-                const uint32_t base_smem = 2u * (use_pipe_v5 ? GLM_TILED_PIPE_SLAB(noct, 16u) : GLM_TILED_SLAB(noct));
-                const uint32_t epi_smem = fuse_gu ? (coal_epi ? GLM_V5_GU_EPILOGUE_SMEM(noct) : 8u * noct * 512u) : 0u;
-                const uint32_t smem_v5 = base_smem > epi_smem ? base_smem : epi_smem;
+                const bool coal_epi = fuse_gu && env_u32("LOOPY_GLIMMER_V5_GU_COALESCE_EPI", 1u) != 0u;
+                const uint32_t smem_v5 = 2u * GLM_TILED_PIPE_SLAB(noct, 16u);
                 if (smem_v5 <= max_smem_optin()) {
                     const GemmArgs a = args(0u, n_tok);
                     const bool bal = env_u32("LOOPY_GLIMMER_V5_W16_BAL", 1u) != 0u;
@@ -4514,26 +4516,20 @@ struct Launcher {
                         v5_grid = dim3(n_rb, m.split);
                     }
                     tag = label;
-                    const auto run_v5_w16 = [&](auto noct_c, auto gu_c, auto pipe_c, auto f16_c, auto coal_c) {
+                    const auto run_v5_w16 = [&](auto noct_c, auto gu_c, auto f16_c, auto coal_c) {
                         constexpr int NC = decltype(noct_c)::value;
                         constexpr bool G = decltype(gu_c)::value;
-                        constexpr bool P = decltype(pipe_c)::value;
                         constexpr bool F = decltype(f16_c)::value;
                         constexpr bool CE = decltype(coal_c)::value;
-                        return run(glm_gemm_v5_w16_kernel<NC, G, P, F, false, CE>, v5_grid, dim3(512), smem_v5, a);
+                        return run(glm_gemm_v5_w16_kernel<NC, G, F, false, CE>, v5_grid, dim3(512), smem_v5, a);
                     };
                     const auto disp_v5_gp = [&](auto noct_c, auto f16_c) -> cudaError_t {
                         if (fuse_gu) {
-                            if (use_pipe_v5) {
-                                return coal_epi
-                                    ? run_v5_w16(noct_c, std::true_type{}, std::true_type{}, f16_c, std::true_type{})
-                                    : run_v5_w16(noct_c, std::true_type{}, std::true_type{}, f16_c, std::false_type{});
-                            }
-                            return run_v5_w16(noct_c, std::true_type{}, std::false_type{}, f16_c, std::true_type{});
+                            return coal_epi
+                                ? run_v5_w16(noct_c, std::true_type{}, f16_c, std::true_type{})
+                                : run_v5_w16(noct_c, std::true_type{}, f16_c, std::false_type{});
                         }
-                        return use_pipe_v5
-                            ? run_v5_w16(noct_c, std::false_type{}, std::true_type{}, f16_c, std::false_type{})
-                            : run_v5_w16(noct_c, std::false_type{}, std::false_type{}, f16_c, std::false_type{});
+                        return run_v5_w16(noct_c, std::false_type{}, f16_c, std::false_type{});
                     };
                     const auto disp_v5 = [&](auto f16_c) -> cudaError_t {
                         if (noct == 2u) return disp_v5_gp(std::integral_constant<int, 2>{}, f16_c);
@@ -6974,15 +6970,15 @@ int32_t loopy_glm_finalize(uint64_t handle) {
     GLM_TRY(reg_pipe_pair(std::integral_constant<int, 8>{}, std::true_type{},  std::integral_constant<int, 8>{},  std::integral_constant<int, 2>{}));
     GLM_TRY(reg_pipe_pair(std::integral_constant<int, 8>{}, std::false_type{}, std::integral_constant<int, 8>{},  std::integral_constant<int, 3>{}));
     GLM_TRY(reg_pipe_pair(std::integral_constant<int, 8>{}, std::true_type{},  std::integral_constant<int, 8>{},  std::integral_constant<int, 3>{}));
-    // Opt-in dynamic SMEM (>48 KB) for Wave 5.3 WARPS=16 piped GEMM
+    // Opt-in dynamic SMEM (>48 KB) for Wave 5.4 WARPS=16 piped GEMM
     // (NOCT=2: 73856 B, NOCT=4: 82176 B, NOCT=6: 90496 B, NOCT=8: 98816 B <= 101376 B on RTX 5090).
     const auto reg_v5_w16 = [&](auto noct_c, auto gu_c, auto coal_c) -> cudaError_t {
         constexpr int NC = decltype(noct_c)::value;
         constexpr bool G = decltype(gu_c)::value;
         constexpr bool CE = decltype(coal_c)::value;
         constexpr uint32_t bytes = 2u * GLM_TILED_PIPE_SLAB(NC, 16u);
-        GLM_TRY(allow_pipe(reinterpret_cast<const void*>(glm_gemm_v5_w16_kernel<NC, G, true, false, false, CE>), bytes));
-        GLM_TRY(allow_pipe(reinterpret_cast<const void*>(glm_gemm_v5_w16_kernel<NC, G, true, true, false, CE>), bytes));
+        GLM_TRY(allow_pipe(reinterpret_cast<const void*>(glm_gemm_v5_w16_kernel<NC, G, false, false, CE>), bytes));
+        GLM_TRY(allow_pipe(reinterpret_cast<const void*>(glm_gemm_v5_w16_kernel<NC, G, true, false, CE>), bytes));
         return cudaSuccess;
     };
     GLM_TRY(reg_v5_w16(std::integral_constant<int, 2>{}, std::false_type{}, std::false_type{}));
