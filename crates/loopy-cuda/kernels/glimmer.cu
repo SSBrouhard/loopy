@@ -637,6 +637,7 @@ struct QuantDirectArgs {
     uint32_t k;
     uint32_t code_stride;
     uint32_t gsum_stride;
+    uint32_t ygu_bf16 = 0u;
 };
 
 // Multi-CTA INT8 quantization reading pre-reduced amax_u32 directly (no barriers, no smem).
@@ -661,7 +662,18 @@ __device__ __forceinline__ void glm_quant_direct_body(QuantDirectArgs a) {
         a.scale[t] = scale;
     }
     float v[8];
-    ld8_act(a.x + static_cast<uint64_t>(t) * a.k + g * 256u + lane * 8u, v);
+    if (a.ygu_bf16 != 0u) {
+        const uint4 raw = loopy_ld_act(reinterpret_cast<const uint4*>(
+            reinterpret_cast<const __nv_bfloat16*>(a.x) + static_cast<uint64_t>(t) * a.k + g * 256u + lane * 8u));
+        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+        const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.z));
+        const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.w));
+        v[0] = f0.x; v[1] = f0.y; v[2] = f1.x; v[3] = f1.y;
+        v[4] = f2.x; v[5] = f2.y; v[6] = f3.x; v[7] = f3.y;
+    } else {
+        ld8_act(a.x + static_cast<uint64_t>(t) * a.k + g * 256u + lane * 8u, v);
+    }
     unsigned long long lo = 0ull;
     int32_t gs = 0;
     for (uint32_t j = 0; j < 8u; ++j) {
@@ -802,6 +814,7 @@ struct GemmArgs {
     uint32_t upc;            // (row tile, split) units per CTA
     uint32_t tcc;            // token chunks per CTA
     uint32_t intra_k;        // intra-CTA K partitions (1 = disabled; >1 matches glm_gemm_intra_split_kernel)
+    uint32_t ygu_bf16 = 0u;  // opt-in BF16 y_gu storage (LOOPY_GLIMMER_YGU_BF16=1)
 };
 
 // One warp owns a (row tile, column split, token chunk): 16 rows, a run of column groups and
@@ -1116,8 +1129,14 @@ __global__ void __launch_bounds__(WARPS * 32) glm_gemm_kernel(GemmArgs a) {
                         const uint32_t tc = static_cast<uint32_t>(tg) * 8u + 2u * tig + (i & 1);
                         const uint32_t rr = grp + (i >= 2 ? 8u : 0u);
                         const float gate = gate_sm[warp >> 1][rr][tc];
-                        const float v = gate * sigmoidf(gate) * (acc[tg][i] * ((i & 1) ? sc1 : sc0));
-                        a.out[static_cast<uint64_t>(tok) * out_cols + rt_base * 16u + rr] = v;
+                        float v = gate * sigmoidf(gate) * (acc[tg][i] * ((i & 1) ? sc1 : sc0));
+                        if (a.ygu_bf16 != 0u) {
+                            const __nv_bfloat16 bv = __float2bfloat16_rn(v);
+                            reinterpret_cast<__nv_bfloat16*>(a.out)[static_cast<uint64_t>(tok) * out_cols + rt_base * 16u + rr] = bv;
+                            v = __bfloat162float(bv);
+                        } else {
+                            a.out[static_cast<uint64_t>(tok) * out_cols + rt_base * 16u + rr] = v;
+                        }
                         const float av = fabsf(v);
                         if (i & 1) mb = fmaxf(mb, av);
                         else ma = fmaxf(ma, av);
@@ -1957,8 +1976,14 @@ __global__ void __launch_bounds__(WARPS * 32, PIPE ? 1 : (WARPS <= 4 ? 4 : (WARP
                     const uint32_t row = (local / 2u) * 16u + grp + (i >= 2 ? 8u : 0u);
                     const float sc = (i & 1) ? sb : sa;
                     const float gate = gates[o * 128 + i] * sc;
-                    const float v = gate * sigmoidf(gate) * (acc[o][i] * sc);
-                    a.out[static_cast<uint64_t>(tok) * (a.out_stride >> 1) + row] = v;
+                    float v = gate * sigmoidf(gate) * (acc[o][i] * sc);
+                    if (a.ygu_bf16 != 0u) {
+                        const __nv_bfloat16 bv = __float2bfloat16_rn(v);
+                        reinterpret_cast<__nv_bfloat16*>(a.out)[static_cast<uint64_t>(tok) * (a.out_stride >> 1) + row] = bv;
+                        v = __bfloat162float(bv);
+                    } else {
+                        a.out[static_cast<uint64_t>(tok) * (a.out_stride >> 1) + row] = v;
+                    }
                     const float av = fabsf(v);
                     if (i & 1) mb = fmaxf(mb, av);
                     else ma = fmaxf(ma, av);
@@ -4410,7 +4435,7 @@ struct Launcher {
     }
 
     // out[split][..][m.rows] = m . codes for tokens tok_off .. tok_off + n_tok of the buffers.
-    cudaError_t gemm(const Mat& m, const ActBufs& b, uint32_t tok_off, uint32_t n_tok, float* out, uint64_t out_seg_stride, bool fuse_gu = false, uint64_t* head_best = nullptr) const {
+    cudaError_t gemm(const Mat& m, const ActBufs& b, uint32_t tok_off, uint32_t n_tok, float* out, uint64_t out_seg_stride, bool fuse_gu = false, uint64_t* head_best = nullptr, bool ygu_bf16 = false) const {
         const char* label = tag != nullptr ? tag : "gemm";
         const auto args = [&](uint32_t off, uint32_t n) {
             GemmArgs a = {};
@@ -4431,6 +4456,7 @@ struct Launcher {
             a.gsum_stride = b.gsum_stride;
             a.out_stride = m.rows;
             a.intra_k = m.intra_k;
+            a.ygu_bf16 = (fuse_gu && ygu_bf16) ? 1u : 0u;
             return a;
         };
         if (fp_weights && n_tok >= 128 && m.split == 1 && !act16 && head_best == nullptr) {
@@ -4450,6 +4476,7 @@ struct Launcher {
         const bool use_intra = !act16 && !is_dfl && !fuse_gu && head_best == nullptr && m.split == 1u && m.intra_k > 1u;
         if (use_intra) {
             const uint32_t wk = m.intra_k;
+            const bool gemm4_v5 = env_u32("LOOPY_GLIMMER_GEMM4_V5", 1u) != 0u;
             const auto run_intra = [&](auto ntg_c, auto wk_c, auto f16_c, const GemmArgs& a) {
                 constexpr int N = decltype(ntg_c)::value;
                 constexpr int WK = decltype(wk_c)::value;
@@ -4457,6 +4484,14 @@ struct Launcher {
                 return pdl
                     ? run(glm_gemm_intra_split_kernel<N, WK, F, true>, dim3(m.n_rt), dim3(WK * 32u), 0, a)
                     : run(glm_gemm_intra_split_kernel<N, WK, F, false>, dim3(m.n_rt), dim3(WK * 32u), 0, a);
+            };
+            const auto run_intra_v5 = [&](auto noct_c, auto wk_c, auto f16_c, const GemmArgs& a) {
+                constexpr int NC = decltype(noct_c)::value;
+                constexpr int WK = decltype(wk_c)::value;
+                constexpr bool F = decltype(f16_c)::value;
+                return pdl
+                    ? run(glm_gemm_intra_v5_kernel<NC, WK, F, true>, dim3(m.n_rt), dim3(WK * 32u), 0, a)
+                    : run(glm_gemm_intra_v5_kernel<NC, WK, F, false>, dim3(m.n_rt), dim3(WK * 32u), 0, a);
             };
             const auto disp_wk = [&](auto ntg_c, auto f16_c, const GemmArgs& a) -> cudaError_t {
                 if (wk == 2u) return run_intra(ntg_c, std::integral_constant<int, 2>{}, f16_c, a);
@@ -4471,12 +4506,26 @@ struct Launcher {
                 if (ntg == 6u) return disp_wk(std::integral_constant<int, 6>{}, f16_c, a);
                 return disp_wk(std::integral_constant<int, 8>{}, f16_c, a);
             };
+            const auto disp_intra_v5 = [&](uint32_t n_sub, auto f16_c, const GemmArgs& a) -> cudaError_t {
+                if (n_sub <= 24u) {
+                    return (wk == 6u)
+                        ? run_intra_v5(std::integral_constant<int, 3>{}, std::integral_constant<int, 6>{}, f16_c, a)
+                        : run_intra_v5(std::integral_constant<int, 3>{}, std::integral_constant<int, 4>{}, f16_c, a);
+                }
+                return (wk == 6u)
+                    ? run_intra_v5(std::integral_constant<int, 4>{}, std::integral_constant<int, 6>{}, f16_c, a)
+                    : run_intra_v5(std::integral_constant<int, 4>{}, std::integral_constant<int, 4>{}, f16_c, a);
+            };
             for (uint32_t off = 0u; off < n_tok; off += 64u) {
                 const uint32_t n = n_tok - off < 64u ? n_tok - off : 64u;
                 const GemmArgs a = args(off, n);
-                const uint32_t ntg = n <= 8u ? 1u : (n <= 16u ? 2u : (n <= 32u ? 4u : (n <= 48u ? 6u : 8u)));
                 tag = label;
-                GLM_TRY(m.f16_scales ? disp_intra(ntg, std::true_type{}, a) : disp_intra(ntg, std::false_type{}, a));
+                if (gemm4_v5 && (wk == 4u || wk == 6u) && n >= 17u && n <= 32u) {
+                    GLM_TRY(m.f16_scales ? disp_intra_v5(n, std::true_type{}, a) : disp_intra_v5(n, std::false_type{}, a));
+                } else {
+                    const uint32_t ntg = n <= 8u ? 1u : (n <= 16u ? 2u : (n <= 32u ? 4u : (n <= 48u ? 6u : 8u)));
+                    GLM_TRY(m.f16_scales ? disp_intra(ntg, std::true_type{}, a) : disp_intra(ntg, std::false_type{}, a));
+                }
             }
             tag = nullptr;
             return cudaSuccess;
@@ -4486,16 +4535,41 @@ struct Launcher {
         // Knobs (defaults match #157 proven winner: GU=1, GU_MIN_N=8, BAL=1, OTHER=0, COALESCE_EPI=1):
         //   LOOPY_GLIMMER_V5_W16_GU=1|0          (default 1: piped full-NOCT; 0: legacy)
         //   LOOPY_GLIMMER_V5_W16_GU_MIN_N=8      (default 8: R016..R064; sweep 8|16|32)
-        //   LOOPY_GLIMMER_V5_W16_OTHER=0|1       (default 0: legacy; 1: 0-bar piped full-NOCT)
+        //   LOOPY_GLIMMER_V5_W16_OTHER=0|1|2     (default 0: legacy; 1: piped; 2: unpiped __ldg-w 168-SM)
         //   LOOPY_GLIMMER_V5_W16_OTHER_MIN_N=32  (default 32; sweep 16|32)
         //   LOOPY_GLIMMER_V5_W16_BAL=1|0         (default 1: 170/168-SM balanced; 0: 156/136/104)
         //   LOOPY_GLIMMER_V5_GU_COALESCE_EPI=1|0 (default 1: wide float4 2/4-bar; 0: 2-bar direct)
-        if (!act16 && !is_dfl && !pdl && tiled && head_best == nullptr && m.n_rt < 4096u && n_tok <= 64u) {
+        if (!act16 && !is_dfl && tiled && head_best == nullptr && m.n_rt < 4096u && n_tok <= 64u) {
             const uint32_t gu_min_n = env_u32("LOOPY_GLIMMER_V5_W16_GU_MIN_N", 8u);
             const uint32_t oth_min_n = env_u32("LOOPY_GLIMMER_V5_W16_OTHER_MIN_N", 32u);
-            const bool use_v5 = fuse_gu
+            const uint32_t oth_mode = env_u32("LOOPY_GLIMMER_V5_W16_OTHER", 0u);
+            if (!fuse_gu && oth_mode == 2u && n_tok > oth_min_n && n_tok > 16u) {
+                const uint32_t noct = n_tok <= 32u ? 4u : (n_tok <= 48u ? 6u : 8u);
+                const uint32_t smem_u = 2u * GLM_TILED_SLAB(noct);
+                const GemmArgs a = args(0u, n_tok);
+                const bool bal = env_u32("LOOPY_GLIMMER_V5_W16_BAL", 1u) != 0u;
+                const uint32_t min_rb = (m.n_rt + 15u) / 16u;
+                const uint32_t target_rb = (n_sm > 0u) ? (n_sm / m.split) : min_rb;
+                const uint32_t n_rb = (bal && target_rb > 0u && m.n_rt >= target_rb && min_rb <= target_rb) ? target_rb : min_rb;
+                const dim3 ugrid(n_rb, m.split);
+                tag = label;
+                const auto run_unp = [&](auto noct_c, auto f16_c) {
+                    constexpr int NC = decltype(noct_c)::value;
+                    constexpr bool F = decltype(f16_c)::value;
+                    return pdl
+                        ? run(glm_gemm_v5_other_unpiped_kernel<NC, F, true>, ugrid, dim3(512), smem_u, a)
+                        : run(glm_gemm_v5_other_unpiped_kernel<NC, F, false>, ugrid, dim3(512), smem_u, a);
+                };
+                const auto disp_unp = [&](auto f16_c) -> cudaError_t {
+                    if (noct == 4u) return run_unp(std::integral_constant<int, 4>{}, f16_c);
+                    if (noct == 6u) return run_unp(std::integral_constant<int, 6>{}, f16_c);
+                    return run_unp(std::integral_constant<int, 8>{}, f16_c);
+                };
+                return m.f16_scales ? disp_unp(std::true_type{}) : disp_unp(std::false_type{});
+            }
+            const bool use_v5 = !pdl && (fuse_gu
                 ? (m.split == 1u && n_tok > gu_min_n && env_u32("LOOPY_GLIMMER_V5_W16_GU", 1u) != 0u)
-                : (n_tok > oth_min_n && env_u32("LOOPY_GLIMMER_V5_W16_OTHER", 0u) != 0u);
+                : (n_tok > oth_min_n && oth_mode == 1u));
             if (use_v5) {
                 const uint32_t noct = n_tok <= 16u ? 2u : (n_tok <= 32u ? 4u : (n_tok <= 48u ? 6u : 8u));
                 const bool coal_epi = fuse_gu && env_u32("LOOPY_GLIMMER_V5_GU_COALESCE_EPI", 1u) != 0u;
@@ -4728,6 +4802,28 @@ struct Launcher {
             const dim3 block(warps * 32u);
             tag = label;
             if (!act16 && ntg >= 4u && chunks == 1u) {
+                // Wave 5.5: zero-SMEM 3/4-octet single-pass rolling-prefetch upgrade to glm_gemm_kernel<4>
+                // for qkvg/o/down at n=17..32 (LOOPY_GLIMMER_GEMM4_V5=1|0, default 1).
+                if (!is_dfl && head_best == nullptr && n >= 17u && n <= 32u
+                    && (m.rows & 15u) == 0u && (out_seg_stride & 3u) == 0u
+                    && env_u32("LOOPY_GLIMMER_GEMM4_V5", 1u) != 0u) {
+                    const dim3 g4_grid(m.n_rt, m.split);
+                    const dim3 g4_block(32u);
+                    const auto run_g4 = [&](auto noct_c, auto f16_c) {
+                        constexpr int NC = decltype(noct_c)::value;
+                        constexpr bool F = decltype(f16_c)::value;
+                        return pdl
+                            ? run(glm_gemm4_v5_kernel<NC, F, true>, g4_grid, g4_block, 0, a)
+                            : run(glm_gemm4_v5_kernel<NC, F, false>, g4_grid, g4_block, 0, a);
+                    };
+                    const auto disp_g4 = [&](auto f16_c) -> cudaError_t {
+                        return (n <= 24u)
+                            ? run_g4(std::integral_constant<int, 3>{}, f16_c)
+                            : run_g4(std::integral_constant<int, 4>{}, f16_c);
+                    };
+                    GLM_TRY(m.f16_scales ? disp_g4(std::true_type{}) : disp_g4(std::false_type{}));
+                    continue;
+                }
                 const uint32_t wn = (warps == 2u) ? 2u : 1u;
                 a.upc = wn;
                 const dim3 ngrid((units + wn - 1u) / wn);
@@ -5387,16 +5483,19 @@ cudaError_t record_forward(Ctx* c, uint32_t n, uint32_t head_mode, bool tree = f
         const bool fuse_gu = !ln.fp_weights && !a16 && gu.split == 1u && c->act.amax_u32 != nullptr && n <= fuse_gu_max
             && ((n <= 64u && n <= tiled_min_gu && env_u32("LOOPY_GLIMMER_FUSE_GU_SMALL", 1u))
                 || (ln.tiled && n > tiled_min_gu && env_u32("LOOPY_GLIMMER_FUSE_GU", 1u)));
+        const bool ygu_bf16 = fuse_gu && !ln.is_dfl && n <= 64u
+            && env_u32("LOOPY_GLIMMER_INTRA_SPLIT_GU", 0u) != 2u
+            && env_u32("LOOPY_GLIMMER_YGU_BF16", 0u) != 0u;
         vf.amax_reset = fuse_gu ? c->act.amax_u32 : nullptr;
         ln.tag = "vec_ffn_in";
         GLM_TRY(ln.vec(vf, n));
         ln.tag = "gemm_gu";
-        GLM_TRY(ln.gemm(gu, c->act, 0, n, c->y_gu, ns * l.gu.rows, fuse_gu));
+        GLM_TRY(ln.gemm(gu, c->act, 0, n, c->y_gu, ns * l.gu.rows, fuse_gu, nullptr, ygu_bf16));
 
         if (fuse_gu) {
             QuantDirectArgs qa = {
                 c->y_gu, c->act.amax_u32, c->act.codes, c->act.scale, c->act.gsum,
-                d.ff, c->act.code_stride, c->act.gsum_stride
+                d.ff, c->act.code_stride, c->act.gsum_stride, ygu_bf16 ? 1u : 0u
             };
             ln.tag = "quant_gu";
             GLM_TRY(ln.quant_direct(qa, n));
