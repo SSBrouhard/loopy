@@ -2048,9 +2048,8 @@ impl CudaGlimmerEngine {
                 } else {
                     tree_nodes.min(room_now).min(GLM_MAX_TREE - 1)
                 };
-                // Optional per-slot top-M logsumexp from drafter (wire to `d.dfl.last_lse()`
-                // once `loopy_glm_dfl_last_lse` lands in `loopy-cuda`).
-                let lse_top_m: Option<&[f32]> = None;
+                let lse_buf = d.dfl.last_lse_15(n_block)?;
+                let lse_top_m = lse_buf.as_ref().map(|b| &b[..n_block]);
                 let (mut tnodes, mut tparents, tlogps, mut tis_lookup) = build_hybrid_tree(
                     &tree_cand,
                     &tree_scores,
