@@ -252,10 +252,9 @@ impl SamTrans {
 struct SamState {
     len: u32,
     link: u32, // u32::MAX for root
-    /// Most recent 1-indexed end position of any substring in this equivalence class.
-    last_end: u32,
-    /// Second most recent 1-indexed end position (< `last_end`), or 0 if unique so far.
-    prev_end: u32,
+    /// Up to 4 most recent 1-indexed end positions of substrings in this equivalence class
+    /// (`ends[0]` is most recent; 0 = unused). Enables top-2/3 distinct continuations per suffix.
+    ends: [u32; 4],
     trans: SamTrans,
 }
 
@@ -265,6 +264,7 @@ struct SamState {
 /// - Zero eviction across the entire context window and unlimited match length.
 /// - Exact rollback/rebuild when `history` is truncated or replaced.
 /// - O(1) incremental state stepping (`step_state`) for querying every node of a draft tree.
+/// - Tracks up to 4 recent occurrences per state for multi-continuation branching.
 struct SamLookup {
     states: Vec<SamState>,
     last: u32,
@@ -283,8 +283,7 @@ impl SamLookup {
             states: vec![SamState {
                 len: 0,
                 link: u32::MAX,
-                last_end: 0,
-                prev_end: 0,
+                ends: [0; 4],
                 trans: SamTrans::default(),
             }],
             last: 0,
@@ -297,8 +296,7 @@ impl SamLookup {
         self.states.push(SamState {
             len: 0,
             link: u32::MAX,
-            last_end: 0,
-            prev_end: 0,
+            ends: [0; 4],
             trans: SamTrans::default(),
         });
         self.last = 0;
@@ -312,8 +310,7 @@ impl SamLookup {
         self.states.push(SamState {
             len: end,
             link: 0,
-            last_end: end,
-            prev_end: 0,
+            ends: [end, 0, 0, 0],
             trans: SamTrans::default(),
         });
 
@@ -333,8 +330,7 @@ impl SamLookup {
                 let cloned = SamState {
                     len: self.states[p as usize].len + 1,
                     link: self.states[q as usize].link,
-                    last_end: self.states[q as usize].last_end,
-                    prev_end: self.states[q as usize].prev_end,
+                    ends: self.states[q as usize].ends,
                     trans: self.states[q as usize].trans.clone(),
                 };
                 self.states.push(cloned);
@@ -348,15 +344,15 @@ impl SamLookup {
         }
         self.last = cur;
 
-        // Maintain exact (prev_end, last_end) on every suffix-link ancestor of `cur`.
+        // Maintain exact 4 most-recent end positions on every suffix-link ancestor of `cur`.
         let mut u = self.states[cur as usize].link;
         while u != u32::MAX {
             let st = &mut self.states[u as usize];
-            if st.last_end == end {
+            if st.ends[0] == end {
                 break;
             }
-            st.prev_end = st.last_end;
-            st.last_end = end;
+            st.ends.rotate_right(1);
+            st.ends[0] = end;
             u = st.link;
         }
     }
@@ -404,18 +400,65 @@ impl SamLookup {
     fn earlier_match(&self, mut state: u32, mut matched: u32, total_len: usize) -> Option<(usize, usize)> {
         while state != 0 {
             let st = &self.states[state as usize];
-            let end = if (st.last_end as usize) < total_len {
-                st.last_end as usize
-            } else {
-                st.prev_end as usize
-            };
-            if end > 0 && matched > 0 {
-                return Some((end, matched as usize));
+            for &e in &st.ends {
+                if e == 0 {
+                    break;
+                }
+                if (e as usize) < total_len && matched > 0 {
+                    return Some((e as usize, matched as usize));
+                }
             }
             state = st.link;
             matched = if state != u32::MAX { self.states[state as usize].len } else { 0 };
         }
         None
+    }
+
+    /// Collects up to `max_cands` (<= 3) earlier occurrences in committed `history` strictly
+    /// before `total_len` with **distinct** next continuation tokens, ordered by
+    /// `(match_len desc, recency desc)`. Walks suffix links down to `min_link_match` when a
+    /// long match has fewer than `max_cands` distinct continuations.
+    fn earlier_matches_distinct(
+        &self,
+        mut state: u32,
+        mut matched: u32,
+        total_len: usize,
+        min_link_match: usize,
+        max_cands: usize,
+        mut resolve_tok: impl FnMut(usize) -> Option<u32>,
+        out: &mut [(usize, usize, u32); 3],
+    ) -> usize {
+        let cap = max_cands.min(3);
+        let mut count = 0usize;
+        while state != 0 && count < cap {
+            if count > 0 && (matched as usize) < min_link_match {
+                break;
+            }
+            let st = &self.states[state as usize];
+            if matched > 0 {
+                for &e in &st.ends {
+                    if e == 0 {
+                        break;
+                    }
+                    let end = e as usize;
+                    if end >= total_len {
+                        continue;
+                    }
+                    let Some(tok) = resolve_tok(end) else { continue };
+                    if out[..count].iter().any(|&(_, _, prev_tok)| prev_tok == tok) {
+                        continue;
+                    }
+                    out[count] = (end, matched as usize, tok);
+                    count += 1;
+                    if count >= cap {
+                        break;
+                    }
+                }
+            }
+            state = st.link;
+            matched = if state != u32::MAX { self.states[state as usize].len } else { 0 };
+        }
+        count
     }
 
     /// Longest earlier occurrence of a suffix of `history ++ tail`, breaking length ties by
@@ -551,18 +594,18 @@ fn graft(nodes: &mut Vec<u32>, parents: &mut Vec<u8>, copy: &[u32]) -> usize {
     graft_with_budget(nodes, parents, copy, nodes.len())
 }
 
-/// Target verify latency curve across the five tree-pass size buckets:
-/// `[<=16, <=24, <=32, <=48, <=64]` tokens (anchor included).
+/// Target verify latency curve across seven tree-pass size buckets:
+/// `[<=16, <=24, <=32, <=48, <=64, <=96, <=128]` tokens (anchor included).
 #[derive(Clone, Copy, Debug)]
 struct TreeLatencyCurve {
-    ms: [f32; 5],
+    ms: [f32; 7],
 }
 
 impl TreeLatencyCurve {
     /// Measured RTX 5090 v3 baseline latency curve (safe standalone before flat R048/R064).
-    const V3_DEFAULT: Self = Self { ms: [10.89, 11.76, 12.11, 15.34, 17.34] };
-    /// Flat R048/R064 curve preset for post-target-opt RTX 5090 builds (`LOOPY_GLIMMER_TREE_LAT_MS=flat`).
-    const FLAT_5090: Self = Self { ms: [9.50, 9.70, 9.90, 10.30, 10.60] };
+    const V3_DEFAULT: Self = Self { ms: [10.89, 11.76, 12.11, 15.34, 17.34, 22.50, 27.90] };
+    /// Flat R048/R064/R096 curve preset for post-target-opt RTX 5090 builds (`LOOPY_GLIMMER_TREE_LAT_MS=flat`).
+    const FLAT_5090: Self = Self { ms: [9.50, 9.70, 9.90, 10.30, 10.60, 11.80, 13.00] };
 
     fn from_env() -> Self {
         match std::env::var("LOOPY_GLIMMER_TREE_LAT_MS") {
@@ -584,8 +627,12 @@ impl TreeLatencyCurve {
             .filter_map(|s| s.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v > 0.0)
             .collect();
-        if vals.len() == 5 {
-            Self { ms: [vals[0], vals[1], vals[2], vals[3], vals[4]] }
+        if vals.len() == 7 {
+            Self { ms: [vals[0], vals[1], vals[2], vals[3], vals[4], vals[5], vals[6]] }
+        } else if vals.len() == 5 {
+            // Backward-compatible 5-bucket input (`t16,t24,t32,t48,t64`): extrapolate R096/R128 smoothly.
+            let slope = (vals[4] - vals[3]).max(0.5);
+            Self { ms: [vals[0], vals[1], vals[2], vals[3], vals[4], vals[4] + 1.5 * slope, vals[4] + 3.0 * slope] }
         } else {
             Self::V3_DEFAULT
         }
@@ -601,8 +648,12 @@ impl TreeLatencyCurve {
             self.ms[2]
         } else if pass_tok <= 48 {
             self.ms[3]
-        } else {
+        } else if pass_tok <= 64 {
             self.ms[4]
+        } else if pass_tok <= 96 {
+            self.ms[5]
+        } else {
+            self.ms[6]
         }
     }
 }
@@ -638,17 +689,27 @@ struct UnifiedGraftConfig {
     min_match: usize,
     max_ext: usize,
     max_branches: usize,
+    max_multi_cands: usize,
     prob_scale: f32,
     allow_bigram_topk: bool,
 }
 
 impl UnifiedGraftConfig {
     fn from_env(lookup_enabled: bool) -> Self {
+        let max_multi_cands = match std::env::var("LOOPY_GLIMMER_GRAFT_MULTI") {
+            Ok(v) => match v.trim() {
+                "0" | "false" | "off" => 1,
+                "1" | "true" | "on" => 3,
+                s => s.parse::<usize>().unwrap_or(3).clamp(1, 3),
+            },
+            Err(_) => 3,
+        };
         Self {
             enabled: lookup_enabled && env_flag("LOOPY_GLIMMER_UNIFIED_GRAFT", true),
             min_match: (tuning("LOOPY_GLIMMER_GRAFT_MIN_MATCH", 4.0) as usize).max(2),
             max_ext: (tuning("LOOPY_GLIMMER_GRAFT_LEN", 16.0) as usize).min(GLM_TREE_DEPTH - 1),
             max_branches: (tuning("LOOPY_GLIMMER_GRAFT_BRANCHES", 8.0) as usize).min(32),
+            max_multi_cands,
             prob_scale: tuning("LOOPY_GLIMMER_GRAFT_SCALE", 1.0).clamp(0.1, 2.0),
             allow_bigram_topk: env_flag("LOOPY_GLIMMER_GRAFT_BIGRAM", true),
         }
@@ -660,7 +721,7 @@ fn adaptive_tree_cut(logps: &[f32], room: usize, draft_ms: f32, lat: TreeLatency
     if limit <= 15 {
         return limit;
     }
-    let cands = [15usize, 23, 31, 47, 63];
+    let cands = [15usize, 23, 31, 47, 63, 95, 127];
     let mut best_k = 15usize;
     let mut best_rate = 0.0f32;
     for &raw_k in &cands {
@@ -808,6 +869,7 @@ fn ranked_tree_scored(
             min_match: 4,
             max_ext: 0,
             max_branches: 0,
+            max_multi_cands: 1,
             prob_scale: 1.0,
             allow_bigram_topk: false,
         },
@@ -954,45 +1016,84 @@ fn build_hybrid_tree(
         }
         let s = sam.unwrap();
         let total_len = history.len() + 1 + depth;
-        let Some((end_pos, mlen)) = s.earlier_match(st_pair.0, st_pair.1, total_len) else {
-            return;
-        };
-        if mlen < 2 {
-            return;
-        }
-        let Some(next_tok) = path_token_at(history, anchor, tokens, parents, node, end_pos) else {
-            return;
-        };
-        let topk_confirmed = depth < n_slots
-            && cand[depth * top_k..(depth + 1) * top_k].contains(&next_tok);
-        let eligible = if mlen >= graft_cfg.min_match {
-            true
-        } else if mlen == 3 {
-            topk_confirmed || ema >= 0.35
-        } else if mlen == 2 {
-            graft_cfg.allow_bigram_topk && topk_confirmed
-        } else {
-            false
-        };
-        if !eligible {
+        let max_cands = graft_cfg.max_multi_cands.clamp(1, 3);
+        let min_link_match = graft_cfg.min_match.min(3);
+        let mut hits = [(0usize, 0usize, 0u32); 3];
+        let n_hits = s.earlier_matches_distinct(
+            st_pair.0,
+            st_pair.1,
+            total_len,
+            min_link_match,
+            max_cands,
+            |end_pos| path_token_at(history, anchor, tokens, parents, node, end_pos),
+            &mut hits,
+        );
+        if n_hits == 0 {
             return;
         }
-        let step_lp = lookup_step_logp(mlen, 0, topk_confirmed, ema, graft_cfg.prob_scale);
-        let lp = (base_logp + step_lp).min(base_logp - 1e-6);
-        *branches_sprouted += 1;
-        heap.push(HeapEntry {
-            logp: lp,
-            seq: *next_seq,
-            par: node,
-            kind: HeapKind::Lookup {
-                tok: next_tok,
-                src_pos: (end_pos + 1) as u32,
-                match_len: mlen.min(u16::MAX as usize) as u16,
-                rem: (graft_cfg.max_ext - 1).min(u8::MAX as usize) as u8,
-                offset: 0,
-            },
-        });
-        *next_seq = next_seq.wrapping_add(1);
+        let best_mlen = hits[0].1;
+        let mut sprouted_here = false;
+        for (rank, &(end_pos, mlen, next_tok)) in hits[..n_hits].iter().enumerate() {
+            if mlen < 2 {
+                continue;
+            }
+            let topk_confirmed = depth < n_slots
+                && cand[depth * top_k..(depth + 1) * top_k].contains(&next_tok);
+            let eligible = if mlen >= graft_cfg.min_match {
+                true
+            } else if mlen == 3 {
+                topk_confirmed || (rank == 0 && ema >= 0.35)
+            } else if mlen == 2 {
+                rank == 0 && graft_cfg.allow_bigram_topk && topk_confirmed
+            } else {
+                false
+            };
+            if !eligible {
+                continue;
+            }
+            // Calibrated multi-continuation discount keeps total branch probability mass <= 1.0
+            // so secondary continuations only displace weaker DFlash-2 tail leaves.
+            let rank_scale = match rank {
+                0 => 1.0f32,
+                1 => {
+                    if topk_confirmed {
+                        0.55
+                    } else if mlen < best_mlen {
+                        0.35
+                    } else {
+                        0.45
+                    }
+                }
+                _ => {
+                    if topk_confirmed {
+                        0.35
+                    } else if mlen < best_mlen {
+                        0.20
+                    } else {
+                        0.25
+                    }
+                }
+            };
+            let step_lp = lookup_step_logp(mlen, 0, topk_confirmed, ema, graft_cfg.prob_scale * rank_scale);
+            let lp = (base_logp + step_lp).min(base_logp - 1e-6);
+            sprouted_here = true;
+            heap.push(HeapEntry {
+                logp: lp,
+                seq: *next_seq,
+                par: node,
+                kind: HeapKind::Lookup {
+                    tok: next_tok,
+                    src_pos: (end_pos + 1) as u32,
+                    match_len: mlen.min(u16::MAX as usize) as u16,
+                    rem: (graft_cfg.max_ext - 1).min(u8::MAX as usize) as u8,
+                    offset: 0,
+                },
+            });
+            *next_seq = next_seq.wrapping_add(1);
+        }
+        if sprouted_here {
+            *branches_sprouted += 1;
+        }
     };
 
     // Seed root (anchor = node 0): DFlash-2 slot 0 + optional SAM root sprout.
@@ -1893,7 +1994,7 @@ impl CudaGlimmerEngine {
         let cold_skip_cap = tuning("LOOPY_GLIMMER_LOOKUP_COLD_SKIP_CAP", 31.) as usize;
         let adaptive_tree = env_flag("LOOPY_GLIMMER_ADAPTIVE_TREE", true);
         let adaptive_draft_ms = tuning("LOOPY_GLIMMER_ADAPTIVE_DRAFT_MS", 1.85);
-        let tree_max = (tuning("LOOPY_GLIMMER_TREE_MAX", 63.) as usize).min(GLM_MAX_TREE - 1);
+        let tree_max = (tuning("LOOPY_GLIMMER_TREE_MAX", (GLM_MAX_TREE - 1) as f32) as usize).min(GLM_MAX_TREE - 1);
         let tree_lat = TreeLatencyCurve::from_env();
         let tree_cal = TreeCalibration::from_env();
         let graft_cfg = UnifiedGraftConfig::from_env(lookup_max > 0);
@@ -2400,6 +2501,7 @@ mod lookup_tests {
             min_match: 4,
             max_ext: 16,
             max_branches: 8,
+            max_multi_cands: 3,
             prob_scale: 1.0,
             allow_bigram_topk: true,
         };
@@ -2512,6 +2614,7 @@ mod lookup_tests {
             min_match: 4,
             max_ext: 8,
             max_branches: 4,
+            max_multi_cands: 3,
             prob_scale: 1.0,
             allow_bigram_topk: true,
         };
@@ -2562,13 +2665,90 @@ mod lookup_tests {
     }
 
     #[test]
+    fn multi_continuation_sam_branches_distinct_continuations() {
+        // Repeated 4-gram [10, 11, 12, 13] appears three times with THREE distinct continuations:
+        //   [201, 202, 203], [301, 302, 303], and [401, 402, 403] (most recent).
+        let history = [
+            10u32, 11, 12, 13, 201, 202, 203, 990,
+            10, 11, 12, 13, 301, 302, 303, 991,
+            10, 11, 12, 13, 401, 402, 403, 992,
+            10, 11, 12,
+        ];
+        let anchor = 13u32;
+        let mut sam = SamLookup::default();
+        sam.update(&history);
+        let l = |p: f32| p.ln();
+        let cand = [800u32, 801, 802, 803];
+        let scores = [l(0.5), l(0.5), l(0.5), l(0.5), l(0.5), l(0.5), l(0.5), l(0.5)];
+        let graft_multi = UnifiedGraftConfig {
+            enabled: true,
+            min_match: 4,
+            max_ext: 4,
+            max_branches: 8,
+            max_multi_cands: 3,
+            prob_scale: 1.0,
+            allow_bigram_topk: true,
+        };
+        let (toks, pars, lps, _) = build_hybrid_tree(
+            &cand,
+            &scores,
+            2,
+            2,
+            31,
+            GLM_TREE_DEPTH - 1,
+            TreeCalibration::uncalibrated(),
+            None,
+            Some(&sam),
+            &history,
+            anchor,
+            graft_multi,
+            0.8,
+        );
+        verify_tree_invariants(&toks, &pars, &lps, GLM_TREE_DEPTH - 1);
+        // All 3 distinct continuations (401->402, 301->302, 201->202) should branch under root!
+        assert!(toks.contains(&401) && toks.contains(&402), "missing primary cont: {toks:?}");
+        assert!(toks.contains(&301) && toks.contains(&302), "missing 2nd cont: {toks:?}");
+        assert!(toks.contains(&201) && toks.contains(&202), "missing 3rd cont: {toks:?}");
+
+        // With max_multi_cands = 1 (LOOPY_GLIMMER_GRAFT_MULTI=0), only the most recent (401) sprouts.
+        let (toks1, pars1, lps1, _) = build_hybrid_tree(
+            &cand,
+            &scores,
+            2,
+            2,
+            31,
+            GLM_TREE_DEPTH - 1,
+            TreeCalibration::uncalibrated(),
+            None,
+            Some(&sam),
+            &history,
+            anchor,
+            UnifiedGraftConfig { max_multi_cands: 1, ..graft_multi },
+            0.8,
+        );
+        verify_tree_invariants(&toks1, &pars1, &lps1, GLM_TREE_DEPTH - 1);
+        assert!(toks1.contains(&401) && !toks1.contains(&301) && !toks1.contains(&201));
+    }
+
+    #[test]
     fn latency_curve_parsing_and_sam_long_repeat() {
         assert_eq!(TreeLatencyCurve::parse("flat").ms, TreeLatencyCurve::FLAT_5090.ms);
         assert_eq!(TreeLatencyCurve::parse("v3").ms, TreeLatencyCurve::V3_DEFAULT.ms);
-        assert_eq!(TreeLatencyCurve::parse("9.1, 9.3, 9.5, 9.8, 10.1").ms, [9.1, 9.3, 9.5, 9.8, 10.1]);
+        let p5 = TreeLatencyCurve::parse("9.1, 9.3, 9.5, 9.8, 10.1");
+        assert_eq!(&p5.ms[..5], &[9.1, 9.3, 9.5, 9.8, 10.1]);
+        assert!(p5.ms[5] > p5.ms[4] && p5.ms[6] > p5.ms[5]);
+        let p7 = TreeLatencyCurve::parse("9.0, 9.2, 9.4, 9.7, 10.0, 10.5, 11.2");
+        assert_eq!(p7.ms, [9.0, 9.2, 9.4, 9.7, 10.0, 10.5, 11.2]);
         assert_eq!(TreeLatencyCurve::parse("invalid").ms, TreeLatencyCurve::V3_DEFAULT.ms);
 
-        // Pathological long repeat: 2048 identical tokens should complete fast with exact match len 2047.
+        // Adaptive tree cut supports k=95 and k=127 when logps/room allow and R096/R128 are flat.
+        let wide_logps: Vec<f32> = (0..127).map(|i| -0.6 - 0.02 * (i as f32)).collect();
+        let cut_wide = adaptive_tree_cut(&wide_logps, 127, 1.0, p7);
+        assert!(cut_wide >= 95, "expected flat R096/R128 to pick >=95, got {cut_wide}");
+        let cut_v3 = adaptive_tree_cut(&wide_logps, 127, 1.85, TreeLatencyCurve::V3_DEFAULT);
+        assert!(cut_v3 <= 63, "v3 cliff should avoid k=95/127, got {cut_v3}");
+
+        // Pathological long repeat: 2048 identical tokens should complete fast with exact match len 2048.
         let rep = vec![42u32; 2048];
         let mut sam = SamLookup::default();
         sam.update(&rep);
