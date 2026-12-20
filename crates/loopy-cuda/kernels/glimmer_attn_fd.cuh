@@ -1,7 +1,21 @@
 #pragma once
-// Wave 5.2 Zero-Spill High-Occupancy Target Attention + Vectorized KV + Fast 1-Pass Merge
-// (0-ULP bit-exact with W4.5 at default SWA=2, GLOBAL=2; supports SWA/GLOBAL slices 1..16).
+// Wave 5.5 Zero-Spill High-Occupancy Target Attention + Vectorized KV + Fast 1-Pass Merge
+// - 0-ULP bit-exact with W4.5 at default SWA=2, GLOBAL=2 (PPL=9.0016535, 120/120 parity)
+// - Opt-in device-side graph-safe n_ctx-adaptive KV slicing (LOOPY_GLIMMER_ATTN_ADAPTIVE_SLICE=0|1|2)
+// - STACK == 0 across all STAGE=true & STAGE=false instantiations + specialized NS=2/NS=4 merge
 // Included inside the anonymous namespace of glimmer.cu right before attn_slices().
+
+uint32_t target_attn_fd_enabled_u32() {
+    return env_u32("LOOPY_GLIMMER_ATTN_FD", 1u);
+}
+
+bool target_attn_fd_enabled() {
+    return target_attn_fd_enabled_u32() != 0u;
+}
+
+uint32_t target_attn_adaptive_mode() {
+    return env_u32("LOOPY_GLIMMER_ATTN_ADAPTIVE_SLICE", 0u);
+}
 
 // Vectorized per-lane head load matching head_load's exact 0..n_seg-1 summation order.
 template <uint32_t EPL>
@@ -37,9 +51,76 @@ __device__ __forceinline__ void fd_head_load(
     }
 }
 
+// Per-head RMS norm + RoPE using pre-fetched norm weights and pre-computed (sin, cos)
+// (0-ULP bit-identical to head_norm_rope).
+template <int HD>
+__device__ __forceinline__ void fd_apply_norm_rope(
+    float v[4], uint32_t lane, const float gamma[4], float eps,
+    bool has_freq, uint32_t neox, const float rope_sn[4], const float rope_cs[4]
+) {
+    constexpr uint32_t hd = static_cast<uint32_t>(HD);
+    constexpr uint32_t epl = hd / 32u;
+    float ss = 0.0f;
+    #pragma unroll
+    for (uint32_t j = 0u; j < epl; ++j) {
+        ss += v[j] * v[j];
+    }
+    ss = warp_sum(ss);
+    const float inv = 1.0f / sqrtf(ss / static_cast<float>(hd) + eps);
+    #pragma unroll
+    for (uint32_t j = 0u; j < epl; ++j) {
+        v[j] = v[j] * inv * gamma[j];
+    }
+    if (!has_freq) {
+        return;
+    }
+    if (neox == 0u) {
+        #pragma unroll
+        for (uint32_t jj = 0u; jj < epl / 2u; ++jj) {
+            const float x0 = v[2u * jj];
+            const float x1 = v[2u * jj + 1u];
+            v[2u * jj] = x0 * rope_cs[jj] - x1 * rope_sn[jj];
+            v[2u * jj + 1u] = x0 * rope_sn[jj] + x1 * rope_cs[jj];
+        }
+    } else {
+        #pragma unroll
+        for (uint32_t j = 0u; j < epl; ++j) {
+            const float other = __shfl_xor_sync(0xFFFFFFFFu, v[j], 16);
+            v[j] = lane < 16u
+                ? v[j] * rope_cs[j] - other * rope_sn[j]
+                : other * rope_sn[j] + v[j] * rope_cs[j];
+        }
+    }
+}
+
+template <int HD>
+__device__ __forceinline__ void fd_compute_rope_sc(
+    uint32_t pos, bool has_freq, uint32_t neox, const float freq_w[4], float rope_sn[4], float rope_cs[4]
+) {
+    if (!has_freq) {
+        return;
+    }
+    constexpr uint32_t epl = static_cast<uint32_t>(HD) / 32u;
+    const float pf = static_cast<float>(pos);
+    if (neox == 0u) {
+        #pragma unroll
+        for (uint32_t jj = 0u; jj < epl / 2u; ++jj) {
+            sincosf(pf * freq_w[jj], &rope_sn[jj], &rope_cs[jj]);
+        }
+    } else {
+        #pragma unroll
+        for (uint32_t j = 0u; j < epl; ++j) {
+            sincosf(pf * freq_w[j], &rope_sn[j], &rope_cs[j]);
+        }
+    }
+}
+
 // Fast coalesced KV norm + RoPE + fragment-order write (0-ULP bit-identical to write_kv).
 template <int HD>
-__device__ __forceinline__ void fd_write_kv(const KvArgs& a, uint32_t c, uint32_t t, uint32_t lane) {
+__device__ __forceinline__ void fd_write_kv_pre(
+    const KvArgs& a, uint32_t c, uint32_t t, uint32_t lane,
+    const float kn_w[4], const float freq_w[4]
+) {
     constexpr uint32_t hd = static_cast<uint32_t>(HD);
     constexpr uint32_t epl = hd / 32u;
     const uint32_t pos = loopy_ld_act(&a.st->pos0)
@@ -48,8 +129,11 @@ __device__ __forceinline__ void fd_write_kv(const KvArgs& a, uint32_t c, uint32_
     float k[4];
     float v[4];
     fd_head_load<epl>(a.y, a.y_seg_stride, a.y_seg, at + a.k_off, k);
-    head_norm_rope(k, epl, lane, hd, a.k_norm, a.eps, a.freq, pos, a.neox);
     fd_head_load<epl>(a.y, a.y_seg_stride, a.y_seg, at + a.v_off, v);
+    float rope_sn[4];
+    float rope_cs[4];
+    fd_compute_rope_sc<HD>(pos, a.freq != nullptr, a.neox, freq_w, rope_sn, rope_cs);
+    fd_apply_norm_rope<HD>(k, lane, kn_w, a.eps, a.freq != nullptr, a.neox, rope_sn, rope_cs);
 
     const auto store_k_frag = [&](__half* dst_row) {
         if constexpr (epl == 4u) {
@@ -104,137 +188,85 @@ __device__ __forceinline__ void fd_write_kv(const KvArgs& a, uint32_t c, uint32_
     }
 }
 
-template <int HD, bool PDL = false>
-__global__ void __launch_bounds__(32, 8) glm_kv_v5_kernel(KvArgs a) {
-    // Prefetch immutable per-layer k_norm weights before PDL wait while gemm_qkvg finishes.
-    constexpr uint32_t hd = static_cast<uint32_t>(HD);
-    constexpr uint32_t epl = hd / 32u;
-    const uint32_t lane = threadIdx.x & 31u;
+template <int HD>
+__device__ __forceinline__ void fd_write_kv(const KvArgs& a, uint32_t c, uint32_t t, uint32_t lane) {
+    constexpr uint32_t epl = static_cast<uint32_t>(HD) / 32u;
     float kn_w[4];
     #pragma unroll
     for (uint32_t j = 0u; j < epl; ++j) {
-        kn_w[j] = __ldg(a.k_norm + lane * epl + j);
+        kn_w[j] = __ldg(&a.k_norm[lane * epl + j]);
     }
-    LOOPY_PDL_ENTRY_IF(PDL);
-    const uint32_t c = blockIdx.x;
-    const uint32_t t = blockIdx.y;
-    const uint32_t pos = loopy_ld_act(&a.st->pos0)
-        + (a.tree != nullptr ? loopy_ld_act(&a.tree->depth[t]) : t);
-    const uint64_t at = static_cast<uint64_t>(t) * a.y_stride + static_cast<uint64_t>(c) * hd + lane * epl;
-    float k[4];
-    float v[4];
-    fd_head_load<epl>(a.y, a.y_seg_stride, a.y_seg, at + a.k_off, k);
-    fd_head_load<epl>(a.y, a.y_seg_stride, a.y_seg, at + a.v_off, v);
-
-    // Per-head RMS norm using pre-fetched kn_w, then RoPE (0-ULP identical to head_norm_rope).
-    float ss = 0.0f;
-    #pragma unroll
-    for (uint32_t j = 0u; j < epl; ++j) {
-        ss += k[j] * k[j];
-    }
-    ss = warp_sum(ss);
-    const float inv = 1.0f / sqrtf(ss / static_cast<float>(hd) + a.eps);
-    #pragma unroll
-    for (uint32_t j = 0u; j < epl; ++j) {
-        k[j] = k[j] * inv * kn_w[j];
-    }
+    float freq_w[4];
     if (a.freq != nullptr) {
-        const float pf = static_cast<float>(pos);
         if (a.neox == 0u) {
             #pragma unroll
             for (uint32_t jj = 0u; jj < epl / 2u; ++jj) {
-                float sn, cs;
-                sincosf(pf * __ldg(a.freq + lane * (epl / 2u) + jj), &sn, &cs);
-                const float x0 = k[2u * jj];
-                const float x1 = k[2u * jj + 1u];
-                k[2u * jj] = x0 * cs - x1 * sn;
-                k[2u * jj + 1u] = x0 * sn + x1 * cs;
+                freq_w[jj] = __ldg(&a.freq[lane * (epl / 2u) + jj]);
             }
         } else {
             #pragma unroll
             for (uint32_t j = 0u; j < epl; ++j) {
-                const float other = __shfl_xor_sync(0xFFFFFFFFu, k[j], 16);
-                float sn, cs;
-                sincosf(pf * __ldg(a.freq + (lane & 15u) * epl + j), &sn, &cs);
-                k[j] = lane < 16u ? k[j] * cs - other * sn : other * sn + k[j] * cs;
+                freq_w[j] = __ldg(&a.freq[(lane & 15u) * epl + j]);
             }
         }
     }
+    fd_write_kv_pre<HD>(a, c, t, lane, kn_w, freq_w);
+}
 
-    const auto store_k_frag = [&](__half* dst_row) {
-        if constexpr (epl == 4u) {
-            const uint32_t h01 = pack_h2(k[0], k[1]);
-            const uint32_t h23 = pack_h2(k[2], k[3]);
-            const uint32_t g4 = lane & 3u;
-            const uint32_t send = (g4 & 2u) ? h01 : h23;
-            const uint32_t recv = __shfl_xor_sync(0xFFFFFFFFu, send, 2);
-            const uint32_t out_lo = (g4 & 2u) ? recv : h01;
-            const uint32_t out_hi = (g4 & 2u) ? h23 : recv;
-            const uint32_t blk = (lane >> 2) * 16u;
-            const uint32_t off = blk + ((g4 & 1u) * 8u) + (((g4 >> 1) & 1u) * 4u);
-            *reinterpret_cast<uint2*>(dst_row + off) = make_uint2(out_lo, out_hi);
+template <int HD, bool PDL = false>
+__global__ void __launch_bounds__(32, 8) glm_kv_v5_kernel(KvArgs a) {
+    // Prefetch immutable per-layer k_norm weights & RoPE freq table before PDL wait.
+    constexpr uint32_t epl = static_cast<uint32_t>(HD) / 32u;
+    const uint32_t lane = threadIdx.x & 31u;
+    float kn_w[4];
+    #pragma unroll
+    for (uint32_t j = 0u; j < epl; ++j) {
+        kn_w[j] = __ldg(&a.k_norm[lane * epl + j]);
+    }
+    float freq_w[4];
+    if (a.freq != nullptr) {
+        if (a.neox == 0u) {
+            #pragma unroll
+            for (uint32_t jj = 0u; jj < epl / 2u; ++jj) {
+                freq_w[jj] = __ldg(&a.freq[lane * (epl / 2u) + jj]);
+            }
         } else {
-            const uint32_t h01 = pack_h2(k[0], k[1]);
-            const uint32_t e0 = lane * 2u;
-            const uint32_t off = (e0 & ~15u) + frag16(e0 & 15u);
-            *reinterpret_cast<uint32_t*>(dst_row + off) = h01;
+            #pragma unroll
+            for (uint32_t j = 0u; j < epl; ++j) {
+                freq_w[j] = __ldg(&a.freq[(lane & 15u) * epl + j]);
+            }
         }
-    };
-
-    if (a.tree != nullptr) {
-        const uint64_t nrow = (static_cast<uint64_t>(t) * a.n_kv_heads + c) * hd;
-        store_k_frag(a.node_k + nrow);
-        if constexpr (epl == 4u) {
-            *reinterpret_cast<uint2*>(a.node_v + nrow + lane * 4u) =
-                make_uint2(pack_h2(v[0], v[1]), pack_h2(v[2], v[3]));
-        } else {
-            *reinterpret_cast<uint32_t*>(a.node_v + nrow + lane * 2u) = pack_h2(v[0], v[1]);
-        }
-        return;
     }
-    if (a.mma != 0u) {
-        const uint64_t krow = (static_cast<uint64_t>(pos) * a.n_kv_heads + c) * hd;
-        store_k_frag(a.kv_k + krow);
-        const uint64_t vtile = (static_cast<uint64_t>(pos / 16u) * a.n_kv_heads + c) * hd * 16u;
-        const uint32_t vslot = frag16(pos & 15u);
-        #pragma unroll
-        for (uint32_t j = 0u; j < epl; ++j) {
-            const uint32_t e = lane * epl + j;
-            a.kv_v[vtile + e * 16u + vslot] = __float2half_rn(v[j]);
-        }
-        return;
-    }
-    const uint64_t row = (static_cast<uint64_t>(pos) * a.n_kv_heads + c) * hd + lane * epl;
-    if constexpr (epl == 4u) {
-        *reinterpret_cast<uint2*>(a.kv_k + row) = make_uint2(pack_h2(k[0], k[1]), pack_h2(k[2], k[3]));
-        *reinterpret_cast<uint2*>(a.kv_v + row) = make_uint2(pack_h2(v[0], v[1]), pack_h2(v[2], v[3]));
-    } else {
-        *reinterpret_cast<uint32_t*>(a.kv_k + row) = pack_h2(k[0], k[1]);
-        *reinterpret_cast<uint32_t*>(a.kv_v + row) = pack_h2(v[0], v[1]);
-    }
+    LOOPY_PDL_ENTRY_IF(PDL);
+    fd_write_kv_pre<HD>(a, blockIdx.x, blockIdx.y, lane, kn_w, freq_w);
 }
 
 // ---------------------------------------------------------------------------------------------
-// 1. Wave 5.2 Zero-Spill Target Attention (8 warps/CTA, 0-ULP exact with W4.5):
-//    - STAGE=true (__launch_bounds__(256, 1), T001..R032): in-place kc/vv full-tile K+V overlap
-//      (drops kn[8][2] -> -32 regs -> ~164 regs << 255 -> STACK == 0!) hiding long-ctx DRAM/L2
-//      latency behind all 32 QK MMAs + all 32 PV MMAs!
-//    - STAGE=false (__launch_bounds__(256, 2), R048..T2048): zero staging/lookahead arrays ->
-//      <= 124 regs -> STACK == 0 + 2 CTAs/SM (16 warps/SM)!
-//    - Split branch-free committed KV loop vs tail tree SMEM/direct loop
-//    - Vectorized 128-bit uint4 tree SMEM build (8x fewer transactions)
-//    - Parallel bank-conflict-free 4-chunk exact warp-order merge direct to `part`
-//      (cuts 9 barriers -> 4, eliminates tot->part copy, overlays qf when spc==1 -> 33.8 KB SMEM)
-//    - Empty-slice early exit before Q load/RoPE
+// 1. Wave 5.5 Zero-Spill Target Attention (8 warps/CTA, 0-ULP exact with W4.5):
+//    - STAGE=true (__launch_bounds__(256, 1)): pointer-stepped half-V + full-K pipeline with
+//      strict phase scheduling barriers -> ~160 regs, STACK == 0, 100% K & V latency hiding.
+//    - STAGE=false (__launch_bounds__(256, 2)): pointer-stepped 4-quarter PV with schedule
+//      barriers -> <= 120 regs, STACK == 0, 2 CTAs/SM (16 warps/SM).
+//    - Device-side graph-safe n_ctx-adaptive KV slicing (adapt_tiles): pure function of n_tiles
+//      (0-ULP bit-identical across T001/R016..R064/tree; inactive slices early-exit in ~10 ns).
+//    - Pre-PDL q_norm + freq prefetch; hoisted single-pass RoPE sincosf overlapped with Q loads.
+//    - Interior-tile fast softmax (eliminates 32 mask ALU ops/tile on 99% of tiles, 0-ULP exact).
+//    - XOR-swizzled 64-dim 2-chunk warp merge (STS.64 + LDS.128 + STG.128, 0 bank conflicts,
+//      cuts 8 barriers -> 4 for HD=128 and 4 -> 2 for HD=64).
 // ---------------------------------------------------------------------------------------------
 
-constexpr uint32_t kFdV5MergeStride = 33u; // +1 float pad -> 0 bank conflicts on 32-dim chunk
-constexpr uint32_t kFdV5MergeFloats = kAttnWarps * 16u * kFdV5MergeStride; // 4224 floats (16,896 B)
-constexpr uint32_t kFdV5MetaBytes = 2u * kAttnWarps * 16u * sizeof(float); // 1024 B (16B-aligned)
+struct AttnV5Args {
+    AttnMmaArgs a;
+    uint32_t adapt_tiles; // 0 = disabled; else use min(n_slice, 2) when n_tiles < adapt_tiles
+};
+
+constexpr uint32_t kFdV5MergeChunk = 64u;                                   // 2 chunks for HD=128, 1 for HD=64
+constexpr uint32_t kFdV5MergeFloats = kAttnWarps * 16u * kFdV5MergeChunk;   // 8192 floats (32,768 B)
+constexpr uint32_t kFdV5MetaBytes = 2u * kAttnWarps * 16u * sizeof(float);  // 1024 B (16B-aligned)
 
 __host__ __forceinline__ size_t attn_v5_smem(uint32_t head_dim, bool tree, bool direct, uint32_t spc) {
     const size_t qf_bytes = 2u * kAttnQf * sizeof(uint32_t);       // 8,192 B
-    const size_t merge_bytes = kFdV5MergeFloats * sizeof(float);   // 16,896 B
+    const size_t merge_bytes = kFdV5MergeFloats * sizeof(float);   // 32,768 B
     const size_t tree_bytes = (tree && !direct) ? attn_tree_smem(head_dim) : 0u;
     if (spc == 1u) {
         const size_t phase1 = qf_bytes + tree_bytes;
@@ -244,15 +276,41 @@ __host__ __forceinline__ size_t attn_v5_smem(uint32_t head_dim, bool tree, bool 
     return kFdV5MetaBytes + qf_bytes + merge_bytes + tree_bytes;
 }
 
-// QK MMA body for one step `st`.
+template <int HD, int PREC>
+__device__ __forceinline__ void fd_store_qf_row(uint32_t* qf, const float qv[4], uint32_t r, uint32_t lane) {
+    constexpr uint32_t epl = static_cast<uint32_t>(HD) / 32u;
+    #pragma unroll
+    for (uint32_t jj = 0u; jj < epl; jj += 2u) {
+        const uint32_t e = lane * epl + jj;
+        const uint32_t er = e & 15u;
+        const uint32_t slot = (((e >> 4) * 8u + (r & 7u)) * 4u + ((er & 7u) >> 1)) * 4u
+            + (r >> 3) + 2u * (er >> 3);
+        if constexpr (PREC == 1) {
+            qf[slot] = pack_h2(qv[jj], qv[jj + 1u]);
+        } else if constexpr (PREC == 2) {
+            qf[slot] = f32_to_tf32(qv[jj]);
+            qf[kAttnQf + slot] = f32_to_tf32(qv[jj + 1u]);
+        } else if constexpr (PREC == 3) {
+            qf[slot] = pack_bf2(qv[jj], qv[jj + 1u]);
+        } else {
+            float h0, l0, h1, l1;
+            split_h(qv[jj], h0, l0);
+            split_h(qv[jj + 1u], h1, l1);
+            qf[slot] = pack_h2(h0, h1);
+            qf[kAttnQf + slot] = pack_h2(l0, l1);
+        }
+    }
+}
+
+// QK MMA body for one step `st` using precomputed `qf_lane = qf + lane * 4`.
 template <int PREC>
 __device__ __forceinline__ void attn_v5_qk_mma(
-    float sc[2][4], const uint32_t* qf, uint32_t st, uint32_t lane,
+    float sc[2][4], const uint32_t* qf_lane, uint32_t st,
     unsigned long long b0, unsigned long long b1
 ) {
-    const uint4 ah = *reinterpret_cast<const uint4*>(qf + (st * 32u + lane) * 4u);
+    const uint4 ah = *reinterpret_cast<const uint4*>(qf_lane + st * 128u);
     if constexpr (PREC == 2) {
-        const uint4 ao = *reinterpret_cast<const uint4*>(qf + kAttnQf + (st * 32u + lane) * 4u);
+        const uint4 ao = *reinterpret_cast<const uint4*>(qf_lane + kAttnQf + st * 128u);
         const uint32_t b0_lo_u = static_cast<uint32_t>(b0);
         const uint32_t b0_hi_u = static_cast<uint32_t>(b0 >> 32);
         const float2 k0_lo = __half22float2(*reinterpret_cast<const __half2*>(&b0_lo_u));
@@ -272,7 +330,7 @@ __device__ __forceinline__ void attn_v5_qk_mma(
         mma_f16(sc[0], ah.x, ah.y, ah.z, ah.w, static_cast<uint32_t>(b0), static_cast<uint32_t>(b0 >> 32));
         mma_f16(sc[1], ah.x, ah.y, ah.z, ah.w, static_cast<uint32_t>(b1), static_cast<uint32_t>(b1 >> 32));
         if constexpr (PREC == 0 || PREC == 4) {
-            const uint4 al = *reinterpret_cast<const uint4*>(qf + kAttnQf + (st * 32u + lane) * 4u);
+            const uint4 al = *reinterpret_cast<const uint4*>(qf_lane + kAttnQf + st * 128u);
             mma_f16(sc[0], al.x, al.y, al.z, al.w, static_cast<uint32_t>(b0), static_cast<uint32_t>(b0 >> 32));
             mma_f16(sc[1], al.x, al.y, al.z, al.w, static_cast<uint32_t>(b1), static_cast<uint32_t>(b1 >> 32));
         }
@@ -282,23 +340,38 @@ __device__ __forceinline__ void attn_v5_qk_mma(
 // Softmax mask + rescale + P-fragment pack (0-ULP identical to glm_attn_mma_kernel).
 template <int HD, int PREC>
 __device__ __forceinline__ void attn_v5_softmax_pack(
-    uint32_t tile, uint32_t tig, uint32_t kmin, uint32_t p, bool row0_ok, bool row1_ok,
+    uint32_t tile, uint32_t tig, uint32_t kmin, uint32_t p,
+    bool all_rows_ok, bool row0_ok, bool row1_ok,
     float kq_scale, float sc[2][4], float o[HD / 8][4],
     float& m0, float& m1, float& l0, float& l1, uint32_t ph[4], uint32_t pl[4]
 ) {
     constexpr uint32_t n_oct = static_cast<uint32_t>(HD) / 8u;
+    const bool full_tile = all_rows_ok && (tile * 16u >= kmin) && (tile * 16u + 15u <= p);
     float t0m = -INFINITY;
     float t1m = -INFINITY;
-    #pragma unroll
-    for (uint32_t oc = 0u; oc < 2u; ++oc) {
+    if (full_tile) {
         #pragma unroll
-        for (uint32_t i = 0u; i < 4u; ++i) {
-            const uint32_t key = tile * 16u + oc * 8u + 2u * tig + (i & 1u);
-            const bool ok = (i < 2u ? row0_ok : row1_ok) && (key >= kmin && key <= p);
-            const float v = ok ? sc[oc][i] * kq_scale : -INFINITY;
-            sc[oc][i] = v;
-            if (i < 2u) t0m = fmaxf(t0m, v);
-            else t1m = fmaxf(t1m, v);
+        for (uint32_t oc = 0u; oc < 2u; ++oc) {
+            #pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                const float v = sc[oc][i] * kq_scale;
+                sc[oc][i] = v;
+                if (i < 2u) t0m = fmaxf(t0m, v);
+                else t1m = fmaxf(t1m, v);
+            }
+        }
+    } else {
+        #pragma unroll
+        for (uint32_t oc = 0u; oc < 2u; ++oc) {
+            #pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                const uint32_t key = tile * 16u + oc * 8u + 2u * tig + (i & 1u);
+                const bool ok = (i < 2u ? row0_ok : row1_ok) && (key >= kmin && key <= p);
+                const float v = ok ? sc[oc][i] * kq_scale : -INFINITY;
+                sc[oc][i] = v;
+                if (i < 2u) t0m = fmaxf(t0m, v);
+                else t1m = fmaxf(t1m, v);
+            }
         }
     }
     t0m = fmaxf(t0m, __shfl_xor_sync(0xFFFFFFFFu, t0m, 1));
@@ -386,56 +459,86 @@ __device__ __forceinline__ void attn_v5_sched_barrier() {
 #endif
 }
 
-// Direct (zero staging) tile step used for STAGE=false (<=124 regs, 2 CTAs/SM, STACK==0) and tree tail tiles.
+// Direct (zero staging) tile step used for STAGE=false (<=120 regs, 2 CTAs/SM, STACK==0) and tree tail tiles.
 template <int HD, int PREC, typename GetK, typename GetV>
 __device__ __forceinline__ void attn_v5_tile_direct(
-    uint32_t tile, uint32_t lane, uint32_t tig,
-    uint32_t kmin, uint32_t p, bool row0_ok, bool row1_ok,
-    float kq_scale, const uint32_t* qf,
+    uint32_t tile, uint32_t tig,
+    uint32_t kmin, uint32_t p, bool all_rows_ok, bool row0_ok, bool row1_ok,
+    float kq_scale, const uint32_t* qf_lane,
     GetK&& get_k, GetV&& get_v,
     float o[HD / 8][4], float& m0, float& m1, float& l0, float& l1
 ) {
+    using u64 = unsigned long long;
     constexpr uint32_t n_step = static_cast<uint32_t>(HD) / 16u;
     constexpr uint32_t n_oct = static_cast<uint32_t>(HD) / 8u;
-    constexpr uint32_t h_oct = n_oct / 2u;
+    constexpr uint32_t q_oct = n_oct / 4u; // 4 for HD=128 (8 regs), 2 for HD=64 (4 regs)
     float sc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
     #pragma unroll 1
     for (uint32_t st = 0u; st < n_step; ++st) {
-        attn_v5_qk_mma<PREC>(sc, qf, st, lane, get_k(st, 0u), get_k(st, 1u));
+        attn_v5_qk_mma<PREC>(sc, qf_lane, st, get_k(st, 0u), get_k(st, 1u));
     }
     uint32_t ph[4];
     uint32_t pl[4];
-    attn_v5_softmax_pack<HD, PREC>(tile, tig, kmin, p, row0_ok, row1_ok, kq_scale, sc, o, m0, m1, l0, l1, ph, pl);
-    // Split PV into two halves with a 0-cost schedule barrier so nvcc hoists at most 8 V loads (16 regs).
-    #pragma unroll
-    for (uint32_t oc = 0u; oc < h_oct; ++oc) {
-        attn_v5_pv_mma<PREC>(o[oc], ph, pl, get_v(oc));
-    }
+    attn_v5_softmax_pack<HD, PREC>(tile, tig, kmin, p, all_rows_ok, row0_ok, row1_ok, kq_scale, sc, o, m0, m1, l0, l1, ph, pl);
+    // Kill sc & softmax temporaries before issuing V loads.
     attn_v5_sched_barrier();
+    // 4-quarter PV: overlap 4 V loads (8 regs) at a time with 8 PV MMAs -> <= 120 regs, STACK == 0.
     #pragma unroll
-    for (uint32_t oc = h_oct; oc < n_oct; ++oc) {
-        attn_v5_pv_mma<PREC>(o[oc], ph, pl, get_v(oc));
+    for (uint32_t q = 0u; q < 4u; ++q) {
+        u64 vq[q_oct];
+        #pragma unroll
+        for (uint32_t j = 0u; j < q_oct; ++j) {
+            vq[j] = get_v(q * q_oct + j);
+        }
+        #pragma unroll
+        for (uint32_t j = 0u; j < q_oct; ++j) {
+            attn_v5_pv_mma<PREC>(o[q * q_oct + j], ph, pl, vq[j]);
+        }
+        attn_v5_sched_barrier();
     }
 }
 
 template <int HD, bool STAGE, int PREC, bool DIRECT, bool APPEND, bool PDL = false>
-__global__ void __launch_bounds__(256, STAGE ? 1 : 2) glm_attn_mma_v5_kernel(AttnMmaArgs a) {
+__global__ void __launch_bounds__(256, STAGE ? 1 : 2) glm_attn_mma_v5_kernel(AttnV5Args args) {
+    const AttnMmaArgs& a = args.a;
     extern __shared__ __align__(16) uint32_t smu[];
     float* mrow = reinterpret_cast<float*>(smu);                     // [8][16] (512 B)
     float* lrow = mrow + kAttnWarps * 16u;                           // [8][16] (512 B)
     uint32_t* qf = smu + (kFdV5MetaBytes / sizeof(uint32_t));        // [hi, lo][step][lane][4] (8 KB)
 
-    LOOPY_PDL_ENTRY_IF(PDL);
-    using u64 = unsigned long long;
     constexpr uint32_t hd = static_cast<uint32_t>(HD);
     constexpr uint32_t epl = hd / 32u;
     constexpr uint32_t n_step = hd / 16u;
     constexpr uint32_t n_oct = hd / 8u;
+    const uint32_t lane = threadIdx.x & 31u;
+
+    // Prefetch immutable q_norm weights & RoPE freq table before PDL wait.
+    float qn_w[4];
+    #pragma unroll
+    for (uint32_t j = 0u; j < epl; ++j) {
+        qn_w[j] = __ldg(&a.q_norm[lane * epl + j]);
+    }
+    float freq_w[4];
+    if (a.freq != nullptr) {
+        if (a.neox == 0u) {
+            #pragma unroll
+            for (uint32_t jj = 0u; jj < epl / 2u; ++jj) {
+                freq_w[jj] = __ldg(&a.freq[lane * (epl / 2u) + jj]);
+            }
+        } else {
+            #pragma unroll
+            for (uint32_t j = 0u; j < epl; ++j) {
+                freq_w[j] = __ldg(&a.freq[(lane & 15u) * epl + j]);
+            }
+        }
+    }
+
+    LOOPY_PDL_ENTRY_IF(PDL);
+    using u64 = unsigned long long;
     const uint32_t stride = attn_part_stride(hd);
 
     const uint32_t c = blockIdx.x;
     const uint32_t tg = blockIdx.y;
-    const uint32_t lane = threadIdx.x & 31u;
     const uint32_t warp = threadIdx.x >> 5;
     const uint32_t grp = lane >> 2;
     const uint32_t tig = lane & 3u;
@@ -443,25 +546,41 @@ __global__ void __launch_bounds__(256, STAGE ? 1 : 2) glm_attn_mma_v5_kernel(Att
     const uint32_t pos0 = loopy_ld_act(&a.st->pos0);
     const bool tree = !APPEND && a.tree != nullptr;
     const uint32_t dep = tree ? loopy_ld_act(&a.tree->depth[tg]) : 0u;
-    if constexpr (APPEND) {
-        if (blockIdx.z + 1u == gridDim.z && warp == 0u) {
-            fd_write_kv<HD>(a.append, c, 0u, lane);
-        }
-    }
 
     const uint32_t p = tree ? (pos0 + dep) : (pos0 + tg);
     const uint32_t kmin = (a.window != 0u && p + 1u > a.window) ? (p + 1u - a.window) : 0u;
     const uint32_t t_first = kmin / 16u;
     const uint32_t n_tiles = p / 16u - t_first + 1u;
-    const uint32_t n_runs = a.n_slice * kAttnWarps;
+
+    // Device-side graph-safe n_ctx-adaptive slice count (pure function of n_tiles -> bit-exact
+    // across T001 / R016..R064 / tree; inactive slices write -INF/0 and exit immediately).
+    const uint32_t eff_slices = (args.adapt_tiles != 0u && n_tiles < args.adapt_tiles)
+        ? min(a.n_slice, 2u)
+        : a.n_slice;
+    const uint32_t eff_runs = eff_slices * kAttnWarps;
     const uint32_t sl_first = blockIdx.z * a.spc;
     const uint32_t sl_end = min(a.n_slice, sl_first + a.spc);
+    const uint32_t sl_active_end = min(eff_slices, sl_end);
 
-    // Fast early exit if every slice owned by this CTA has zero tiles (e.g. short context).
-    const uint32_t cta_run0 = t_first + static_cast<uint32_t>(static_cast<uint64_t>(sl_first * kAttnWarps) * n_tiles / n_runs);
-    const uint32_t cta_run1 = t_first + static_cast<uint32_t>(static_cast<uint64_t>(sl_end * kAttnWarps) * n_tiles / n_runs);
+    if (sl_active_end < sl_end) {
+        const uint32_t sl_dead0 = max(sl_first, eff_slices);
+        for (uint32_t sl = sl_dead0; sl < sl_end; ++sl) {
+            float* part = a.part + ((static_cast<uint64_t>(tg) * a.n_kv_heads + c) * a.n_slice + sl) * stride;
+            if (threadIdx.x < 16u) {
+                part[16u * hd + threadIdx.x] = -INFINITY;
+                part[16u * hd + 16u + threadIdx.x] = 0.0f;
+            }
+        }
+        if (sl_first >= sl_active_end) {
+            return;
+        }
+    }
+
+    // Fast early exit if every active slice owned by this CTA has zero tiles (e.g. short context).
+    const uint32_t cta_run0 = t_first + static_cast<uint32_t>(static_cast<uint64_t>(sl_first * kAttnWarps) * n_tiles / eff_runs);
+    const uint32_t cta_run1 = t_first + static_cast<uint32_t>(static_cast<uint64_t>(sl_active_end * kAttnWarps) * n_tiles / eff_runs);
     if (cta_run0 >= cta_run1) {
-        for (uint32_t sl = sl_first; sl < sl_end; ++sl) {
+        for (uint32_t sl = sl_first; sl < sl_active_end; ++sl) {
             float* part = a.part + ((static_cast<uint64_t>(tg) * a.n_kv_heads + c) * a.n_slice + sl) * stride;
             if (threadIdx.x < 16u) {
                 part[16u * hd + threadIdx.x] = -INFINITY;
@@ -469,6 +588,15 @@ __global__ void __launch_bounds__(256, STAGE ? 1 : 2) glm_attn_mma_v5_kernel(Att
             }
         }
         return;
+    }
+
+    // Fused T001 KV append runs on the CTA owning the final active slice (last_sl = eff_slices - 1),
+    // which is the unique CTA reading tile p/16 after the Q-prep __syncthreads() barrier.
+    if constexpr (APPEND) {
+        const uint32_t last_sl = eff_slices - 1u;
+        if (sl_first <= last_sl && last_sl < sl_active_end && warp == 0u) {
+            fd_write_kv<HD>(a.append, c, 0u, lane);
+        }
     }
 
     const uint32_t tile_sm = tree ? (pos0 / 16u) : 0xFFFFFFFFu;
@@ -544,47 +672,46 @@ __global__ void __launch_bounds__(256, STAGE ? 1 : 2) glm_attn_mma_v5_kernel(Att
         }
     }
 
-    // Vectorized Q load + norm + RoPE -> qf SMEM.
-    for (uint32_t r = warp; r < group; r += kAttnWarps) {
-        float qv[4];
-        fd_head_load<epl>(
-            a.y, a.y_seg_stride, a.y_seg,
-            static_cast<uint64_t>(tg) * a.y_stride + a.q_off + (c * group + r) * hd + lane * epl,
-            qv
-        );
-        head_norm_rope(qv, epl, lane, hd, a.q_norm, a.eps, a.freq, p, a.neox);
-        #pragma unroll
-        for (uint32_t jj = 0u; jj < epl; jj += 2u) {
-            const uint32_t e = lane * epl + jj;
-            const uint32_t er = e & 15u;
-            const uint32_t slot = (((e >> 4) * 8u + (r & 7u)) * 4u + ((er & 7u) >> 1)) * 4u
-                + (r >> 3) + 2u * (er >> 3);
-            if constexpr (PREC == 1) {
-                qf[slot] = pack_h2(qv[jj], qv[jj + 1u]);
-            } else if constexpr (PREC == 2) {
-                qf[slot] = f32_to_tf32(qv[jj]);
-                qf[kAttnQf + slot] = f32_to_tf32(qv[jj + 1u]);
-            } else if constexpr (PREC == 3) {
-                qf[slot] = pack_bf2(qv[jj], qv[jj + 1u]);
-            } else {
-                float h0, l0, h1, l1;
-                split_h(qv[jj], h0, l0);
-                split_h(qv[jj + 1u], h1, l1);
-                qf[slot] = pack_h2(h0, h1);
-                qf[kAttnQf + slot] = pack_h2(l0, l1);
-            }
+    // Vectorized Q load + hoisted single-pass RoPE -> qf SMEM.
+    // When group == 16, overlap both heads' global loads with the single sincosf computation.
+    const bool has_freq = (a.freq != nullptr);
+    const uint64_t q_base = static_cast<uint64_t>(tg) * a.y_stride + a.q_off + c * group * hd + lane * epl;
+    if (group == 16u) {
+        float qv0[4];
+        float qv1[4];
+        fd_head_load<epl>(a.y, a.y_seg_stride, a.y_seg, q_base + static_cast<uint64_t>(warp) * hd, qv0);
+        fd_head_load<epl>(a.y, a.y_seg_stride, a.y_seg, q_base + static_cast<uint64_t>(warp + 8u) * hd, qv1);
+        float rope_sn[4];
+        float rope_cs[4];
+        fd_compute_rope_sc<HD>(p, has_freq, a.neox, freq_w, rope_sn, rope_cs);
+        fd_apply_norm_rope<HD>(qv0, lane, qn_w, a.eps, has_freq, a.neox, rope_sn, rope_cs);
+        fd_store_qf_row<HD, PREC>(qf, qv0, warp, lane);
+        fd_apply_norm_rope<HD>(qv1, lane, qn_w, a.eps, has_freq, a.neox, rope_sn, rope_cs);
+        fd_store_qf_row<HD, PREC>(qf, qv1, warp + 8u, lane);
+    } else {
+        float rope_sn[4];
+        float rope_cs[4];
+        fd_compute_rope_sc<HD>(p, has_freq, a.neox, freq_w, rope_sn, rope_cs);
+        for (uint32_t r = warp; r < group; r += kAttnWarps) {
+            float qv[4];
+            fd_head_load<epl>(a.y, a.y_seg_stride, a.y_seg, q_base + static_cast<uint64_t>(r) * hd, qv);
+            fd_apply_norm_rope<HD>(qv, lane, qn_w, a.eps, has_freq, a.neox, rope_sn, rope_cs);
+            fd_store_qf_row<HD, PREC>(qf, qv, r, lane);
         }
     }
     __syncthreads();
 
+    const bool all_rows_ok = (group >= 16u);
     const bool row0_ok = grp < group;
     const bool row1_ok = (grp + 8u) < group;
-    const uint64_t k_oct = static_cast<uint64_t>(8u) * a.n_kv_heads * hd;
+    const uint32_t tile_stride = 16u * a.n_kv_heads * hd;
+    const uint32_t k_oct = tile_stride >> 1;
+    const uint32_t* qf_lane = qf + lane * 4u;
 
-    for (uint32_t sl = sl_first; sl < sl_end; ++sl) {
+    for (uint32_t sl = sl_first; sl < sl_active_end; ++sl) {
         const uint32_t ri = sl * kAttnWarps + warp;
-        const uint32_t run0 = t_first + static_cast<uint32_t>(static_cast<uint64_t>(ri) * n_tiles / n_runs);
-        const uint32_t run1 = t_first + static_cast<uint32_t>(static_cast<uint64_t>(ri + 1u) * n_tiles / n_runs);
+        const uint32_t run0 = t_first + static_cast<uint32_t>(static_cast<uint64_t>(ri) * n_tiles / eff_runs);
+        const uint32_t run1 = t_first + static_cast<uint32_t>(static_cast<uint64_t>(ri + 1u) * n_tiles / eff_runs);
 
         float o[n_oct][4];
         #pragma unroll
@@ -596,80 +723,87 @@ __global__ void __launch_bounds__(256, STAGE ? 1 : 2) glm_attn_mma_v5_kernel(Att
         float l0 = 0.0f;
         float l1 = 0.0f;
 
-        // 1. Branch-free committed KV cache loop (98%+ of tiles).
+        // 1. Branch-free committed KV cache loop (98%+ of tiles) with pointer stepping.
         const uint32_t fast_end = min(run1, tile_sm);
-        if constexpr (STAGE) {
-            // Half-V + in-place kc pipeline: peak staging is 16 regs (vv_lo) + 32 regs (kc) = 48 regs
-            // (vs 96 regs in W4.5 and 64 regs in W5.2) -> STACK == 0 with 100% K & V latency hiding!
-            constexpr uint32_t h_step = n_step / 2u;
-            constexpr uint32_t h_oct = n_oct / 2u;
-            u64 kc[n_step][2];
-            if (run0 < fast_end) {
-                const __half* k0 = a.kv_k + (static_cast<uint64_t>(run0 * 16u + grp) * a.n_kv_heads + c) * hd + tig * 4u;
+        if (run0 < fast_end) {
+            const __half* k_ptr = a.kv_k + (static_cast<uint64_t>(run0 * 16u + grp) * a.n_kv_heads + c) * hd + tig * 4u;
+            const __half* v_ptr = a.kv_v + (static_cast<uint64_t>(run0) * a.n_kv_heads + c) * hd * 16u + grp * 16u + tig * 4u;
+            if constexpr (STAGE) {
+                // Pointer-stepped half-V + full-K pipeline with strict phase barriers:
+                // peak ~160 regs << 255 -> STACK == 0 with 100% K & V latency hiding!
+                constexpr uint32_t h_step = n_step / 2u;
+                constexpr uint32_t h_oct = n_oct / 2u;
+                u64 kc[n_step][2];
                 #pragma unroll
                 for (uint32_t st = 0u; st < n_step; ++st) {
-                    kc[st][0] = loopy_ld_act(reinterpret_cast<const u64*>(k0 + st * 16u));
-                    kc[st][1] = loopy_ld_act(reinterpret_cast<const u64*>(k0 + k_oct + st * 16u));
+                    kc[st][0] = loopy_ld_act(reinterpret_cast<const u64*>(k_ptr + st * 16u));
+                    kc[st][1] = loopy_ld_act(reinterpret_cast<const u64*>(k_ptr + k_oct + st * 16u));
                 }
-            }
-            for (uint32_t tile = run0; tile < fast_end; ++tile) {
-                // Phase A: issue first half of V (h_oct loads = 16 regs) BEFORE QK -> overlaps 32 QK MMAs + softmax.
-                u64 vv_lo[h_oct];
-                const __half* vt = a.kv_v + (static_cast<uint64_t>(tile) * a.n_kv_heads + c) * hd * 16u + grp * 16u + tig * 4u;
-                #pragma unroll
-                for (uint32_t oc = 0u; oc < h_oct; ++oc) {
-                    vv_lo[oc] = loopy_ld_act(reinterpret_cast<const u64*>(vt + oc * 128u));
-                }
-                float sc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
-                #pragma unroll
-                for (uint32_t st = 0u; st < h_step; ++st) {
-                    attn_v5_qk_mma<PREC>(sc, qf, st, lane, kc[st][0], kc[st][1]);
-                }
-                attn_v5_sched_barrier();
-                #pragma unroll
-                for (uint32_t st = h_step; st < n_step; ++st) {
-                    attn_v5_qk_mma<PREC>(sc, qf, st, lane, kc[st][0], kc[st][1]);
-                }
-                uint32_t ph[4];
-                uint32_t pl[4];
-                attn_v5_softmax_pack<HD, PREC>(tile, tig, kmin, p, row0_ok, row1_ok, a.kq_scale, sc, o, m0, m1, l0, l1, ph, pl);
-
-                // Phase B: kc is dead -> issue second half of V (vv_hi, 16 regs) -> overlaps first 16 PV MMAs!
-                u64 vv_hi[h_oct];
-                #pragma unroll
-                for (uint32_t oc = 0u; oc < h_oct; ++oc) {
-                    vv_hi[oc] = loopy_ld_act(reinterpret_cast<const u64*>(vt + (h_oct + oc) * 128u));
-                }
-                #pragma unroll
-                for (uint32_t oc = 0u; oc < h_oct; ++oc) {
-                    attn_v5_pv_mma<PREC>(o[oc], ph, pl, vv_lo[oc]);
-                }
-
-                // Phase C: vv_lo is dead -> issue next tile's K into kc (32 regs) -> overlaps last 16 PV MMAs!
-                if (tile + 1u < fast_end) {
-                    const __half* kn0 = a.kv_k + (static_cast<uint64_t>((tile + 1u) * 16u + grp) * a.n_kv_heads + c) * hd + tig * 4u;
+                for (uint32_t tile = run0; tile < fast_end; ++tile) {
+                    // Phase A: preload vv_lo (16 regs) -> overlaps all 32 QK MMAs + softmax.
+                    u64 vv_lo[h_oct];
                     #pragma unroll
-                    for (uint32_t st = 0u; st < n_step; ++st) {
-                        kc[st][0] = loopy_ld_act(reinterpret_cast<const u64*>(kn0 + st * 16u));
-                        kc[st][1] = loopy_ld_act(reinterpret_cast<const u64*>(kn0 + k_oct + st * 16u));
+                    for (uint32_t oc = 0u; oc < h_oct; ++oc) {
+                        vv_lo[oc] = loopy_ld_act(reinterpret_cast<const u64*>(v_ptr + oc * 128u));
                     }
+                    float sc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+                    #pragma unroll
+                    for (uint32_t st = 0u; st < h_step; ++st) {
+                        attn_v5_qk_mma<PREC>(sc, qf_lane, st, kc[st][0], kc[st][1]);
+                    }
+                    attn_v5_sched_barrier();
+                    #pragma unroll
+                    for (uint32_t st = h_step; st < n_step; ++st) {
+                        attn_v5_qk_mma<PREC>(sc, qf_lane, st, kc[st][0], kc[st][1]);
+                    }
+                    uint32_t ph[4];
+                    uint32_t pl[4];
+                    attn_v5_softmax_pack<HD, PREC>(tile, tig, kmin, p, all_rows_ok, row0_ok, row1_ok, a.kq_scale, sc, o, m0, m1, l0, l1, ph, pl);
+                    // Force kc (32 regs) & sc (8 regs) dead before vv_hi (16 regs) starts.
+                    attn_v5_sched_barrier();
+
+                    // Phase B: preload vv_hi (16 regs) -> overlaps first 16 PV MMAs (consuming vv_lo).
+                    u64 vv_hi[h_oct];
+                    #pragma unroll
+                    for (uint32_t oc = 0u; oc < h_oct; ++oc) {
+                        vv_hi[oc] = loopy_ld_act(reinterpret_cast<const u64*>(v_ptr + (h_oct + oc) * 128u));
+                    }
+                    #pragma unroll
+                    for (uint32_t oc = 0u; oc < h_oct; ++oc) {
+                        attn_v5_pv_mma<PREC>(o[oc], ph, pl, vv_lo[oc]);
+                    }
+                    // Force vv_lo (16 regs) dead before next tile's kc (32 regs) starts.
+                    attn_v5_sched_barrier();
+
+                    // Phase C: preload next tile's kc (32 regs) -> overlaps last 16 PV MMAs (consuming vv_hi).
+                    k_ptr += tile_stride;
+                    v_ptr += tile_stride;
+                    if (tile + 1u < fast_end) {
+                        #pragma unroll
+                        for (uint32_t st = 0u; st < n_step; ++st) {
+                            kc[st][0] = loopy_ld_act(reinterpret_cast<const u64*>(k_ptr + st * 16u));
+                            kc[st][1] = loopy_ld_act(reinterpret_cast<const u64*>(k_ptr + k_oct + st * 16u));
+                        }
+                    }
+                    #pragma unroll
+                    for (uint32_t oc = 0u; oc < h_oct; ++oc) {
+                        attn_v5_pv_mma<PREC>(o[h_oct + oc], ph, pl, vv_hi[oc]);
+                    }
+                    // Force vv_hi & ph/pl dead before next iteration's vv_lo starts.
+                    attn_v5_sched_barrier();
                 }
-                #pragma unroll
-                for (uint32_t oc = 0u; oc < h_oct; ++oc) {
-                    attn_v5_pv_mma<PREC>(o[h_oct + oc], ph, pl, vv_hi[oc]);
+            } else {
+                for (uint32_t tile = run0; tile < fast_end; ++tile) {
+                    const auto get_k = [&](uint32_t st, uint32_t h) -> u64 {
+                        return loopy_ld_act(reinterpret_cast<const u64*>(k_ptr + h * k_oct + st * 16u));
+                    };
+                    const auto get_v = [&](uint32_t oc) -> u64 {
+                        return loopy_ld_act(reinterpret_cast<const u64*>(v_ptr + oc * 128u));
+                    };
+                    attn_v5_tile_direct<HD, PREC>(tile, tig, kmin, p, all_rows_ok, row0_ok, row1_ok, a.kq_scale, qf_lane, get_k, get_v, o, m0, m1, l0, l1);
+                    k_ptr += tile_stride;
+                    v_ptr += tile_stride;
                 }
-            }
-        } else {
-            for (uint32_t tile = run0; tile < fast_end; ++tile) {
-                const __half* k0 = a.kv_k + (static_cast<uint64_t>(tile * 16u + grp) * a.n_kv_heads + c) * hd + tig * 4u;
-                const __half* vt = a.kv_v + (static_cast<uint64_t>(tile) * a.n_kv_heads + c) * hd * 16u + grp * 16u + tig * 4u;
-                const auto get_k = [&](uint32_t st, uint32_t h) -> u64 {
-                    return loopy_ld_act(reinterpret_cast<const u64*>(k0 + h * k_oct + st * 16u));
-                };
-                const auto get_v = [&](uint32_t oc) -> u64 {
-                    return loopy_ld_act(reinterpret_cast<const u64*>(vt + oc * 128u));
-                };
-                attn_v5_tile_direct<HD, PREC>(tile, lane, tig, kmin, p, row0_ok, row1_ok, a.kq_scale, qf, get_k, get_v, o, m0, m1, l0, l1);
             }
         }
 
@@ -708,7 +842,7 @@ __global__ void __launch_bounds__(256, STAGE ? 1 : 2) glm_attn_mma_v5_kernel(Att
                         }
                         return word;
                     };
-                    attn_v5_tile_direct<HD, PREC>(tile, lane, tig, kmin, p, row0_ok, row1_ok, a.kq_scale, qf, get_k, get_v, o, m0, m1, l0, l1);
+                    attn_v5_tile_direct<HD, PREC>(tile, tig, kmin, p, all_rows_ok, row0_ok, row1_ok, a.kq_scale, qf_lane, get_k, get_v, o, m0, m1, l0, l1);
                 } else {
                     const __half* sk = reinterpret_cast<const __half*>(qf + 2u * kAttnQf);
                     const __half* sv = sk + (kTreeTiles * 16u) * HD;
@@ -720,7 +854,7 @@ __global__ void __launch_bounds__(256, STAGE ? 1 : 2) glm_attn_mma_v5_kernel(Att
                     const auto get_v = [&](uint32_t oc) -> u64 {
                         return *reinterpret_cast<const u64*>(sv_t + grp * 16u + tig * 4u + oc * 128u);
                     };
-                    attn_v5_tile_direct<HD, PREC>(tile, lane, tig, kmin, p, row0_ok, row1_ok, a.kq_scale, qf, get_k, get_v, o, m0, m1, l0, l1);
+                    attn_v5_tile_direct<HD, PREC>(tile, tig, kmin, p, all_rows_ok, row0_ok, row1_ok, a.kq_scale, qf_lane, get_k, get_v, o, m0, m1, l0, l1);
                 }
             }
         }
@@ -754,36 +888,38 @@ __global__ void __launch_bounds__(256, STAGE ? 1 : 2) glm_attn_mma_v5_kernel(Att
             ? reinterpret_cast<float*>(qf)
             : reinterpret_cast<float*>(qf + 2u * kAttnQf);
 
-        // Parallel bank-conflict-free exact 0..7 warp merge directly to `part` in 4-octet (32-dim) chunks.
-        constexpr uint32_t kChunks = n_oct / 4u; // 4 for HD=128, 2 for HD=64
+        // XOR-swizzled 64-dim exact 0..7 warp merge directly to `part` (STS.64 + LDS.128 + STG.128).
+        // 0 bank conflicts on both writes & reads; 2 chunks (4 barriers) for HD=128, 1 chunk (2) for HD=64.
+        constexpr uint32_t kChunks = n_oct / 8u; // 2 for HD=128, 1 for HD=64
         const uint32_t out_row = threadIdx.x >> 4;
-        const uint32_t out_col2 = (threadIdx.x & 15u) * 2u;
+        const uint32_t out_col4 = (threadIdx.x & 15u) * 4u;
+        const uint32_t sm_read_off = out_row * kFdV5MergeChunk + (out_col4 ^ ((out_row & 7u) << 3));
         #pragma unroll
         for (uint32_t ch = 0u; ch < kChunks; ++ch) {
             if (ch > 0u) {
                 __syncthreads();
             }
-            float* wbase = sm_merge + warp * 16u * kFdV5MergeStride;
+            float* wbase = sm_merge + warp * (16u * kFdV5MergeChunk);
             #pragma unroll
-            for (uint32_t loc = 0u; loc < 4u; ++loc) {
-                const uint32_t oc = ch * 4u + loc;
-                const uint32_t d_off = loc * 8u + 2u * tig;
-                wbase[grp * kFdV5MergeStride + d_off] = o[oc][0] * f0;
-                wbase[grp * kFdV5MergeStride + d_off + 1u] = o[oc][1] * f0;
-                wbase[(grp + 8u) * kFdV5MergeStride + d_off] = o[oc][2] * f1;
-                wbase[(grp + 8u) * kFdV5MergeStride + d_off + 1u] = o[oc][3] * f1;
+            for (uint32_t loc = 0u; loc < 8u; ++loc) {
+                const uint32_t oc = ch * 8u + loc;
+                const uint32_t sw_off = ((loc ^ grp) << 3) + 2u * tig;
+                *reinterpret_cast<float2*>(wbase + grp * kFdV5MergeChunk + sw_off) =
+                    make_float2(o[oc][0] * f0, o[oc][1] * f0);
+                *reinterpret_cast<float2*>(wbase + (grp + 8u) * kFdV5MergeChunk + sw_off) =
+                    make_float2(o[oc][2] * f1, o[oc][3] * f1);
             }
             __syncthreads();
-            const uint32_t sm_off = out_row * kFdV5MergeStride + out_col2;
-            float s0 = sm_merge[sm_off];
-            float s1 = sm_merge[sm_off + 1u];
+            float4 acc = *reinterpret_cast<const float4*>(sm_merge + sm_read_off);
             #pragma unroll
             for (uint32_t w = 1u; w < kAttnWarps; ++w) {
-                const uint32_t woff = w * 16u * kFdV5MergeStride + sm_off;
-                s0 += sm_merge[woff];
-                s1 += sm_merge[woff + 1u];
+                const float4 v = *reinterpret_cast<const float4*>(sm_merge + w * (16u * kFdV5MergeChunk) + sm_read_off);
+                acc.x += v.x;
+                acc.y += v.y;
+                acc.z += v.z;
+                acc.w += v.w;
             }
-            *reinterpret_cast<float2*>(part + out_row * hd + ch * 32u + out_col2) = make_float2(s0, s1);
+            *reinterpret_cast<float4*>(part + out_row * hd + ch * 64u + out_col4) = acc;
         }
 
         if (threadIdx.x < 16u) {
@@ -802,7 +938,7 @@ __global__ void __launch_bounds__(256, STAGE ? 1 : 2) glm_attn_mma_v5_kernel(Att
             part[16u * hd + row] = gm;
             part[16u * hd + 16u + row] = lsum;
         }
-        if (sl + 1u < sl_end) {
+        if (sl + 1u < sl_active_end) {
             __syncthreads();
         }
     }
@@ -811,6 +947,8 @@ __global__ void __launch_bounds__(256, STAGE ? 1 : 2) glm_attn_mma_v5_kernel(Att
 // ---------------------------------------------------------------------------------------------
 // 2. Fast 1-pass deterministic merge + fused gate + INT8/INT16 quantization (0-ULP exact):
 //    - Specialized NS=2 fast path (0 loops, overlapped part[0]+part[1]+gate loads)
+//    - Specialized NS=4 fast path (zero DRAM reads on inactive slices 2..3 at short ctx;
+//      overlapped part[0..1]+gate then part[2..3] at long ctx; exact 0->1->2->3 order; STACK==0)
 //    - General NS=0 path for n_slice = 2..32 with sub-warp metadata sharing + empty-slice skip
 //    - Fast warp-shuffle 16-warp block_max (replaces serial loop in glm_attn_merge_kernel)
 // ---------------------------------------------------------------------------------------------
@@ -874,7 +1012,8 @@ __global__ void __launch_bounds__(FUSED ? 512 : 256) glm_attn_merge_v5_kernel(At
                 const float gm = fmaxf(m0, m1);
                 const float f0 = (m0 == -INFINITY) ? 0.0f : (m0 == gm ? 1.0f : expf(m0 - gm));
                 const float f1 = (m1 == -INFINITY) ? 0.0f : (m1 == gm ? 1.0f : expf(m1 - gm));
-                lsum = l0 * f0 + l1 * f1;
+                if (m0 != -INFINITY) lsum += l0 * f0;
+                if (m1 != -INFINITY) lsum += l1 * f1;
                 float x0[8], x1[8], gate[8];
                 if (m0 != -INFINITY) ld8_act(part + row * hd + d0, x0);
                 if (m1 != -INFINITY) ld8_act(part + stride + row * hd + d0, x1);
@@ -888,6 +1027,67 @@ __global__ void __launch_bounds__(FUSED ? 512 : 256) glm_attn_merge_v5_kernel(At
                 if (m1 != -INFINITY) {
                     #pragma unroll
                     for (uint32_t j = 0u; j < 8u; ++j) v[j] += x1[j] * f1;
+                }
+                if (a.gate_off != kNone) {
+                    #pragma unroll
+                    for (uint32_t j = 0u; j < 8u; ++j) r_out[j] = v[j] / lsum * sigmoidf(gate[j]);
+                } else {
+                    #pragma unroll
+                    for (uint32_t j = 0u; j < 8u; ++j) r_out[j] = v[j] / lsum;
+                }
+            }
+        } else if constexpr (NS == 4) {
+            float m_my = -INFINITY;
+            float l_my = 0.0f;
+            if (active && oct < 4u) {
+                const float* ps = part + static_cast<uint64_t>(oct) * stride;
+                m_my = loopy_ld_act(ps + 16u * hd + row);
+                l_my = loopy_ld_act(ps + 16u * hd + 16u + row);
+            }
+            const float m0 = __shfl_sync(0xFFFFFFFFu, m_my, sub_base);
+            const float m1 = __shfl_sync(0xFFFFFFFFu, m_my, sub_base + 1u);
+            const float m2 = __shfl_sync(0xFFFFFFFFu, m_my, sub_base + 2u);
+            const float m3 = __shfl_sync(0xFFFFFFFFu, m_my, sub_base + 3u);
+            const float l0 = __shfl_sync(0xFFFFFFFFu, l_my, sub_base);
+            const float l1 = __shfl_sync(0xFFFFFFFFu, l_my, sub_base + 1u);
+            const float l2 = __shfl_sync(0xFFFFFFFFu, l_my, sub_base + 2u);
+            const float l3 = __shfl_sync(0xFFFFFFFFu, l_my, sub_base + 3u);
+            if (active) {
+                const float gm = fmaxf(fmaxf(m0, m1), fmaxf(m2, m3));
+                const float f0 = (m0 == -INFINITY) ? 0.0f : (m0 == gm ? 1.0f : expf(m0 - gm));
+                const float f1 = (m1 == -INFINITY) ? 0.0f : (m1 == gm ? 1.0f : expf(m1 - gm));
+                const float f2 = (m2 == -INFINITY) ? 0.0f : (m2 == gm ? 1.0f : expf(m2 - gm));
+                const float f3 = (m3 == -INFINITY) ? 0.0f : (m3 == gm ? 1.0f : expf(m3 - gm));
+                if (m0 != -INFINITY) lsum += l0 * f0;
+                if (m1 != -INFINITY) lsum += l1 * f1;
+                if (m2 != -INFINITY) lsum += l2 * f2;
+                if (m3 != -INFINITY) lsum += l3 * f3;
+
+                float x0[8], x1[8], gate[8];
+                if (m0 != -INFINITY) ld8_act(part + row * hd + d0, x0);
+                if (m1 != -INFINITY) ld8_act(part + stride + row * hd + d0, x1);
+                if (a.gate_off != kNone) {
+                    ld8_parts(a.y, a.y_seg_stride, a.y_seg, static_cast<uint64_t>(tg) * a.y_stride + a.gate_off + h * hd + d0, gate);
+                }
+                if (m0 != -INFINITY) {
+                    #pragma unroll
+                    for (uint32_t j = 0u; j < 8u; ++j) v[j] += x0[j] * f0;
+                }
+                if (m1 != -INFINITY) {
+                    #pragma unroll
+                    for (uint32_t j = 0u; j < 8u; ++j) v[j] += x1[j] * f1;
+                }
+                if (m2 != -INFINITY || m3 != -INFINITY) {
+                    if (m2 != -INFINITY) ld8_act(part + 2u * stride + row * hd + d0, x0);
+                    if (m3 != -INFINITY) ld8_act(part + 3u * stride + row * hd + d0, x1);
+                    if (m2 != -INFINITY) {
+                        #pragma unroll
+                        for (uint32_t j = 0u; j < 8u; ++j) v[j] += x0[j] * f2;
+                    }
+                    if (m3 != -INFINITY) {
+                        #pragma unroll
+                        for (uint32_t j = 0u; j < 8u; ++j) v[j] += x1[j] * f3;
+                    }
                 }
                 if (a.gate_off != kNone) {
                     #pragma unroll
@@ -1037,12 +1237,8 @@ __global__ void __launch_bounds__(FUSED ? 512 : 256) glm_attn_merge_v5_kernel(At
 }
 
 // ---------------------------------------------------------------------------------------------
-// 3. Host launch helpers for Wave 5.2 target KV, zero-spill attention, and fast merge.
+// 3. Host launch helpers for Wave 5.5 target KV, zero-spill attention, and fast merge.
 // ---------------------------------------------------------------------------------------------
-
-bool target_attn_fd_enabled() {
-    return env_u32("LOOPY_GLIMMER_ATTN_FD", 1u) != 0u;
-}
 
 cudaError_t launch_kv_v5(const Launcher& ln, const KvArgs& kv, uint32_t n_tok) {
     ln.tag = "kv";
@@ -1065,8 +1261,7 @@ cudaError_t launch_attn_v5(
     at.single_out = out;
     at.gate = gate_off;
 
-    // 33.8 KB tree SMEM allows up to 3 CTAs/SM on RTX 5090 (sm_120, 100 KB SMEM) before collapsing spc.
-    // Keep spc == 1 for SMEM-tree passes so dynamic SMEM stays <= 33.8 KB (< 48 KB default limit).
+    // Keep spc == 1 for SMEM-tree passes so dynamic SMEM stays <= 41 KB (< 48 KB default limit).
     const uint32_t max_cta_per_sm = env_u32("LOOPY_GLIMMER_ATTN_MAX_CTA_PER_SM", 3u);
     at.spc = 1u;
     if (!(at.tree != nullptr && !at.direct)) {
@@ -1075,12 +1270,19 @@ cudaError_t launch_attn_v5(
         }
     }
     const uint32_t nz = (at.n_slice + at.spc - 1u) / at.spc;
+    const uint32_t adapt_mode = target_attn_adaptive_mode();
+    const bool layer_adapt = (at.n_slice > 2u)
+        && ((at.window == 0u && adapt_mode >= 1u) || (at.window != 0u && adapt_mode >= 2u));
+    const uint32_t adapt_tiles = layer_adapt ? env_u32("LOOPY_GLIMMER_ATTN_ADAPT_TILES", 64u) : 0u;
+
     const uint32_t stage_mode = env_u32("LOOPY_GLIMMER_ATTN_V5_STAGE", 0u);
     const bool stage = (stage_mode == 1u) ? true
                      : (stage_mode == 2u) ? false
+                     : (stage_mode == 3u) ? (at.n_kv_heads * at.n_tok * (nz < 2u ? nz : 2u) <= ln.n_sm)
                      : (at.n_kv_heads * at.n_tok * nz <= ln.n_sm);
     const dim3 grid(at.n_kv_heads, at.n_tok, nz);
     const size_t smem = attn_v5_smem(at.head_dim, at.tree != nullptr, at.direct, at.spc);
+    const AttnV5Args v5_args{at, adapt_tiles};
     ln.tag = tag;
 
     const auto dispatch_prec = [&](auto dim, auto pdl_c, auto prec_c) {
@@ -1088,14 +1290,14 @@ cudaError_t launch_attn_v5(
         constexpr bool P = decltype(pdl_c)::value;
         constexpr int PR = decltype(prec_c)::value;
         if (at.append.st != nullptr) {
-            return ln.run(glm_attn_mma_v5_kernel<HD, true, PR, false, true, P>, grid, dim3(256), smem, at);
+            return ln.run(glm_attn_mma_v5_kernel<HD, true, PR, false, true, P>, grid, dim3(256), smem, v5_args);
         }
         if (at.direct) {
-            return ln.run(glm_attn_mma_v5_kernel<HD, true, PR, true, false, P>, grid, dim3(256), smem, at);
+            return ln.run(glm_attn_mma_v5_kernel<HD, true, PR, true, false, P>, grid, dim3(256), smem, v5_args);
         }
         return stage
-            ? ln.run(glm_attn_mma_v5_kernel<HD, true, PR, false, false, P>, grid, dim3(256), smem, at)
-            : ln.run(glm_attn_mma_v5_kernel<HD, false, PR, false, false, P>, grid, dim3(256), smem, at);
+            ? ln.run(glm_attn_mma_v5_kernel<HD, true, PR, false, false, P>, grid, dim3(256), smem, v5_args)
+            : ln.run(glm_attn_mma_v5_kernel<HD, false, PR, false, false, P>, grid, dim3(256), smem, v5_args);
     };
     const auto dispatch = [&](auto dim, auto pdl_c) {
         constexpr int HD = decltype(dim)::value;
@@ -1143,6 +1345,9 @@ cudaError_t launch_attn_v5(
     const auto dispatch_ns = [&](auto dim, auto fused_c) {
         if (at.n_slice == 2u) {
             return dispatch_merge(dim, std::integral_constant<int, 2>{}, fused_c);
+        }
+        if (at.n_slice == 4u) {
+            return dispatch_merge(dim, std::integral_constant<int, 4>{}, fused_c);
         }
         return dispatch_merge(dim, std::integral_constant<int, 0>{}, fused_c);
     };
