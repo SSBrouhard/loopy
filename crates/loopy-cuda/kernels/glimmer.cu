@@ -4771,7 +4771,8 @@ uint32_t clamp_slices(int x) {
 
 // Target attention slice policy: uniform across T001..R064 per layer (bit-exact verify parity).
 // Supports independent LOOPY_GLIMMER_ATTN_SWA_SLICES and LOOPY_GLIMMER_ATTN_GLOBAL_SLICES
-// overrides (1..32); falls back to LOOPY_GLIMMER_ATTN_SLICES if set, else 2 (0-ULP W4.5 default).
+// overrides (1..32), plus opt-in device-side n_ctx-adaptive slicing via
+// LOOPY_GLIMMER_ATTN_ADAPTIVE_SLICE (0=off, 1=Global 2->4, 2=SWA+Global 2->4 at ADAPT_TILES).
 uint32_t target_attn_slices(bool act16, bool swa) {
     (void)act16;
     if (swa) {
@@ -4788,6 +4789,10 @@ uint32_t target_attn_slices(bool act16, bool swa) {
     const char* v = std::getenv("LOOPY_GLIMMER_ATTN_SLICES");
     if (v != nullptr && v[0] != '\0') {
         return clamp_slices(atoi(v));
+    }
+    const uint32_t adapt = target_attn_adaptive_mode();
+    if ((!swa && adapt >= 1u) || (swa && adapt >= 2u)) {
+        return 4u;
     }
     return attn_slices();
 }
