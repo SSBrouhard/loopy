@@ -252,6 +252,9 @@ impl SamTrans {
 struct SamState {
     len: u32,
     link: u32, // u32::MAX for root
+    /// Exact total number of occurrences of substrings in this equivalence class inside
+    /// committed `tokens` (strictly within-prompt, zero cross-prompt state).
+    occ: u32,
     /// Up to 4 most recent 1-indexed end positions of substrings in this equivalence class
     /// (`ends[0]` is most recent; 0 = unused). Enables top-2/3 distinct continuations per suffix.
     ends: [u32; 4],
@@ -264,7 +267,8 @@ struct SamState {
 /// - Zero eviction across the entire context window and unlimited match length.
 /// - Exact rollback/rebuild when `history` is truncated or replaced.
 /// - O(1) incremental state stepping (`step_state`) for querying every node of a draft tree.
-/// - Tracks up to 4 recent occurrences per state for multi-continuation branching.
+/// - Tracks exact occurrence counts (`occ`) and up to 4 recent occurrences per state for
+///   continuation-frequency prior re-weighting and multi-continuation branching.
 struct SamLookup {
     states: Vec<SamState>,
     last: u32,
@@ -283,6 +287,7 @@ impl SamLookup {
             states: vec![SamState {
                 len: 0,
                 link: u32::MAX,
+                occ: 0,
                 ends: [0; 4],
                 trans: SamTrans::default(),
             }],
@@ -296,6 +301,7 @@ impl SamLookup {
         self.states.push(SamState {
             len: 0,
             link: u32::MAX,
+            occ: 0,
             ends: [0; 4],
             trans: SamTrans::default(),
         });
@@ -310,6 +316,7 @@ impl SamLookup {
         self.states.push(SamState {
             len: end,
             link: 0,
+            occ: 1,
             ends: [end, 0, 0, 0],
             trans: SamTrans::default(),
         });
@@ -330,6 +337,7 @@ impl SamLookup {
                 let cloned = SamState {
                     len: self.states[p as usize].len + 1,
                     link: self.states[q as usize].link,
+                    occ: self.states[q as usize].occ,
                     ends: self.states[q as usize].ends,
                     trans: self.states[q as usize].trans.clone(),
                 };
@@ -344,13 +352,15 @@ impl SamLookup {
         }
         self.last = cur;
 
-        // Maintain exact 4 most-recent end positions on every suffix-link ancestor of `cur`.
+        // Maintain exact occurrence counts and 4 most-recent end positions on every suffix-link
+        // ancestor of `cur`.
         let mut u = self.states[cur as usize].link;
         while u != u32::MAX {
             let st = &mut self.states[u as usize];
             if st.ends[0] == end {
                 break;
             }
+            st.occ = st.occ.saturating_add(1);
             st.ends.rotate_right(1);
             st.ends[0] = end;
             u = st.link;
@@ -392,6 +402,36 @@ impl SamLookup {
     fn step_from_end(&self, anchor: u32) -> (u32, u32) {
         let start_len = self.tokens.len() as u32;
         self.step_state(self.last, start_len, anchor)
+    }
+
+    /// Queries exact within-prompt continuation statistics for appending `tok` after the
+    /// current SAM state `(state, matched)`:
+    /// Returns `(m_ctx, next_occ, ctx_occ)` where:
+    /// - `m_ctx`: length of the longest matched context suffix that was followed by `tok`
+    ///   earlier in committed `tokens` (`0` if `tok` never followed even the preceding token).
+    /// - `next_occ`: exact number of times `(matched_context ++ [tok])` occurred in `tokens`.
+    /// - `ctx_occ`: exact number of times `matched_context` occurred before a successor token
+    ///   in `tokens` (`next_occ <= ctx_occ`).
+    #[inline]
+    fn context_match(&self, mut state: u32, mut matched: u32, tok: u32) -> (usize, u32, u32) {
+        while state != 0 && self.states[state as usize].trans.get(tok).is_none() {
+            state = self.states[state as usize].link;
+            matched = self.states[state as usize].len;
+        }
+        if state == 0 || matched == 0 {
+            return (0, 0, 0);
+        }
+        if let Some(nxt) = self.states[state as usize].trans.get(tok) {
+            let next_occ = self.states[nxt as usize].occ;
+            let st = &self.states[state as usize];
+            // Exclude a trailing occurrence ending at `self.tokens.len()` (which has no
+            // committed successor yet) so `next_occ / ctx_occ` is an exact conditional rate.
+            let has_trailing = st.ends[0] as usize == self.tokens.len();
+            let ctx_occ = st.occ.saturating_sub(u32::from(has_trailing)).max(next_occ);
+            (matched as usize, next_occ, ctx_occ)
+        } else {
+            (0, 0, 0)
+        }
     }
 
     /// Returns `(end_pos, match_len)` of the most recent occurrence in committed `history`
@@ -522,9 +562,11 @@ impl SamLookup {
 /// Cold-skip ramp decision for bypassing DFlash-2 when a strong suffix match exists at the anchor.
 ///
 /// Cold (`lookup_level == 0`) probes cheaply (`cold_cap`, default 47 -> T048 pass) on moderate
-/// matches (`skip_min <= matched < 18`) instead of jumping to T128, while very long verbatim
-/// matches (`matched >= 18`) or warm verified copy streaks (`lookup_level >= 1`) unlock the full
-/// `strong_level` (`127`-token) pass without chopping verbatim spans into extra steps.
+/// matches (`skip_min <= matched < 16`) instead of jumping to T128, while very long verbatim
+/// matches (`matched >= 16`) or warm verified copy streaks (`lookup_level >= 1`) unlock `T128`
+/// (`127`-token) passes. When `max_lookup_level >= 4` (`LOOPY_GLIMMER_LOOKUP_MAX_256=1`), a
+/// verified full `T128` verbatim copy (`lookup_level >= 4 && matched >= 12`) or warm `>= 64`-token
+/// exact streak (`lookup_level >= 2 && matched >= 64`) unlocks `T256` (`255`-token) passes.
 #[allow(clippy::too_many_arguments)]
 fn skip_draft_limit(
     matched: usize,
@@ -540,13 +582,13 @@ fn skip_draft_limit(
     if cooldown || skip_min == 0 || proposal_len < n_draft {
         return None;
     }
-    let full_cap = n_draft + LOOKUP_STEPS[lookup_level.max(strong_level).min(max_lookup_level)];
+    let cap_128 = n_draft + LOOKUP_STEPS[lookup_level.max(strong_level).min(3).min(max_lookup_level)];
     if lookup_level == 0 {
         if matched < skip_min || cold_cap < n_draft {
             return None;
         }
         let probe = if matched >= 16.max(skip_min + 4) {
-            full_cap
+            cap_128
         } else {
             cold_cap
         };
@@ -556,7 +598,24 @@ fn skip_draft_limit(
     if matched < warm_min {
         return None;
     }
-    Some(full_cap.min(proposal_len))
+    let cap = if max_lookup_level >= 4
+        && ((lookup_level >= 4 && matched >= skip_min.min(12))
+            || (lookup_level >= 2 && matched >= 64))
+    {
+        n_draft + LOOKUP_STEPS[4]
+    } else {
+        cap_128
+    };
+    Some(cap.min(proposal_len))
+}
+
+/// Promotes `lookup_level` after a 100%-accepted lookup skip or linear extension.
+/// Only a fully verified `T128` pass (`used >= 3`) may unlock `T256` (`level == 4`); shorter
+/// cold probes (`T048`/`T064`, `used <= 2`) cap at `T128` (`level == 3`).
+#[inline]
+fn promote_lookup_level(used: usize, lookup_level: usize, ramp: usize, max_lookup_level: usize) -> usize {
+    let cap = if used >= 3 { max_lookup_level } else { max_lookup_level.min(3) };
+    (used.max(lookup_level) + ramp).min(cap)
 }
 
 /// Legacy graft helper retained for unit tests.
@@ -605,9 +664,14 @@ struct TreeLatencyCurve {
 impl TreeLatencyCurve {
     /// Measured RTX 5090 v3 baseline latency curve (`LOOPY_GLIMMER_TREE_LAT_MS=v3`).
     const V3_DEFAULT: Self = Self { ms: [10.89, 11.76, 12.11, 15.34, 17.34, 22.50, 27.90] };
-    /// Measured Wave 3/4 RTX 5090 latency curve (2-stage target head + tiled GEMMs).
-    const DEFAULT_5090: Self = Self { ms: [10.66, 11.09, 11.51, 13.70, 16.20, 19.95, 23.70] };
-    /// Flat R048/R064/R096 curve preset for post-Wave-4 Intra-CTA Split-K (`LOOPY_GLIMMER_TREE_LAT_MS=flat`).
+    /// Measured Wave 4.5 RTX 5090 latency curve (`LOOPY_GLIMMER_TREE_LAT_MS=w45`).
+    const DEFAULT_5090: Self = Self { ms: [10.66, 11.07, 11.48, 13.60, 16.03, 19.71, 23.40] };
+    /// Wave 5 target RTX 5090 latency curve (FlashDecoding + flattened GEMMs: R032 < 10ms,
+    /// R048/R064 = 11.0/12.2ms -> unlocks `k=47/63` automatically; `LOOPY_GLIMMER_TREE_LAT_MS=w5`).
+    const W5_5090: Self = Self { ms: [9.20, 9.50, 9.80, 11.00, 12.20, 14.60, 17.00] };
+    /// Aggressive Wave 5 flattened R048/R064/R096 preset (`LOOPY_GLIMMER_TREE_LAT_MS=w5_flat`).
+    const W5_FLAT_5090: Self = Self { ms: [8.90, 9.15, 9.40, 10.30, 11.20, 13.00, 14.80] };
+    /// Ultra-flat R048/R064/R096 curve preset (`LOOPY_GLIMMER_TREE_LAT_MS=flat`).
     const FLAT_5090: Self = Self { ms: [9.50, 9.70, 9.90, 10.30, 10.60, 11.80, 13.00] };
 
     fn from_env() -> Self {
@@ -621,6 +685,15 @@ impl TreeLatencyCurve {
         let trimmed = raw.trim();
         if trimmed.eq_ignore_ascii_case("flat") {
             return Self::FLAT_5090;
+        }
+        if trimmed.eq_ignore_ascii_case("w5_flat") || trimmed.eq_ignore_ascii_case("w5-flat") {
+            return Self::W5_FLAT_5090;
+        }
+        if trimmed.eq_ignore_ascii_case("w5") {
+            return Self::W5_5090;
+        }
+        if trimmed.eq_ignore_ascii_case("w45") || trimmed.eq_ignore_ascii_case("w4.5") {
+            return Self::DEFAULT_5090;
         }
         if trimmed.eq_ignore_ascii_case("v3") {
             return Self::V3_DEFAULT;
@@ -661,31 +734,92 @@ impl TreeLatencyCurve {
     }
 }
 
-/// Calibration parameters for DFlash-2 lattice log-probabilities.
+/// Calibration parameters for DFlash-2 lattice log-probabilities and within-prompt context priors.
 #[derive(Clone, Copy, Debug)]
 struct TreeCalibration {
     temp: f32,
+    /// Optional temperature override for shallow slots (`slot <= 2`, where ~62% of MT-Bench steps
+    /// reject); `0.0` disables and uses `temp`.
+    shallow_temp: f32,
+    /// Entropy-aware temperature slope: `eff_temp = base_temp + entropy_temp * H(slot)`, where `H`
+    /// is raw candidate softmax entropy in nats (`0` on confident code/math -> untouched, `1.5..2.2`
+    /// on uncertain MT-Bench prose -> widens depths `0..3`).
+    entropy_temp: f32,
+    /// Empirical log-rank decay bias (`-rank_decay * ln(1 + rank)` applied before sibling softmax;
+    /// negative widens rank 1..15 relative to rank 0, positive sharpens).
+    rank_decay: f32,
     depth_penalty: f32,
     slot_decay: f32,
     lse_weight: f32,
+    /// Within-prompt `SamLookup` n-gram continuation-frequency logit prior weight
+    /// (`LOOPY_GLIMMER_CONTEXT_PRIOR`; `0.0` disables, strictly zero cross-prompt state).
+    context_prior: f32,
+    /// Shortest matched context suffix length (`m_ctx`) eligible for `context_prior` (default `2`).
+    context_prior_min_m: usize,
 }
 
 impl TreeCalibration {
     const fn uncalibrated() -> Self {
-        Self { temp: 1.0, depth_penalty: 0.0, slot_decay: 0.0, lse_weight: 0.0 }
+        Self {
+            temp: 1.0,
+            shallow_temp: 0.0,
+            entropy_temp: 0.0,
+            rank_decay: 0.0,
+            depth_penalty: 0.0,
+            slot_decay: 0.0,
+            lse_weight: 0.0,
+            context_prior: 0.0,
+            context_prior_min_m: 2,
+        }
     }
 
     fn from_env() -> Self {
+        let raw_shallow = tuning("LOOPY_GLIMMER_TREE_SHALLOW_TEMP", 0.0);
         Self {
             // Avoid double-penalizing alongside `lse_topM` tail mass (v4.1 eval showed
             // temp=0.85 + depth_penalty=0.08 + lse_weight=1.0 shrank pass_tok 33.1 -> 24.5;
             // Wave 3 audit showed 0.20 still mildly shrank R032 -> R024 on prose, so default 0.05).
             temp: tuning("LOOPY_GLIMMER_TREE_TEMP", 1.0).clamp(0.05, 10.0),
+            shallow_temp: if raw_shallow > 0.0 { raw_shallow.clamp(0.05, 10.0) } else { 0.0 },
+            entropy_temp: tuning("LOOPY_GLIMMER_TREE_ENTROPY_TEMP", 0.0).clamp(-1.0, 2.0),
+            rank_decay: tuning("LOOPY_GLIMMER_TREE_RANK_DECAY", 0.0).clamp(-2.0, 2.0),
             depth_penalty: tuning("LOOPY_GLIMMER_TREE_DEPTH_PENALTY", 0.0).max(0.0),
             slot_decay: tuning("LOOPY_GLIMMER_TREE_SLOT_DECAY", 0.0).max(0.0),
             lse_weight: tuning("LOOPY_GLIMMER_TREE_LSE_WEIGHT", 0.05).clamp(0.0, 2.0),
+            context_prior: tuning("LOOPY_GLIMMER_CONTEXT_PRIOR", 0.0).clamp(0.0, 4.0),
+            context_prior_min_m: (tuning("LOOPY_GLIMMER_CONTEXT_PRIOR_MIN_M", 2.0) as usize).max(1),
         }
     }
+}
+
+/// Within-prompt n-gram continuation prior bonus (in logit units) for a DFlash-2 candidate
+/// that appeared after the exact same `m_ctx`-token suffix earlier in the current prompt/output.
+///
+/// Uses Laplace-smoothed conditional continuation probability `next_occ / (ctx_occ + alpha)`
+/// weighted by matched suffix length `m_ctx` and bounded log-occurrence confidence so noisy
+/// stopword bigrams receive ~0 boost while repeated in-context phrases (`m_ctx >= 2`, or
+/// high-exclusivity `m_ctx == 1`) receive a clean logit lift before sibling softmax normalization.
+#[inline]
+fn context_prior_bonus(m_ctx: usize, next_occ: u32, ctx_occ: u32, weight: f32, min_m: usize) -> f32 {
+    if weight <= 0.0 || m_ctx < min_m.max(1) || next_occ == 0 {
+        return 0.0;
+    }
+    let (len_scale, alpha) = match m_ctx {
+        1 => {
+            // Filter out noisy single-hit stopword bigrams (`1 / 40`) when `min_m == 1`.
+            if next_occ < 2 && ctx_occ > 2 {
+                return 0.0;
+            }
+            (0.35f32, 2.0f32)
+        }
+        2 => (0.75f32, 0.75f32),
+        3 => (1.15f32, 0.50f32),
+        4..=5 => (1.50f32, 0.35f32),
+        _ => (1.80f32, 0.25f32),
+    };
+    let p_cond = (next_occ as f32) / (ctx_occ.max(next_occ) as f32 + alpha);
+    let freq_mult = (1.0 + 0.22 * (next_occ as f32).ln().max(0.0)).min(1.45);
+    (weight * len_scale * p_cond * freq_mult).min(2.5)
 }
 
 /// Configuration for unified probability-ranked multi-branch SAM tree-leaf grafting.
@@ -1093,11 +1227,13 @@ fn build_hybrid_tree_with_secondary(
     sec_expanded.push(true);
     on_spine.push(true);
 
+    let sam_usable = sam.is_some_and(|s| !history.is_empty() && s.tokens.len() == history.len());
     let sam_active = graft_cfg.enabled
         && graft_cfg.max_ext > 0
         && graft_cfg.max_branches > 0
-        && sam.is_some_and(|s| !history.is_empty() && s.tokens.len() == history.len());
-    if sam_active {
+        && sam_usable;
+    let sam_track = sam_usable && (sam_active || cal.context_prior > 0.0);
+    if sam_track {
         let s = sam.unwrap();
         sam_states.push(s.step_from_end(anchor));
     } else {
@@ -1113,14 +1249,16 @@ fn build_hybrid_tree_with_secondary(
                           base_logp: f32,
                           node: u8,
                           node_depth: usize,
+                          node_sam: (u32, u32),
                           slot: usize,
                           pred: usize,
+                          lat_cand: &[u32],
                           lat_scores: &[f32],
                           lat_top_k: usize,
                           lat_n_slots: usize,
                           lat_lse: Option<&[f32]>,
                           is_secondary: bool| {
-        if lat_top_k == 0 || slot >= lat_n_slots || node_depth + 1 > max_depth {
+        if lat_top_k == 0 || lat_top_k > GLM_MAX_TOPK || slot >= lat_n_slots || node_depth + 1 > max_depth {
             return;
         }
         let at = slot * lat_top_k * lat_top_k + lat_top_k * pred;
@@ -1129,12 +1267,79 @@ fn build_hybrid_tree_with_secondary(
         }
         let col = &lat_scores[at..at + lat_top_k];
         let max = col.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let lse_t = max / cal.temp + col.iter().map(|v| ((v - max) / cal.temp).exp()).sum::<f32>().ln();
+        let need_raw_stats = cal.lse_weight > 0.0 || cal.entropy_temp != 0.0;
+        let (lse_raw, entropy) = if need_raw_stats {
+            let mut sum_w = 0.0f32;
+            let mut w_dot_d = 0.0f32;
+            for &v in col {
+                let d = v - max;
+                let w = d.exp();
+                sum_w += w;
+                w_dot_d += w * d;
+            }
+            let lse_shift = sum_w.ln();
+            let h = if sum_w > 0.0 && lse_shift.is_finite() {
+                (lse_shift - w_dot_d / sum_w).max(0.0)
+            } else {
+                0.0
+            };
+            (max + lse_shift, h)
+        } else {
+            (0.0, 0.0)
+        };
+        let base_temp = if cal.shallow_temp > 0.0 && slot <= 2 {
+            cal.shallow_temp
+        } else {
+            cal.temp
+        };
+        let eff_temp = if cal.entropy_temp != 0.0 {
+            (base_temp + cal.entropy_temp * entropy).clamp(0.05, 10.0)
+        } else {
+            base_temp
+        };
+
+        // Build calibrated candidate logits on the stack (temperature + optional rank-decay +
+        // optional within-prompt SAM continuation prior), then renormalize so sibling
+        // probabilities strictly sum to 1.0 (preserving `adaptive_tree_cut` calibration).
+        let mut adj = [0.0f32; GLM_MAX_TOPK];
+        let mut adj_max = f32::NEG_INFINITY;
+        let cand_off = slot * lat_top_k;
+        let use_ctx = sam_track && cal.context_prior > 0.0 && node_sam.0 != 0 && cand_off + lat_top_k <= lat_cand.len();
+        let mut ranks = [0u8; GLM_MAX_TOPK];
+        if cal.rank_decay != 0.0 {
+            let mut order = [0u8; GLM_MAX_TOPK];
+            for i in 0..lat_top_k {
+                order[i] = i as u8;
+            }
+            order[..lat_top_k].sort_unstable_by(|&a, &b| {
+                col[b as usize].total_cmp(&col[a as usize]).then_with(|| a.cmp(&b))
+            });
+            for (r, &idx) in order[..lat_top_k].iter().enumerate() {
+                ranks[idx as usize] = r as u8;
+            }
+        }
+        for (i, &v) in col.iter().enumerate() {
+            let mut s = v / eff_temp;
+            if cal.rank_decay != 0.0 {
+                s -= cal.rank_decay * (1.0 + ranks[i] as f32).ln();
+            }
+            if use_ctx {
+                let tok = lat_cand[cand_off + i];
+                let (m_ctx, next_occ, ctx_occ) = sam.unwrap().context_match(node_sam.0, node_sam.1, tok);
+                if m_ctx > 0 {
+                    s += context_prior_bonus(m_ctx, next_occ, ctx_occ, cal.context_prior, cal.context_prior_min_m);
+                }
+            }
+            adj[i] = s;
+            if s > adj_max {
+                adj_max = s;
+            }
+        }
+        let lse_t = adj_max + adj[..lat_top_k].iter().map(|&s| (s - adj_max).exp()).sum::<f32>().ln();
         // Optional true out-of-top-k probability tail mass from drafter `lse_topM`.
         let tail_pen = if cal.lse_weight > 0.0 {
             if let Some(lse_slice) = lat_lse {
                 if slot < lse_slice.len() && lse_slice[slot].is_finite() {
-                    let lse_raw = max + col.iter().map(|v| (v - max).exp()).sum::<f32>().ln();
                     cal.lse_weight * (lse_raw - lse_slice[slot]).min(0.0).max(-4.0)
                 } else {
                     0.0
@@ -1146,8 +1351,8 @@ fn build_hybrid_tree_with_secondary(
             0.0
         };
         let step_pen = cal.depth_penalty + cal.slot_decay * (slot as f32);
-        for (i, &v) in col.iter().enumerate() {
-            let lp = (base_logp + v / cal.temp - lse_t + tail_pen - step_pen).min(base_logp - 1e-6);
+        for (i, &s) in adj[..lat_top_k].iter().enumerate() {
+            let lp = (base_logp + s - lse_t + tail_pen - step_pen).min(base_logp - 1e-6);
             let kind = if is_secondary {
                 HeapKind::Secondary { slot: slot as u8, cand_idx: i as u8 }
             } else {
@@ -1276,8 +1481,10 @@ fn build_hybrid_tree_with_secondary(
         0.0,
         0,
         0,
+        sam_states[0],
         0,
         0,
+        cand,
         scores,
         top_k,
         n_slots,
@@ -1331,8 +1538,10 @@ fn build_hybrid_tree_with_secondary(
                             e.logp,
                             existing_node,
                             depth,
+                            sam_states[existing_node as usize],
                             slot as usize + 1,
                             cand_idx as usize,
+                            cand,
                             scores,
                             top_k,
                             n_slots,
@@ -1352,8 +1561,10 @@ fn build_hybrid_tree_with_secondary(
                                 e.logp,
                                 existing_node,
                                 depth,
+                                sam_states[existing_node as usize],
                                 slot as usize + 1,
                                 cand_idx as usize,
+                                sec.cand,
                                 sec.scores,
                                 sec.top_k,
                                 sec.n_slots,
@@ -1401,7 +1612,7 @@ fn build_hybrid_tree_with_secondary(
         logps.push(e.logp);
         let node_id = tokens.len() as u8;
         depths.push(depth as u8);
-        let st_pair = if sam_active {
+        let st_pair = if sam_track {
             let (ps, pm) = sam_states[e.par as usize];
             sam.unwrap().step_state(ps, pm, tok)
         } else {
@@ -1441,8 +1652,10 @@ fn build_hybrid_tree_with_secondary(
                 sec_base_logp,
                 node_id,
                 depth,
+                st_pair,
                 0,
                 0,
+                sec.cand,
                 sec.scores,
                 sec.top_k,
                 sec.n_slots,
@@ -1514,8 +1727,10 @@ fn build_hybrid_tree_with_secondary(
                     e.logp,
                     node_id,
                     depth,
+                    st_pair,
                     slot as usize + 1,
                     cand_idx as usize,
+                    cand,
                     scores,
                     top_k,
                     n_slots,
@@ -1554,8 +1769,10 @@ fn build_hybrid_tree_with_secondary(
                     e.logp,
                     node_id,
                     depth,
+                    st_pair,
                     next_slot,
                     cand_idx as usize,
+                    sec.cand,
                     sec.scores,
                     sec.top_k,
                     sec.n_slots,
@@ -2365,12 +2582,14 @@ impl CudaGlimmerEngine {
         out.push(anchor);
         let mut keep_going = on_token(anchor);
         let mut window = Vec::with_capacity(GLM_MAX_BLOCK);
-        let ext240 = env_flag("LOOPY_GLIMMER_LOOKUP_EXT240", false) && self.opts.max_tok >= 256;
-        let max_lookup_level = if ext240 { LOOKUP_STEPS.len() - 1 } else { (LOOKUP_STEPS.len() - 1).min(3) };
-        let lookup_cap = if ext240 { self.opts.lookup.max(240) } else { self.opts.lookup };
+        let max_256 = (env_flag("LOOPY_GLIMMER_LOOKUP_MAX_256", false)
+            || env_flag("LOOPY_GLIMMER_LOOKUP_EXT240", false))
+            && self.opts.max_tok >= 256;
+        let max_lookup_level = if max_256 { LOOKUP_STEPS.len() - 1 } else { (LOOKUP_STEPS.len() - 1).min(3) };
+        let lookup_cap = if max_256 { self.opts.lookup.max(240) } else { self.opts.lookup };
         let lookup_max = lookup_cap.min(self.opts.max_tok.saturating_sub(n_draft + 1));
         let mut lookup_level = 0usize;
-        let strong_level = self.opts.lookup_strong_level.min(max_lookup_level);
+        let strong_level = self.opts.lookup_strong_level.min(3).min(max_lookup_level);
         let mut index = SamLookup::default();
         let skip_min = tuning("LOOPY_GLIMMER_LOOKUP_SKIP_MATCH", 12.) as usize;
         let cold_skip_cap = tuning("LOOPY_GLIMMER_LOOKUP_COLD_SKIP_CAP", 47.) as usize;
@@ -2410,8 +2629,10 @@ impl CudaGlimmerEngine {
                 let room = (max_new - out.len() - 1)
                     .min(self.opts.ctx_len.saturating_sub(self.tokens.len() + 1))
                     .min(self.opts.max_tok - 1);
-                if lookup_max > 0 {
+                if lookup_max > 0 || tree_cal.context_prior > 0.0 {
                     index.update(&self.tokens);
+                }
+                if lookup_max > 0 {
                     let (proposal, matched) = index.query(
                         &self.tokens,
                         &[anchor],
@@ -2488,31 +2709,39 @@ impl CudaGlimmerEngine {
                         let (mut more, matched) =
                             index.query(&self.tokens, &window, min, lookup_max.min(room - n_block));
                         let confident_block = path_p >= ext_min_path_p || tree_nodes == 0;
+                        let cap_level = if max_lookup_level >= 4
+                            && ((lookup_level >= 4 && matched >= strong.min(12).max(1))
+                                || (lookup_level >= 2 && matched >= 64))
+                        {
+                            max_lookup_level
+                        } else {
+                            max_lookup_level.min(3)
+                        };
                         let level = if tree_nodes > 0 && graft_cfg.enabled {
                             if strong > 0 && matched >= strong {
                                 // A 12+ token verbatim suffix match at the end of a 15-token block
                                 // is overwhelmingly a genuine copy even when `path_p < ext_min_path_p`.
                                 if lookup_level == 0 && matched < 16 {
                                     // Cold 12..15-token match: T064 (15+48) pass.
-                                    2.min(max_lookup_level)
+                                    2.min(cap_level)
                                 } else {
-                                    lookup_level.max(strong_level).min(max_lookup_level)
+                                    lookup_level.max(strong_level).min(cap_level)
                                 }
                             } else if confident_block && lookup_level >= 1 && matched >= 6 {
-                                lookup_level.min(max_lookup_level)
+                                lookup_level.min(cap_level)
                             } else {
                                 0
                             }
                         } else if strong > 0 && matched >= strong {
                             if lookup_level == 0 && matched < 16 {
-                                2.min(max_lookup_level)
+                                2.min(cap_level)
                             } else {
-                                lookup_level.max(strong_level).min(max_lookup_level)
+                                lookup_level.max(strong_level).min(cap_level)
                             }
                         } else if (tree_nodes > 0 && matched < 6) || (ema < 0.25 && lookup_level <= 1) {
                             0
                         } else {
-                            lookup_level.min(max_lookup_level)
+                            lookup_level.min(cap_level)
                         };
                         more.truncate(LOOKUP_STEPS[level]);
                         stats.lookup_drafted += more.len();
@@ -2645,14 +2874,21 @@ impl CudaGlimmerEngine {
                     tree_cal,
                     lse_top_m,
                     secondary_lattice.as_ref(),
-                    if lookup_max > 0 { Some(&index) } else { None },
+                    if lookup_max > 0 || tree_cal.context_prior > 0.0 { Some(&index) } else { None },
                     &self.tokens,
                     anchor,
                     graft_cfg,
                     ema,
                 );
                 if adaptive_tree {
-                    let cut = adaptive_tree_cut_with_min(&tlogps, room_now, adaptive_draft_ms, tree_lat, tree_min_k);
+                    // When a secondary drafter pass ran (2-block chain or depth-1 fork), reflect
+                    // the 2x draft cost so `adaptive_tree_cut` properly amortizes it across width.
+                    let step_draft_ms = if sec_spec.is_some() {
+                        2.0 * adaptive_draft_ms
+                    } else {
+                        adaptive_draft_ms
+                    };
+                    let cut = adaptive_tree_cut_with_min(&tlogps, room_now, step_draft_ms, tree_lat, tree_min_k);
                     tnodes.truncate(cut);
                     tparents.truncate(cut);
                     tis_lookup.truncate(cut);
@@ -2773,19 +3009,19 @@ impl CudaGlimmerEngine {
                             .iter()
                             .position(|&s| n_draft + s >= n_more)
                             .unwrap_or(max_lookup_level);
-                        lookup_level = (used.max(lookup_level) + self.opts.lookup_ramp).min(max_lookup_level);
+                        lookup_level = promote_lookup_level(used, lookup_level, self.opts.lookup_ramp, max_lookup_level);
                     } else if more_hits >= n_draft && more_hits >= n_more / 2 {
-                        lookup_level = lookup_level.max(1);
+                        lookup_level = lookup_level.min(3).max(1);
                     } else if more_hits < n_draft {
                         lookup_level = 0;
                     } else {
-                        lookup_level = lookup_level.saturating_sub(1).max(1);
+                        lookup_level = lookup_level.saturating_sub(1).min(3).max(1);
                     }
                 } else if use_tree {
                     // Only warm `lookup_level` when lookup tokens were actually accepted; do not
                     // promote `lookup_level` on non-lookup DFlash-2 hits (prevents false warm skips).
                     if more_hits >= 4 && accepted >= n_block {
-                        lookup_level = (lookup_level + 1).min(max_lookup_level);
+                        lookup_level = (lookup_level + 1).min(max_lookup_level.min(3));
                     } else if more_hits == 0 {
                         lookup_level = lookup_level.saturating_sub(1);
                     }
@@ -2797,9 +3033,9 @@ impl CudaGlimmerEngine {
                 } else if more_hits == n_more {
                     // The level the extension was sized by may be the strong-match one.
                     let used = LOOKUP_STEPS.iter().position(|&s| s >= n_more).unwrap_or(max_lookup_level);
-                    lookup_level = (used.max(lookup_level) + self.opts.lookup_ramp).min(max_lookup_level);
+                    lookup_level = promote_lookup_level(used, lookup_level, self.opts.lookup_ramp, max_lookup_level);
                 } else if more_hits < n_more / 2 {
-                    lookup_level = lookup_level.saturating_sub(1).max(1);
+                    lookup_level = lookup_level.saturating_sub(1).min(3).max(1);
                 }
             }
             if !use_tree {
@@ -3066,7 +3302,13 @@ mod lookup_tests {
             4.0, 0.0, 4.0, 0.0,
             4.0, 0.0, 4.0, 0.0,
         ];
-        let cal = TreeCalibration { temp: 0.85, depth_penalty: 0.08, slot_decay: 0.02, lse_weight: 1.0 };
+        let cal = TreeCalibration {
+            temp: 0.85,
+            depth_penalty: 0.08,
+            slot_decay: 0.02,
+            lse_weight: 1.0,
+            ..TreeCalibration::uncalibrated()
+        };
 
         // Without lse_top_m vs with high lse_top_m (meaning lots of probability mass outside top_k):
         let (t0, p0, lp0) = ranked_tree_scored(&cand, &scores, 2, 3, 12, cal, None);
@@ -3529,5 +3771,226 @@ mod lookup_tests {
         assert_eq!(pars[idx21], n20);
         assert!(toks.iter().enumerate().any(|(i, &t)| pars[i] == n21 && t == 22), "missing conditioned 22: {toks:?}");
         assert!(toks.iter().enumerate().any(|(i, &t)| pars[i] == n21 && t == 777), "missing SAM 777: {toks:?}");
+    }
+
+    #[test]
+    fn t256_verbatim_skip_ramp_and_promotion() {
+        // Cold probes (used <= 2: T048 / T064) must NEVER jump straight to level 4 (T256).
+        assert_eq!(promote_lookup_level(2, 0, 2, 4), 3);
+        assert_eq!(promote_lookup_level(1, 0, 2, 4), 3);
+        // A fully verified T128 pass (used == 3) promotes to level 4 (T256) when enabled.
+        assert_eq!(promote_lookup_level(3, 0, 2, 4), 4);
+        assert_eq!(promote_lookup_level(3, 3, 2, 4), 4);
+        // When max_lookup_level == 3 (T256 disabled), cap stays at 3.
+        assert_eq!(promote_lookup_level(3, 3, 2, 3), 3);
+
+        // Cold skip never jumps straight to T256 even on huge matches (`matched = 80`).
+        assert_eq!(skip_draft_limit(80, 300, 0, 3, 4, 12, 47, 15, false), Some(127));
+        // Warm level 1/2 with moderate match stays at T128.
+        assert_eq!(skip_draft_limit(20, 300, 2, 3, 4, 12, 47, 15, false), Some(127));
+        // Warm level >= 2 with >= 64 consecutive exact matched tokens unlocks T256 (255 tokens).
+        assert_eq!(skip_draft_limit(64, 300, 2, 3, 4, 12, 47, 15, false), Some(255));
+        // Verified full T128 (lookup_level == 4) unlocks T256 when continuing match >= 12.
+        assert_eq!(skip_draft_limit(12, 300, 4, 3, 4, 12, 47, 15, false), Some(255));
+        assert_eq!(skip_draft_limit(128, 300, 4, 3, 4, 12, 47, 15, false), Some(255));
+        // Short 8-token match after T128 falls back safely to T128 instead of blasting T256.
+        assert_eq!(skip_draft_limit(8, 300, 4, 3, 4, 12, 47, 15, false), Some(127));
+        // Clamped cleanly by available proposal length.
+        assert_eq!(skip_draft_limit(128, 180, 4, 3, 4, 12, 47, 15, false), Some(180));
+        // Disabled (`max_lookup_level == 3`) never exceeds 127.
+        assert_eq!(skip_draft_limit(128, 300, 3, 3, 3, 12, 47, 15, false), Some(127));
+    }
+
+    #[test]
+    fn sam_exact_occ_and_context_match_fuzz() {
+        let mut seed = 0x9E37_79B9u32;
+        let mut next_u32 = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed >> 16
+        };
+        for alphabet in [2u32, 4, 7] {
+            let text: Vec<u32> = (0..48).map(|_| next_u32() % alphabet).collect();
+            let mut sam = SamLookup::default();
+            for prefix_len in [1usize, 5, 16, 31, 47] {
+                let hist = &text[..prefix_len];
+                sam.update(hist);
+                // Test stepping with several anchor tokens and checking every candidate tok.
+                for anchor in 0..alphabet {
+                    let (st, m) = sam.step_from_end(anchor);
+                    let mut ctx_seq = hist.to_vec();
+                    ctx_seq.push(anchor);
+                    for tok in 0..alphabet {
+                        let (got_m, got_next, got_ctx) = sam.context_match(st, m, tok);
+                        // Brute-force longest suffix of `ctx_seq` that appeared before `tok` in `hist`.
+                        let mut want_m = 0usize;
+                        for l in (1..=ctx_seq.len().min(hist.len())).rev() {
+                            let suf = &ctx_seq[ctx_seq.len() - l..];
+                            let found = (0..hist.len().saturating_sub(l)).any(|i| &hist[i..i + l] == suf && hist[i + l] == tok);
+                            if found {
+                                want_m = l;
+                                break;
+                            }
+                        }
+                        if want_m == 0 {
+                            assert_eq!((got_m, got_next, got_ctx), (0, 0, 0));
+                        } else {
+                            let suf = &ctx_seq[ctx_seq.len() - want_m..];
+                            let want_next = (0..hist.len().saturating_sub(want_m))
+                                .filter(|&i| &hist[i..i + want_m] == suf && hist[i + want_m] == tok)
+                                .count() as u32;
+                            let want_ctx = (0..hist.len().saturating_sub(want_m))
+                                .filter(|&i| &hist[i..i + want_m] == suf)
+                                .count() as u32;
+                            assert_eq!(
+                                (got_m, got_next, got_ctx),
+                                (want_m, want_next, want_ctx),
+                                "alpha={alphabet} prefix={prefix_len} anchor={anchor} tok={tok}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn within_prompt_context_prior_reweights_heap_without_graft() {
+        // Prompt repeats 2-gram [10, 20] -> 300 three times; candidate 300 is rank 2 in DFlash-2
+        // (slightly below 400 which never appeared in context).
+        let history = [10u32, 20, 300, 91, 10, 20, 300, 92, 10, 20, 300, 93, 10];
+        let anchor = 20u32;
+        let mut sam = SamLookup::default();
+        sam.update(&history);
+
+        let l = |p: f32| p.ln();
+        // Slot 0: 400 (0.52) vs 300 (0.48); slot 1: 401/301.
+        let cand = [400u32, 300, 401, 301];
+        let scores = [
+            l(0.52), l(0.48), l(0.52), l(0.48),
+            l(0.90), l(0.10), l(0.10), l(0.90),
+        ];
+        let no_graft = UnifiedGraftConfig {
+            enabled: false,
+            min_match: 4,
+            max_ext: 0,
+            max_branches: 0,
+            max_multi_cands: 1,
+            prob_scale: 1.0,
+            allow_bigram_topk: false,
+        };
+
+        // Baseline (context_prior = 0.0): 400 pops first.
+        let (t0, p0, lp0, _) = build_hybrid_tree(
+            &cand,
+            &scores,
+            2,
+            2,
+            4,
+            GLM_TREE_DEPTH - 1,
+            TreeCalibration::uncalibrated(),
+            None,
+            Some(&sam),
+            &history,
+            anchor,
+            no_graft,
+            0.35,
+        );
+        verify_tree_invariants(&t0, &p0, &lp0, GLM_TREE_DEPTH - 1);
+        assert_eq!(t0[0], 400);
+
+        // With within-prompt context prior (`LOOPY_GLIMMER_CONTEXT_PRIOR=0.6`):
+        // 300 (3/3 exact 2-gram continuation in-context!) overtakes 400 even with SAM graft off!
+        let cal_prior = TreeCalibration {
+            context_prior: 0.6,
+            context_prior_min_m: 2,
+            ..TreeCalibration::uncalibrated()
+        };
+        let (t1, p1, lp1, _) = build_hybrid_tree(
+            &cand,
+            &scores,
+            2,
+            2,
+            4,
+            GLM_TREE_DEPTH - 1,
+            cal_prior,
+            None,
+            Some(&sam),
+            &history,
+            anchor,
+            no_graft,
+            0.35,
+        );
+        verify_tree_invariants(&t1, &p1, &lp1, GLM_TREE_DEPTH - 1);
+        assert_eq!(t1[0], 300, "context prior should promote in-context 300 above 400: {t1:?}");
+        // Sibling probabilities remain strictly normalized (< 0 logp, sum of slot-0 exp(lp) == 1.0).
+        let idx300 = t1.iter().position(|&t| t == 300).unwrap();
+        let idx400 = t1.iter().position(|&t| t == 400).unwrap();
+        let p_sum = lp1[idx300].exp() + lp1[idx400].exp();
+        assert!((p_sum - 1.0).abs() < 1e-4, "renormalized sibling probs should sum to 1.0, got {p_sum}");
+
+        // Verify stopword filtering for m=1 (`1/10` gets 0.0, `3/3` gets positive boost).
+        assert_eq!(context_prior_bonus(1, 1, 10, 0.8, 1), 0.0);
+        assert!(context_prior_bonus(1, 3, 3, 0.8, 1) > 0.1);
+        assert_eq!(context_prior_bonus(1, 3, 3, 0.8, 2), 0.0);
+    }
+
+    #[test]
+    fn entropy_temp_shallow_temp_and_rank_decay_calibration() {
+        // 2 slots, top_k = 4.
+        // Case A: uncertain high-entropy slot 0; Case B: confident peaked slot 0.
+        let cand = [10u32, 11, 12, 13, 20, 21, 22, 23];
+        let mut scores_uncertain = vec![0.0f32; 2 * 4 * 4];
+        let mut scores_confident = vec![0.0f32; 2 * 4 * 4];
+        for pred in 0..4 {
+            // Slot 0
+            let a0 = pred * 4;
+            scores_uncertain[a0..a0 + 4].copy_from_slice(&[1.6, 1.1, 0.7, 0.3]);
+            scores_confident[a0..a0 + 4].copy_from_slice(&[8.0, 0.0, -1.0, -2.0]);
+            // Slot 1
+            let a1 = 16 + pred * 4;
+            scores_uncertain[a1..a1 + 4].copy_from_slice(&[3.0, 0.0, -1.0, -2.0]);
+            scores_confident[a1..a1 + 4].copy_from_slice(&[8.0, 0.0, -1.0, -2.0]);
+        }
+
+        let base = TreeCalibration::uncalibrated();
+        let ent = TreeCalibration { entropy_temp: 0.35, ..base };
+        let (_, _, lp_u_base) = ranked_tree_scored(&cand, &scores_uncertain, 4, 2, 8, base, None);
+        let (tu_e, pu_e, lp_u_ent) = ranked_tree_scored(&cand, &scores_uncertain, 4, 2, 8, ent, None);
+        verify_tree_invariants(&tu_e, &pu_e, &lp_u_ent, GLM_TREE_DEPTH - 1);
+
+        let (_, _, lp_c_base) = ranked_tree_scored(&cand, &scores_confident, 4, 2, 8, base, None);
+        let (tc_e, pc_e, lp_c_ent) = ranked_tree_scored(&cand, &scores_confident, 4, 2, 8, ent, None);
+        verify_tree_invariants(&tc_e, &pc_e, &lp_c_ent, GLM_TREE_DEPTH - 1);
+
+        // Uncertain slot softens top-1 meaningfully (widening rank 1..3), while confident slot stays virtually unchanged!
+        let drop_uncertain = (lp_u_base[0].exp() - lp_u_ent[0].exp()).abs();
+        let drop_confident = (lp_c_base[0].exp() - lp_c_ent[0].exp()).abs();
+        assert!(drop_uncertain > 0.04, "entropy_temp should soften uncertain slot: {drop_uncertain}");
+        assert!(drop_confident < 0.002, "entropy_temp should leave confident slot untouched: {drop_confident}");
+
+        // Negative rank_decay widens rank 1..3 relative to rank 0; shallow_temp softens slot <= 2.
+        let rd = TreeCalibration { rank_decay: -0.25, shallow_temp: 1.25, ..base };
+        let (t_rd, p_rd, lp_rd) = ranked_tree_scored(&cand, &scores_uncertain, 4, 2, 8, rd, None);
+        verify_tree_invariants(&t_rd, &p_rd, &lp_rd, GLM_TREE_DEPTH - 1);
+        assert!(lp_rd[0] < lp_u_base[0], "shallow_temp + neg rank_decay should flatten top-1");
+    }
+
+    #[test]
+    fn w5_latency_curve_presets_unlock_wider_trees() {
+        assert_eq!(TreeLatencyCurve::parse("w5").ms, TreeLatencyCurve::W5_5090.ms);
+        assert_eq!(TreeLatencyCurve::parse("w5_flat").ms, TreeLatencyCurve::W5_FLAT_5090.ms);
+        assert_eq!(TreeLatencyCurve::parse("w5-flat").ms, TreeLatencyCurve::W5_FLAT_5090.ms);
+        assert_eq!(TreeLatencyCurve::parse("w45").ms, TreeLatencyCurve::DEFAULT_5090.ms);
+        assert_eq!(TreeLatencyCurve::parse("w4.5").ms, TreeLatencyCurve::DEFAULT_5090.ms);
+
+        // Medium-entropy 63-node prose tree: Wave 4.5 stays at k=31 due to R048 cliff (11.48->13.60ms),
+        // while Wave 5 flattened curves automatically widen to k=47/63!
+        let prose_logps: Vec<f32> = (0..63).map(|i| -0.65 - 0.048 * (i as f32)).collect();
+        let cut_w45 = adaptive_tree_cut(&prose_logps, 63, 1.35, TreeLatencyCurve::DEFAULT_5090);
+        let cut_w5 = adaptive_tree_cut(&prose_logps, 63, 1.00, TreeLatencyCurve::W5_5090);
+        let cut_w5_flat = adaptive_tree_cut(&prose_logps, 63, 0.95, TreeLatencyCurve::W5_FLAT_5090);
+        assert_eq!(cut_w45, 31, "w45 should cut at k=31, got {cut_w45}");
+        assert!(cut_w5 >= 47, "w5 curve should unlock k=47/63, got {cut_w5}");
+        assert!(cut_w5_flat >= cut_w5, "w5_flat should be >= w5 cut: {cut_w5_flat} vs {cut_w5}");
     }
 }
