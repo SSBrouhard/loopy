@@ -15,7 +15,8 @@ use loopy_cuda::glimmer::{
     GLM_DFL_F32_ATTN_NORM, GLM_DFL_F32_ENC_NORM, GLM_DFL_F32_FFN_CONV_BASE, GLM_DFL_F32_FFN_NORM, GLM_DFL_F32_K_NORM,
     GLM_DFL_F32_OUT_NORM, GLM_DFL_F32_Q_NORM, GLM_DFL_MAT_DOWN, GLM_DFL_MAT_FC, GLM_DFL_MAT_GU, GLM_DFL_MAT_KV_ALL,
     GLM_DFL_MAT_O, GLM_DFL_MAT_QKV, GLM_FLAG_GRAPH, GLM_FLAG_PDL, GLM_MAT_DOWN, GLM_MAT_GU, GLM_MAT_HEAD, GLM_MAT_O,
-    GLM_MAT_QKVG, GLM_MAX_BLOCK, GLM_MAX_TAPS, GLM_MAX_TOK, GLM_MAX_TOPK, GLM_MAX_TREE, GLM_VEC_ATTN_NORM,
+    GLM_MAT_QKVG, GLM_MAX_BLOCK, GLM_MAX_TAPS, GLM_MAX_TOK, GLM_MAX_TOPK, GLM_MAX_TREE, GLM_TREE_DEPTH,
+    GLM_VEC_ATTN_NORM,
     GLM_VEC_FFN_NORM, GLM_VEC_K_NORM, GLM_VEC_OUT_NORM, GLM_VEC_POST_ATTN, GLM_VEC_POST_FFN, GLM_VEC_Q_NORM,
 };
 use loopy_cuda::glimmer_layout::{pack_g256_embedding, pack_g256_tiles, G256Part};
@@ -169,11 +170,9 @@ impl GlimmerRunStats {
 /// Lookup extension sizes by level. With the anchor and a 15-token block they give passes of
 /// 16, 32, 64, 128 and 256 tokens, the sizes at which a pass gets more expensive.
 const LOOKUP_STEPS: [usize; 5] = [0, 16, 48, 112, 240];
-/// Longest ending compared when looking for a repeat.
-const LOOKUP_MAX_MATCH: usize = 32;
 
 /// Up to `n` tokens that followed the most recent earlier occurrence of the longest ending of
-/// `text` (at most [`LOOKUP_MAX_MATCH`] tokens, at least `min_match`), and that ending's length.
+/// `text` (at least `min_match` tokens, unlimited match length), and that ending's length.
 /// Text that repeats earlier text, such as code being edited or a quoted passage, tends to go
 /// on repeating it.
 pub fn lookup_continuation(text: &[u32], min_match: usize, n: usize) -> (Vec<u32>, usize) {
@@ -184,12 +183,12 @@ pub fn lookup_continuation(text: &[u32], min_match: usize, n: usize) -> (Vec<u32
             continue;
         }
         let mut l = 1usize;
-        while l < LOOKUP_MAX_MATCH && l < end && text[end - 1 - l] == text[len - 1 - l] {
+        while l < end && text[end - 1 - l] == text[len - 1 - l] {
             l += 1;
         }
         if l > best_len {
             (best_len, best_end) = (l, end);
-            if l == LOOKUP_MAX_MATCH {
+            if l == end {
                 break;
             }
         }
@@ -200,122 +199,324 @@ pub fn lookup_continuation(text: &[u32], min_match: usize, n: usize) -> (Vec<u32
     (text[best_end..len.min(best_end + n)].to_vec(), best_len)
 }
 
-/// Index only committed tokens. A query also searches the small speculative tail.
-/// At most sixteen recent occurrences of each trigram are retained.
-#[derive(Default)]
-struct SuffixLookup {
-    ends: std::collections::HashMap<[u32; 3], [usize; 16]>,
-    indexed: usize,
+/// Compact outgoing transition table for a Suffix Automaton state.
+/// Most states have 1–2 outgoing edges; high-degree states promote to a hash map.
+#[derive(Clone)]
+enum SamTrans {
+    Small(Vec<(u32, u32)>),
+    Map(std::collections::HashMap<u32, u32>),
 }
 
-impl SuffixLookup {
-    fn update(&mut self, history: &[u32]) {
-        for end in (self.indexed + 1).max(3)..=history.len() {
-            let key = [history[end - 3], history[end - 2], history[end - 1]];
-            let bucket = self.ends.entry(key).or_default();
-            bucket.rotate_right(1);
-            bucket[0] = end;
+impl Default for SamTrans {
+    fn default() -> Self {
+        Self::Small(Vec::new())
+    }
+}
+
+impl SamTrans {
+    #[inline]
+    fn get(&self, tok: u32) -> Option<u32> {
+        match self {
+            Self::Small(v) => v.iter().find(|&&(k, _)| k == tok).map(|&(_, s)| s),
+            Self::Map(m) => m.get(&tok).copied(),
         }
-        self.indexed = history.len();
     }
 
+    #[inline]
+    fn insert(&mut self, tok: u32, dst: u32) {
+        match self {
+            Self::Small(v) => {
+                if let Some(entry) = v.iter_mut().find(|(k, _)| *k == tok) {
+                    entry.1 = dst;
+                    return;
+                }
+                if v.len() < 12 {
+                    v.push((tok, dst));
+                    return;
+                }
+                let mut m = std::collections::HashMap::with_capacity(v.len() * 2);
+                for &(k, s) in v.iter() {
+                    m.insert(k, s);
+                }
+                m.insert(tok, dst);
+                *self = Self::Map(m);
+            }
+            Self::Map(m) => {
+                m.insert(tok, dst);
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct SamState {
+    len: u32,
+    link: u32, // u32::MAX for root
+    /// Most recent 1-indexed end position of any substring in this equivalence class.
+    last_end: u32,
+    /// Second most recent 1-indexed end position (< `last_end`), or 0 if unique so far.
+    prev_end: u32,
+    trans: SamTrans,
+}
+
+/// Incremental Suffix Automaton over committed tokens (`prompt + output`).
+///
+/// - O(1) amortized extension per committed token.
+/// - Zero eviction across the entire context window and unlimited match length.
+/// - Exact rollback/rebuild when `history` is truncated or replaced.
+/// - O(1) incremental state stepping (`step_state`) for querying every node of a draft tree.
+struct SamLookup {
+    states: Vec<SamState>,
+    last: u32,
+    tokens: Vec<u32>,
+}
+
+impl Default for SamLookup {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SamLookup {
+    fn new() -> Self {
+        Self {
+            states: vec![SamState {
+                len: 0,
+                link: u32::MAX,
+                last_end: 0,
+                prev_end: 0,
+                trans: SamTrans::default(),
+            }],
+            last: 0,
+            tokens: Vec::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.states.clear();
+        self.states.push(SamState {
+            len: 0,
+            link: u32::MAX,
+            last_end: 0,
+            prev_end: 0,
+            trans: SamTrans::default(),
+        });
+        self.last = 0;
+        self.tokens.clear();
+    }
+
+    fn extend(&mut self, tok: u32) {
+        self.tokens.push(tok);
+        let end = self.tokens.len() as u32;
+        let cur = self.states.len() as u32;
+        self.states.push(SamState {
+            len: end,
+            link: 0,
+            last_end: end,
+            prev_end: 0,
+            trans: SamTrans::default(),
+        });
+
+        let mut p = self.last;
+        while p != u32::MAX && self.states[p as usize].trans.get(tok).is_none() {
+            self.states[p as usize].trans.insert(tok, cur);
+            p = self.states[p as usize].link;
+        }
+        if p == u32::MAX {
+            self.states[cur as usize].link = 0;
+        } else {
+            let q = self.states[p as usize].trans.get(tok).unwrap();
+            if self.states[p as usize].len + 1 == self.states[q as usize].len {
+                self.states[cur as usize].link = q;
+            } else {
+                let clone = self.states.len() as u32;
+                let cloned = SamState {
+                    len: self.states[p as usize].len + 1,
+                    link: self.states[q as usize].link,
+                    last_end: self.states[q as usize].last_end,
+                    prev_end: self.states[q as usize].prev_end,
+                    trans: self.states[q as usize].trans.clone(),
+                };
+                self.states.push(cloned);
+                while p != u32::MAX && self.states[p as usize].trans.get(tok) == Some(q) {
+                    self.states[p as usize].trans.insert(tok, clone);
+                    p = self.states[p as usize].link;
+                }
+                self.states[q as usize].link = clone;
+                self.states[cur as usize].link = clone;
+            }
+        }
+        self.last = cur;
+
+        // Maintain exact (prev_end, last_end) on every suffix-link ancestor of `cur`.
+        let mut u = self.states[cur as usize].link;
+        while u != u32::MAX {
+            let st = &mut self.states[u as usize];
+            if st.last_end == end {
+                break;
+            }
+            st.prev_end = st.last_end;
+            st.last_end = end;
+            u = st.link;
+        }
+    }
+
+    /// Synchronizes the automaton with `history`. Extends incrementally when `history` grows
+    /// monotonically; rebuilds cleanly if `history` was truncated or replaced.
+    fn update(&mut self, history: &[u32]) {
+        let cur_len = self.tokens.len();
+        if history.len() < cur_len || history[..cur_len] != self.tokens[..] {
+            self.clear();
+            for &t in history {
+                self.extend(t);
+            }
+            return;
+        }
+        for &t in &history[cur_len..] {
+            self.extend(t);
+        }
+    }
+
+    /// Advances `(state, matched)` by one token `tok` along the committed SAM.
+    #[inline]
+    fn step_state(&self, mut state: u32, mut matched: u32, tok: u32) -> (u32, u32) {
+        while state != 0 && self.states[state as usize].trans.get(tok).is_none() {
+            state = self.states[state as usize].link;
+            matched = self.states[state as usize].len;
+        }
+        if let Some(nxt) = self.states[state as usize].trans.get(tok) {
+            (nxt, matched + 1)
+        } else {
+            (0, 0)
+        }
+    }
+
+    /// Starting from the end of committed `history`, steps by `anchor`.
+    #[inline]
+    fn step_from_end(&self, anchor: u32) -> (u32, u32) {
+        let start_len = self.tokens.len() as u32;
+        self.step_state(self.last, start_len, anchor)
+    }
+
+    /// Returns `(end_pos, match_len)` of the most recent occurrence in committed `history`
+    /// strictly before `total_len`, walking suffix links if `state` only occurred at `total_len`.
+    #[inline]
+    fn earlier_match(&self, mut state: u32, mut matched: u32, total_len: usize) -> Option<(usize, usize)> {
+        while state != 0 {
+            let st = &self.states[state as usize];
+            let end = if (st.last_end as usize) < total_len {
+                st.last_end as usize
+            } else {
+                st.prev_end as usize
+            };
+            if end > 0 && matched > 0 {
+                return Some((end, matched as usize));
+            }
+            state = st.link;
+            matched = if state != u32::MAX { self.states[state as usize].len } else { 0 };
+        }
+        None
+    }
+
+    /// Longest earlier occurrence of a suffix of `history ++ tail`, breaking length ties by
+    /// recency. Returns `(continuation[..<=cap], match_len)`.
     fn query(&self, history: &[u32], tail: &[u32], min_match: usize, cap: usize) -> (Vec<u32>, usize) {
-        if min_match < 3 {
+        let h_len = history.len();
+        let len = h_len + tail.len();
+        if len <= 1 || cap == 0 {
+            return (Vec::new(), 0);
+        }
+        let at = |i: usize| {
+            if i < h_len {
+                history[i]
+            } else {
+                tail[i - h_len]
+            }
+        };
+
+        // 1) Best match ending inside committed `history` via O(|tail|) SAM walk.
+        let mut best_len = 0usize;
+        let mut best_end = 0usize;
+        if self.tokens.len() == h_len {
+            let mut st = self.last;
+            let mut m = h_len as u32;
+            for &tok in tail {
+                (st, m) = self.step_state(st, m, tok);
+            }
+            if let Some((end, mlen)) = self.earlier_match(st, m, len) {
+                best_len = mlen;
+                best_end = end;
+            }
+        } else {
             return lookup_continuation(&[history, tail].concat(), min_match, cap);
         }
-        let len = history.len() + tail.len();
-        if len <= min_match || cap == 0 {
-            return (vec![], 0);
-        }
-        let at = |i: usize| {
-            if i < history.len() {
-                history[i]
-            } else {
-                tail[i - history.len()]
-            }
-        };
-        let key = [at(len - 3), at(len - 2), at(len - 1)];
-        let mut best = (0, 0);
-        let bucket = self.ends.get(&key).into_iter().flatten().copied();
-        for end in ((history.len() + 1)..len).rev().chain(bucket) {
-            if end == 0 || end >= len {
-                continue;
-            }
-            let mut n = 0;
-            while n < end.min(LOOKUP_MAX_MATCH) && at(end - 1 - n) == at(len - 1 - n) {
-                n += 1;
-            }
-            if n > best.0 {
-                best = (n, end);
-            }
-            if n == LOOKUP_MAX_MATCH {
-                break;
-            }
-        }
-        if best.0 < min_match {
-            return (vec![], best.0);
-        }
-        ((best.1..len.min(best.1 + cap)).map(at).collect(), best.0)
-    }
 
-    fn query_multi(
-        &self,
-        history: &[u32],
-        tail: &[u32],
-        min_match: usize,
-        cap: usize,
-        max_cands: usize,
-    ) -> Vec<(Vec<u32>, usize)> {
-        if max_cands <= 1 || min_match < 3 {
-            let r = self.query(history, tail, min_match, cap);
-            return if r.0.is_empty() { vec![] } else { vec![r] };
-        }
-        let len = history.len() + tail.len();
-        if len <= min_match || cap == 0 {
-            return vec![];
-        }
-        let at = |i: usize| {
-            if i < history.len() {
-                history[i]
-            } else {
-                tail[i - history.len()]
-            }
-        };
-        let key = [at(len - 3), at(len - 2), at(len - 1)];
-        let mut hits: Vec<(usize, usize)> = Vec::new();
-        let bucket = self.ends.get(&key).into_iter().flatten().copied();
-        for end in ((history.len() + 1)..len).rev().chain(bucket) {
-            if end == 0 || end >= len {
-                continue;
-            }
-            let mut n = 0;
-            while n < end.min(LOOKUP_MAX_MATCH) && at(end - 1 - n) == at(len - 1 - n) {
-                n += 1;
-            }
-            if n >= min_match {
-                hits.push((n, end));
+        // 2) Check matches ending inside the short speculative `tail` (more recent on ties).
+        if tail.len() > 1 {
+            let last_tok = at(len - 1);
+            for end in (h_len + 1..len).rev() {
+                if at(end - 1) != last_tok {
+                    continue;
+                }
+                let mut l = 1usize;
+                while l < end && at(end - 1 - l) == at(len - 1 - l) {
+                    l += 1;
+                }
+                if l > best_len || (l == best_len && end > best_end) {
+                    best_len = l;
+                    best_end = end;
+                }
             }
         }
-        hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-        let mut out: Vec<(Vec<u32>, usize)> = Vec::with_capacity(max_cands);
-        for (n, end) in hits {
-            let cont: Vec<u32> = (end..len.min(end + cap)).map(at).collect();
-            if cont.is_empty() || out.iter().any(|(prev, _)| prev.iter().take(4).eq(cont.iter().take(4))) {
-                continue;
-            }
-            out.push((cont, n));
-            if out.len() >= max_cands {
-                break;
-            }
+
+        if best_len < min_match.max(1) {
+            return (Vec::new(), best_len);
         }
-        out
+        ((best_end..len.min(best_end + cap)).map(at).collect(), best_len)
     }
 }
 
-// Retain a prefix of the best-first lattice (always ancestor closed), then
-// spend only missing edges on the copy branch. If `max_budget > nodes.len()`,
-// append missing edges into the extra budget before evicting lattice leaves.
-// Return the first new node ID.
+/// Cold-skip ramp decision for bypassing DFlash-2 when a strong suffix match exists at the anchor.
+///
+/// Cold (`lookup_level == 0`) probes cheaply (`cold_cap`, default 31 -> T032 pass, or 63 on very
+/// long matches `>= 2 * skip_min`) instead of jumping directly to a 127-token T128 pass. Warm
+/// verified streaks (`lookup_level >= 1`) ramp through `LOOKUP_STEPS[lookup_level]`.
+#[allow(clippy::too_many_arguments)]
+fn skip_draft_limit(
+    matched: usize,
+    proposal_len: usize,
+    lookup_level: usize,
+    max_lookup_level: usize,
+    skip_min: usize,
+    cold_cap: usize,
+    n_draft: usize,
+    cooldown: bool,
+) -> Option<usize> {
+    if cooldown || skip_min == 0 || proposal_len < n_draft {
+        return None;
+    }
+    if lookup_level == 0 {
+        if matched < skip_min || cold_cap < n_draft {
+            return None;
+        }
+        let probe = if matched >= skip_min.saturating_mul(2) {
+            cold_cap.max(63)
+        } else {
+            cold_cap
+        };
+        return Some(probe.min(proposal_len));
+    }
+    let warm_min = if lookup_level >= 2 { 6 } else { skip_min.min(10) };
+    if matched < warm_min {
+        return None;
+    }
+    let level = lookup_level.min(max_lookup_level);
+    let cap = n_draft + LOOKUP_STEPS[level];
+    Some(cap.min(proposal_len))
+}
+
+/// Legacy graft helper retained for unit tests.
+#[cfg(test)]
 fn graft_with_budget(nodes: &mut Vec<u32>, parents: &mut Vec<u8>, copy: &[u32], max_budget: usize) -> usize {
     let orig = nodes.len();
     let budget = max_budget.max(orig);
@@ -350,56 +551,122 @@ fn graft(nodes: &mut Vec<u32>, parents: &mut Vec<u8>, copy: &[u32]) -> usize {
     graft_with_budget(nodes, parents, copy, nodes.len())
 }
 
-fn score_copy_on_lattice(copy: &[u32], cand: &[u32], scores: &[f32], top_k: usize, n_slots: usize) -> (bool, f32) {
-    if copy.is_empty() || n_slots == 0 || top_k == 0 {
-        return (false, f32::NEG_INFINITY);
-    }
-    let mut pred = 0usize;
-    let mut sum_lp = 0.0f32;
-    let mut first_hit = false;
-    for slot in 0..copy.len().min(3).min(n_slots) {
-        let cs = &cand[slot * top_k..(slot + 1) * top_k];
-        let Some(pos) = cs.iter().position(|&t| t == copy[slot]) else {
-            break;
-        };
-        if slot == 0 {
-            first_hit = true;
-        }
-        let at = slot * top_k * top_k + top_k * pred;
-        let col = &scores[at..at + top_k];
-        let max = col.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let lse = max + col.iter().map(|v| (v - max).exp()).sum::<f32>().ln();
-        sum_lp += col[pos] - lse;
-        pred = pos;
-    }
-    (first_hit, sum_lp)
+/// Target verify latency curve across the five tree-pass size buckets:
+/// `[<=16, <=24, <=32, <=48, <=64]` tokens (anchor included).
+#[derive(Clone, Copy, Debug)]
+struct TreeLatencyCurve {
+    ms: [f32; 5],
 }
 
-fn adaptive_tree_cut(logps: &[f32], room: usize, draft_ms: f32) -> usize {
+impl TreeLatencyCurve {
+    /// Measured RTX 5090 v3 baseline latency curve (safe standalone before flat R048/R064).
+    const V3_DEFAULT: Self = Self { ms: [10.89, 11.76, 12.11, 15.34, 17.34] };
+    /// Flat R048/R064 curve preset for post-target-opt RTX 5090 builds (`LOOPY_GLIMMER_TREE_LAT_MS=flat`).
+    const FLAT_5090: Self = Self { ms: [9.50, 9.70, 9.90, 10.30, 10.60] };
+
+    fn from_env() -> Self {
+        match std::env::var("LOOPY_GLIMMER_TREE_LAT_MS") {
+            Ok(raw) => Self::parse(&raw),
+            Err(_) => Self::V3_DEFAULT,
+        }
+    }
+
+    fn parse(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("flat") {
+            return Self::FLAT_5090;
+        }
+        if trimmed.eq_ignore_ascii_case("v3") {
+            return Self::V3_DEFAULT;
+        }
+        let vals: Vec<f32> = trimmed
+            .split(',')
+            .filter_map(|s| s.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .collect();
+        if vals.len() == 5 {
+            Self { ms: [vals[0], vals[1], vals[2], vals[3], vals[4]] }
+        } else {
+            Self::V3_DEFAULT
+        }
+    }
+
+    #[inline]
+    fn target_ms(&self, pass_tok: usize) -> f32 {
+        if pass_tok <= 16 {
+            self.ms[0]
+        } else if pass_tok <= 24 {
+            self.ms[1]
+        } else if pass_tok <= 32 {
+            self.ms[2]
+        } else if pass_tok <= 48 {
+            self.ms[3]
+        } else {
+            self.ms[4]
+        }
+    }
+}
+
+/// Calibration parameters for DFlash-2 lattice log-probabilities.
+#[derive(Clone, Copy, Debug)]
+struct TreeCalibration {
+    temp: f32,
+    depth_penalty: f32,
+    slot_decay: f32,
+    lse_weight: f32,
+}
+
+impl TreeCalibration {
+    const fn uncalibrated() -> Self {
+        Self { temp: 1.0, depth_penalty: 0.0, slot_decay: 0.0, lse_weight: 0.0 }
+    }
+
+    fn from_env() -> Self {
+        Self {
+            temp: tuning("LOOPY_GLIMMER_TREE_TEMP", 0.85).clamp(0.05, 10.0),
+            depth_penalty: tuning("LOOPY_GLIMMER_TREE_DEPTH_PENALTY", 0.08).max(0.0),
+            slot_decay: tuning("LOOPY_GLIMMER_TREE_SLOT_DECAY", 0.01).max(0.0),
+            lse_weight: tuning("LOOPY_GLIMMER_TREE_LSE_WEIGHT", 1.0).clamp(0.0, 2.0),
+        }
+    }
+}
+
+/// Configuration for unified probability-ranked multi-branch SAM tree-leaf grafting.
+#[derive(Clone, Copy, Debug)]
+struct UnifiedGraftConfig {
+    enabled: bool,
+    min_match: usize,
+    max_ext: usize,
+    max_branches: usize,
+    prob_scale: f32,
+    allow_bigram_topk: bool,
+}
+
+impl UnifiedGraftConfig {
+    fn from_env(lookup_enabled: bool) -> Self {
+        Self {
+            enabled: lookup_enabled && env_flag("LOOPY_GLIMMER_UNIFIED_GRAFT", true),
+            min_match: (tuning("LOOPY_GLIMMER_GRAFT_MIN_MATCH", 4.0) as usize).max(2),
+            max_ext: (tuning("LOOPY_GLIMMER_GRAFT_LEN", 16.0) as usize).min(GLM_TREE_DEPTH - 1),
+            max_branches: (tuning("LOOPY_GLIMMER_GRAFT_BRANCHES", 8.0) as usize).min(32),
+            prob_scale: tuning("LOOPY_GLIMMER_GRAFT_SCALE", 1.0).clamp(0.1, 2.0),
+            allow_bigram_topk: env_flag("LOOPY_GLIMMER_GRAFT_BIGRAM", true),
+        }
+    }
+}
+
+fn adaptive_tree_cut(logps: &[f32], room: usize, draft_ms: f32, lat: TreeLatencyCurve) -> usize {
     let limit = logps.len().min(room);
     if limit <= 15 {
         return limit;
     }
-    let target_ms = |pass_tok: usize| -> f32 {
-        if pass_tok <= 16 {
-            10.89
-        } else if pass_tok <= 24 {
-            11.76
-        } else if pass_tok <= 32 {
-            12.11
-        } else if pass_tok <= 48 {
-            15.34
-        } else {
-            17.34
-        }
-    };
     let cands = [15usize, 23, 31, 47, 63];
     let mut best_k = 15usize;
     let mut best_rate = 0.0f32;
     for &raw_k in &cands {
         let k = raw_k.min(limit);
         let expected: f32 = 1.0 + logps[..k].iter().map(|&lp| lp.exp()).sum::<f32>();
-        let rate = expected / (draft_ms + target_ms(k + 1));
+        let rate = expected / (draft_ms + lat.target_ms(k + 1));
         if rate > best_rate {
             best_rate = rate;
             best_k = k;
@@ -412,12 +679,20 @@ fn adaptive_tree_cut(logps: &[f32], room: usize, draft_ms: f32) -> usize {
 }
 
 #[derive(Clone, Copy)]
+enum HeapKind {
+    /// DFlash-2 lattice candidate at `(slot, cand_idx)`.
+    Draft { slot: u8, cand_idx: u8 },
+    /// SAM suffix continuation token `tok` whose next continuation index in `history ++ path`
+    /// is `src_pos`, with remaining extension budget `rem` and match length `match_len`.
+    Lookup { tok: u32, src_pos: u32, match_len: u16, rem: u8, offset: u8 },
+}
+
+#[derive(Clone, Copy)]
 struct HeapEntry {
     logp: f32,
     seq: u32,
     par: u8,
-    slot: usize,
-    cand_idx: usize,
+    kind: HeapKind,
 }
 
 impl PartialEq for HeapEntry {
@@ -440,6 +715,42 @@ impl Ord for HeapEntry {
     }
 }
 
+/// Calibrated empirical step log-probability for a SAM continuation token.
+/// Monotonically negative (`p <= 0.96`) so parent nodes always pop before children.
+#[inline]
+fn lookup_step_logp(
+    match_len: usize,
+    offset: usize,
+    topk_confirmed: bool,
+    ema: f32,
+    prob_scale: f32,
+) -> f32 {
+    let base_p: f32 = if offset == 0 {
+        match match_len {
+            0..=1 => 0.05,
+            2 => if topk_confirmed { 0.52 } else { 0.15 },
+            3 => if topk_confirmed { 0.66 } else { 0.42 },
+            4..=5 => if topk_confirmed { 0.78 } else { 0.70 },
+            6..=9 => if topk_confirmed { 0.86 } else { 0.82 },
+            10..=15 => 0.90,
+            _ => 0.94,
+        }
+    } else {
+        // Conditional continuation rate once earlier tokens in the copied span matched.
+        match match_len {
+            0..=2 => 0.55,
+            3 => 0.68,
+            4..=5 => 0.78,
+            6..=9 => 0.87,
+            10..=15 => 0.92,
+            _ => 0.95,
+        }
+    };
+    let ema_factor = 0.65 + 0.35 * ema.clamp(0.0, 1.0);
+    let p = (base_p * ema_factor * prob_scale).clamp(1e-4, 0.96);
+    p.ln()
+}
+
 fn tuning(name: &str, fallback: f32) -> f32 {
     std::env::var(name)
         .ok()
@@ -454,68 +765,372 @@ fn tuning(name: &str, fallback: f32) -> f32 {
 /// probabilities along its path, so a confident drafter gives one long chain and an unsure one a
 /// bush near the anchor.
 pub fn draft_tree(cand: &[u32], scores: &[f32], top_k: usize, n_slots: usize, budget: usize) -> (Vec<u32>, Vec<u8>) {
-    ranked_tree(cand, scores, top_k, n_slots, budget, (1.0, 0.0))
+    let (tokens, parent, _) = ranked_tree_scored(
+        cand,
+        scores,
+        top_k,
+        n_slots,
+        budget,
+        TreeCalibration::uncalibrated(),
+        None,
+    );
+    (tokens, parent)
 }
 
+/// Calibrated DFlash-2 lattice tree builder.
+///
+/// Accepts optional per-slot `lse_top_m` (`log sum exp` over the drafter head's top-M candidates,
+/// capturing out-of-top-k tail probability mass when wired to `loopy_glm_dfl_last_lse`). When
+/// `None`, falls back cleanly to calibrated temperature + per-slot depth decay.
 fn ranked_tree_scored(
     cand: &[u32],
     scores: &[f32],
     top_k: usize,
     n_slots: usize,
     budget: usize,
-    (temp, penalty): (f32, f32),
+    cal: TreeCalibration,
+    lse_top_m: Option<&[f32]>,
 ) -> (Vec<u32>, Vec<u8>, Vec<f32>) {
-    let budget = budget.min(GLM_MAX_TREE - 1);
-    let mut tokens = Vec::with_capacity(budget);
-    let mut parent: Vec<u8> = Vec::with_capacity(budget);
-    let mut logps: Vec<f32> = Vec::with_capacity(budget);
-    let mut heap = std::collections::BinaryHeap::<HeapEntry>::with_capacity((budget + 1) * top_k);
-    let mut next_seq = 0u32;
-    let expand = |heap: &mut std::collections::BinaryHeap<HeapEntry>,
-                  next_seq: &mut u32,
-                  logp: f32,
-                  node: u8,
-                  slot: usize,
-                  pred: usize| {
-        if slot >= n_slots {
-            return;
-        }
-        let at = slot * top_k * top_k + top_k * pred;
-        let col = &scores[at..at + top_k];
-        let max = col.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let lse = max / temp + col.iter().map(|v| ((v - max) / temp).exp()).sum::<f32>().ln();
-        for (i, v) in col.iter().enumerate() {
-            heap.push(HeapEntry {
-                logp: logp + v / temp - lse - penalty,
-                seq: *next_seq,
-                par: node,
-                slot,
-                cand_idx: i,
-            });
-            *next_seq = next_seq.wrapping_add(1);
-        }
-    };
-    expand(&mut heap, &mut next_seq, 0.0, 0, 0, 0);
-    while tokens.len() < budget {
-        let Some(e) = heap.pop() else { break };
-        tokens.push(cand[e.slot * top_k + e.cand_idx]);
-        parent.push(e.par);
-        logps.push(e.logp);
-        expand(&mut heap, &mut next_seq, e.logp, tokens.len() as u8, e.slot + 1, e.cand_idx);
-    }
-    (tokens, parent, logps)
+    let (tokens, parents, logps, _) = build_hybrid_tree(
+        cand,
+        scores,
+        top_k,
+        n_slots,
+        budget,
+        GLM_TREE_DEPTH - 1,
+        cal,
+        lse_top_m,
+        None,
+        &[],
+        0,
+        UnifiedGraftConfig {
+            enabled: false,
+            min_match: 4,
+            max_ext: 0,
+            max_branches: 0,
+            prob_scale: 1.0,
+            allow_bigram_topk: false,
+        },
+        0.5,
+    );
+    (tokens, parents, logps)
 }
 
-fn ranked_tree(
+/// Resolves token at position `idx` inside `history ++ root_path(node)` without heap allocation.
+#[inline]
+fn path_token_at(history: &[u32], anchor: u32, tokens: &[u32], parents: &[u8], node: u8, idx: usize) -> Option<u32> {
+    if idx < history.len() {
+        return Some(history[idx]);
+    }
+    let rel = idx - history.len();
+    if rel == 0 {
+        return Some(anchor);
+    }
+    let mut buf = [0u32; GLM_TREE_DEPTH];
+    let mut len = 0usize;
+    let mut cur = node;
+    while cur != 0 && len < GLM_TREE_DEPTH {
+        buf[len] = tokens[cur as usize - 1];
+        len += 1;
+        cur = parents[cur as usize - 1];
+    }
+    if rel <= len {
+        Some(buf[len - rel])
+    } else {
+        None
+    }
+}
+
+/// Unified probability-ranked tree builder combining calibrated DFlash-2 lattice expansions with
+/// multi-branch `SamLookup` grafting across root and top tree leaves (depths `0..n_slots`
+/// extending up to `max_depth <= GLM_TREE_DEPTH - 1`).
+///
+/// Guarantees:
+/// - Strict parent-before-child ordering (`parents[i] <= i`, 1-indexed node IDs, 0 = anchor).
+/// - Strict depth bound (`depth <= max_depth <= GLM_TREE_DEPTH - 1`).
+/// - Zero duplicate `(parent, token)` siblings (full edge sharing between DFlash-2 & SAM).
+/// - Monotonically non-increasing `logps` for clean truncation by `adaptive_tree_cut`.
+#[allow(clippy::too_many_arguments)]
+fn build_hybrid_tree(
     cand: &[u32],
     scores: &[f32],
     top_k: usize,
     n_slots: usize,
     budget: usize,
-    params: (f32, f32),
-) -> (Vec<u32>, Vec<u8>) {
-    let (tokens, parent, _) = ranked_tree_scored(cand, scores, top_k, n_slots, budget, params);
-    (tokens, parent)
+    max_depth: usize,
+    cal: TreeCalibration,
+    lse_top_m: Option<&[f32]>,
+    sam: Option<&SamLookup>,
+    history: &[u32],
+    anchor: u32,
+    graft_cfg: UnifiedGraftConfig,
+    ema: f32,
+) -> (Vec<u32>, Vec<u8>, Vec<f32>, Vec<bool>) {
+    let budget = budget.min(GLM_MAX_TREE - 1);
+    let max_depth = max_depth.min(GLM_TREE_DEPTH - 1);
+    if budget == 0 || max_depth == 0 || top_k == 0 || n_slots == 0 {
+        return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    }
+
+    let mut tokens: Vec<u32> = Vec::with_capacity(budget);
+    let mut parents: Vec<u8> = Vec::with_capacity(budget);
+    let mut logps: Vec<f32> = Vec::with_capacity(budget);
+    let mut is_lookup: Vec<bool> = Vec::with_capacity(budget);
+
+    // Per-node metadata (index 0 = anchor root; index i = node i-1 in `tokens`).
+    let mut depths: Vec<u8> = Vec::with_capacity(budget + 1);
+    let mut dfl_expanded: Vec<bool> = Vec::with_capacity(budget + 1);
+    let mut sam_states: Vec<(u32, u32)> = Vec::with_capacity(budget + 1);
+    depths.push(0);
+    dfl_expanded.push(true);
+
+    let sam_active = graft_cfg.enabled
+        && graft_cfg.max_ext > 0
+        && graft_cfg.max_branches > 0
+        && sam.is_some_and(|s| !history.is_empty() && s.tokens.len() == history.len());
+    if sam_active {
+        let s = sam.unwrap();
+        sam_states.push(s.step_from_end(anchor));
+    } else {
+        sam_states.push((0, 0));
+    }
+
+    let mut heap = std::collections::BinaryHeap::<HeapEntry>::with_capacity((budget + 1) * top_k + 32);
+    let mut next_seq = 0u32;
+    let mut branches_sprouted = 0usize;
+
+    let expand_draft = |heap: &mut std::collections::BinaryHeap<HeapEntry>,
+                        next_seq: &mut u32,
+                        base_logp: f32,
+                        node: u8,
+                        slot: usize,
+                        pred: usize| {
+        if slot >= n_slots || slot + 1 > max_depth {
+            return;
+        }
+        let at = slot * top_k * top_k + top_k * pred;
+        let col = &scores[at..at + top_k];
+        let max = col.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let lse_t = max / cal.temp + col.iter().map(|v| ((v - max) / cal.temp).exp()).sum::<f32>().ln();
+        // Optional true out-of-top-k probability tail mass from drafter `lse_topM`.
+        let tail_pen = if cal.lse_weight > 0.0 {
+            if let Some(lse_slice) = lse_top_m {
+                if slot < lse_slice.len() && lse_slice[slot].is_finite() {
+                    let lse_raw = max + col.iter().map(|v| (v - max).exp()).sum::<f32>().ln();
+                    cal.lse_weight * (lse_raw - lse_slice[slot]).min(0.0).max(-4.0)
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        let step_pen = cal.depth_penalty + cal.slot_decay * (slot as f32);
+        for (i, &v) in col.iter().enumerate() {
+            let lp = (base_logp + v / cal.temp - lse_t + tail_pen - step_pen).min(base_logp - 1e-6);
+            heap.push(HeapEntry {
+                logp: lp,
+                seq: *next_seq,
+                par: node,
+                kind: HeapKind::Draft { slot: slot as u8, cand_idx: i as u8 },
+            });
+            *next_seq = next_seq.wrapping_add(1);
+        }
+    };
+
+    let try_sprout_sam = |heap: &mut std::collections::BinaryHeap<HeapEntry>,
+                          next_seq: &mut u32,
+                          branches_sprouted: &mut usize,
+                          node: u8,
+                          depth: usize,
+                          base_logp: f32,
+                          st_pair: (u32, u32),
+                          tokens: &[u32],
+                          parents: &[u8]| {
+        if !sam_active || *branches_sprouted >= graft_cfg.max_branches || depth >= max_depth {
+            return;
+        }
+        let s = sam.unwrap();
+        let total_len = history.len() + 1 + depth;
+        let Some((end_pos, mlen)) = s.earlier_match(st_pair.0, st_pair.1, total_len) else {
+            return;
+        };
+        if mlen < 2 {
+            return;
+        }
+        let Some(next_tok) = path_token_at(history, anchor, tokens, parents, node, end_pos) else {
+            return;
+        };
+        let topk_confirmed = depth < n_slots
+            && cand[depth * top_k..(depth + 1) * top_k].contains(&next_tok);
+        let eligible = if mlen >= graft_cfg.min_match {
+            true
+        } else if mlen == 3 {
+            topk_confirmed || ema >= 0.35
+        } else if mlen == 2 {
+            graft_cfg.allow_bigram_topk && topk_confirmed
+        } else {
+            false
+        };
+        if !eligible {
+            return;
+        }
+        let step_lp = lookup_step_logp(mlen, 0, topk_confirmed, ema, graft_cfg.prob_scale);
+        let lp = (base_logp + step_lp).min(base_logp - 1e-6);
+        *branches_sprouted += 1;
+        heap.push(HeapEntry {
+            logp: lp,
+            seq: *next_seq,
+            par: node,
+            kind: HeapKind::Lookup {
+                tok: next_tok,
+                src_pos: (end_pos + 1) as u32,
+                match_len: mlen.min(u16::MAX as usize) as u16,
+                rem: (graft_cfg.max_ext - 1).min(u8::MAX as usize) as u8,
+                offset: 0,
+            },
+        });
+        *next_seq = next_seq.wrapping_add(1);
+    };
+
+    // Seed root (anchor = node 0): DFlash-2 slot 0 + optional SAM root sprout.
+    expand_draft(&mut heap, &mut next_seq, 0.0, 0, 0, 0);
+    if sam_active {
+        try_sprout_sam(
+            &mut heap,
+            &mut next_seq,
+            &mut branches_sprouted,
+            0,
+            0,
+            0.0,
+            sam_states[0],
+            &tokens,
+            &parents,
+        );
+    }
+
+    while tokens.len() < budget {
+        let Some(e) = heap.pop() else { break };
+        let par_depth = depths[e.par as usize] as usize;
+        let depth = par_depth + 1;
+        if depth > max_depth {
+            continue;
+        }
+        let tok = match e.kind {
+            HeapKind::Draft { slot, cand_idx } => cand[slot as usize * top_k + cand_idx as usize],
+            HeapKind::Lookup { tok, .. } => tok,
+        };
+
+        // Check for an existing sibling with the same (parent, token) to share edges cleanly.
+        if let Some(existing_idx) = (0..tokens.len()).find(|&i| parents[i] == e.par && tokens[i] == tok) {
+            let existing_node = (existing_idx + 1) as u8;
+            match e.kind {
+                HeapKind::Draft { slot, cand_idx } => {
+                    // Shared edge: mark as non-lookup-only and expand DFlash-2 children if not yet done.
+                    is_lookup[existing_idx] = false;
+                    if !dfl_expanded[existing_node as usize] {
+                        dfl_expanded[existing_node as usize] = true;
+                        expand_draft(&mut heap, &mut next_seq, e.logp, existing_node, slot as usize + 1, cand_idx as usize);
+                    }
+                }
+                HeapKind::Lookup { src_pos, match_len, rem, offset, .. } => {
+                    // Edge already present in the tree: advance continuation for free onto `existing_node`.
+                    if rem > 0 && depth < max_depth {
+                        if let Some(next_tok) = path_token_at(history, anchor, &tokens, &parents, existing_node, src_pos as usize) {
+                            let next_m = (match_len as usize).saturating_add(1);
+                            let next_off = offset.saturating_add(1);
+                            let topk_conf = depth < n_slots
+                                && cand[depth * top_k..(depth + 1) * top_k].contains(&next_tok);
+                            let step_lp = lookup_step_logp(next_m, next_off as usize, topk_conf, ema, graft_cfg.prob_scale);
+                            // Keep strictly below popped `e.logp` (and existing node's logp) to preserve monotonicity.
+                            let base = logps[existing_idx].min(e.logp);
+                            let lp = (base + step_lp).min(e.logp - 1e-6);
+                            heap.push(HeapEntry {
+                                logp: lp,
+                                seq: next_seq,
+                                par: existing_node,
+                                kind: HeapKind::Lookup {
+                                    tok: next_tok,
+                                    src_pos: src_pos + 1,
+                                    match_len: next_m.min(u16::MAX as usize) as u16,
+                                    rem: rem - 1,
+                                    offset: next_off,
+                                },
+                            });
+                            next_seq = next_seq.wrapping_add(1);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Insert new node.
+        tokens.push(tok);
+        parents.push(e.par);
+        logps.push(e.logp);
+        let node_id = tokens.len() as u8;
+        depths.push(depth as u8);
+        let st_pair = if sam_active {
+            let (ps, pm) = sam_states[e.par as usize];
+            sam.unwrap().step_state(ps, pm, tok)
+        } else {
+            (0, 0)
+        };
+        sam_states.push(st_pair);
+
+        match e.kind {
+            HeapKind::Draft { slot, cand_idx } => {
+                is_lookup.push(false);
+                dfl_expanded.push(true);
+                expand_draft(&mut heap, &mut next_seq, e.logp, node_id, slot as usize + 1, cand_idx as usize);
+                if sam_active {
+                    try_sprout_sam(
+                        &mut heap,
+                        &mut next_seq,
+                        &mut branches_sprouted,
+                        node_id,
+                        depth,
+                        e.logp,
+                        st_pair,
+                        &tokens,
+                        &parents,
+                    );
+                }
+            }
+            HeapKind::Lookup { src_pos, match_len, rem, offset, .. } => {
+                is_lookup.push(true);
+                dfl_expanded.push(false);
+                if rem > 0 && depth < max_depth {
+                    if let Some(next_tok) = path_token_at(history, anchor, &tokens, &parents, node_id, src_pos as usize) {
+                        let next_m = (match_len as usize).saturating_add(1);
+                        let next_off = offset.saturating_add(1);
+                        let topk_conf = depth < n_slots
+                            && cand[depth * top_k..(depth + 1) * top_k].contains(&next_tok);
+                        let step_lp = lookup_step_logp(next_m, next_off as usize, topk_conf, ema, graft_cfg.prob_scale);
+                        let lp = (e.logp + step_lp).min(e.logp - 1e-6);
+                        heap.push(HeapEntry {
+                            logp: lp,
+                            seq: next_seq,
+                            par: node_id,
+                            kind: HeapKind::Lookup {
+                                tok: next_tok,
+                                src_pos: src_pos + 1,
+                                match_len: next_m.min(u16::MAX as usize) as u16,
+                                rem: rem - 1,
+                                offset: next_off,
+                            },
+                        });
+                        next_seq = next_seq.wrapping_add(1);
+                    }
+                }
+            }
+        }
+    }
+
+    (tokens, parents, logps, is_lookup)
 }
 
 fn act16(act: GlimmerActQuant, what: &str) -> Result<u32> {
@@ -1273,18 +1888,15 @@ impl CudaGlimmerEngine {
         let lookup_max = lookup_cap.min(self.opts.max_tok.saturating_sub(n_draft + 1));
         let mut lookup_level = 0usize;
         let strong_level = self.opts.lookup_strong_level.min(max_lookup_level);
-        let mut index = SuffixLookup::default();
-        let skip_min = tuning("LOOPY_GLIMMER_LOOKUP_SKIP_MATCH", 10.) as usize;
-        let graft_max = (tuning("LOOPY_GLIMMER_GRAFT", 4.) as usize).min(8);
-        let lookup_multi = env_flag("LOOPY_GLIMMER_LOOKUP_MULTI", false);
-        let min_graft_match = tuning("LOOPY_GLIMMER_LOOKUP_MIN_GRAFT_MATCH", 0.) as usize;
-        let graft_expand = env_flag("LOOPY_GLIMMER_LOOKUP_GRAFT_EXPAND", false);
+        let mut index = SamLookup::default();
+        let skip_min = tuning("LOOPY_GLIMMER_LOOKUP_SKIP_MATCH", 12.) as usize;
+        let cold_skip_cap = tuning("LOOPY_GLIMMER_LOOKUP_COLD_SKIP_CAP", 31.) as usize;
         let adaptive_tree = env_flag("LOOPY_GLIMMER_ADAPTIVE_TREE", true);
-        let adaptive_draft_ms = tuning("LOOPY_GLIMMER_ADAPTIVE_DRAFT_MS", 1.89);
-        let ranking = (
-            tuning("LOOPY_GLIMMER_TREE_TEMP", 1.).clamp(0.05, 10.),
-            tuning("LOOPY_GLIMMER_TREE_DEPTH_PENALTY", 0.),
-        );
+        let adaptive_draft_ms = tuning("LOOPY_GLIMMER_ADAPTIVE_DRAFT_MS", 1.85);
+        let tree_max = (tuning("LOOPY_GLIMMER_TREE_MAX", 63.) as usize).min(GLM_MAX_TREE - 1);
+        let tree_lat = TreeLatencyCurve::from_env();
+        let tree_cal = TreeCalibration::from_env();
+        let graft_cfg = UnifiedGraftConfig::from_env(lookup_max > 0);
         let chain_p = tuning("LOOPY_GLIMMER_CHAIN_MIN_P", 0.);
         let chain_path_p = tuning("LOOPY_GLIMMER_CHAIN_PATH_P", 0.);
         let mut ema = 0.5f32;
@@ -1297,52 +1909,36 @@ impl CudaGlimmerEngine {
             let k = n_draft.min(max_new - out.len() - 1);
             let mut draft = Vec::new();
             let mut n_block = 0usize;
-            let mut copy = Vec::new();
-            let mut copy_cands: Vec<(Vec<u32>, usize)> = Vec::new();
-            let mut copy_matched = 0usize;
             let mut chained = false;
             let mut skipped = false;
-            let mut graft_start = usize::MAX;
+            let mut tree_is_lookup: Vec<bool> = Vec::new();
             if k > 0 {
                 let room = (max_new - out.len() - 1)
                     .min(self.opts.ctx_len.saturating_sub(self.tokens.len() + 1))
                     .min(self.opts.max_tok - 1);
                 if lookup_max > 0 {
                     index.update(&self.tokens);
-                    let (proposal, matched) = if lookup_multi {
-                        copy_cands = index.query_multi(
-                            &self.tokens,
-                            &[anchor],
-                            self.opts.lookup_min_match.max(4),
-                            room.min(n_draft + lookup_max),
-                            4,
-                        );
-                        copy_cands.first().cloned().unwrap_or_default()
-                    } else {
-                        index.query(
-                            &self.tokens,
-                            &[anchor],
-                            self.opts.lookup_min_match.max(4),
-                            room.min(n_draft + lookup_max),
-                        )
-                    };
-                    copy_matched = matched;
-                    if matched >= 10 {
-                        ema = ema.max(0.5);
-                    }
-                    if !cooldown
-                        && skip_min > 0
-                        && proposal.len() >= n_draft
-                        && (matched >= skip_min || (lookup_level >= 2 && matched >= 6))
-                    {
+                    let (proposal, matched) = index.query(
+                        &self.tokens,
+                        &[anchor],
+                        self.opts.lookup_min_match.max(4),
+                        room.min(n_draft + lookup_max),
+                    );
+                    if let Some(cap) = skip_draft_limit(
+                        matched,
+                        proposal.len(),
+                        lookup_level,
+                        max_lookup_level,
+                        skip_min,
+                        cold_skip_cap,
+                        n_draft,
+                        cooldown,
+                    ) {
                         draft = proposal;
-                        draft.truncate(n_draft + LOOKUP_STEPS[lookup_level.max(strong_level).min(max_lookup_level)]);
+                        draft.truncate(cap.min(room));
                         stats.draft_skipped_steps += 1;
                         stats.lookup_drafted += draft.len();
                         skipped = true;
-                    } else if ema >= 0.25 || matched >= 6 {
-                        copy = proposal;
-                        copy.truncate(graft_max.min(k).min(room));
                     }
                 }
                 if !skipped {
@@ -1375,7 +1971,18 @@ impl CudaGlimmerEngine {
                     stats.draft_secs += td.elapsed().as_secs_f64();
                     n_block = draft.len();
                     let strong = self.opts.lookup_strong_match;
-                    if lookup_max > 0 && n_block == n_draft && room > n_block && (lookup_level > 0 || strong > 0) {
+                    // Only switch to a linear post-block extension (disabling trees) on an active
+                    // copy streak or very strong match; normal steps stay in the unified tree where
+                    // SAM grafts onto ALL top leaves up to depth 31.
+                    let want_linear_ext = lookup_max > 0
+                        && n_block == n_draft
+                        && room > n_block
+                        && (if tree_nodes > 0 && graft_cfg.enabled {
+                            lookup_level >= 2 || strong > 0
+                        } else {
+                            lookup_level > 0 || strong > 0
+                        });
+                    if want_linear_ext {
                         window.clear();
                         window.push(anchor);
                         window.extend_from_slice(&draft);
@@ -1386,12 +1993,29 @@ impl CudaGlimmerEngine {
                         };
                         let (mut more, matched) =
                             index.query(&self.tokens, &window, min, lookup_max.min(room - n_block));
-                        let level = if strong > 0 && matched >= strong {
-                            lookup_level.max(strong_level)
+                        let level = if tree_nodes > 0 && graft_cfg.enabled {
+                            if lookup_level >= 2 && matched >= 6 {
+                                lookup_level.min(max_lookup_level)
+                            } else if strong > 0 && matched >= strong.max(16) {
+                                // Cold strong match: probe at level 1 (T032) unless already warm.
+                                if lookup_level == 0 {
+                                    1.min(max_lookup_level)
+                                } else {
+                                    lookup_level.max(strong_level).min(max_lookup_level)
+                                }
+                            } else {
+                                0
+                            }
+                        } else if strong > 0 && matched >= strong {
+                            if lookup_level == 0 {
+                                1.min(max_lookup_level)
+                            } else {
+                                lookup_level.max(strong_level).min(max_lookup_level)
+                            }
                         } else if (tree_nodes > 0 && matched < 6) || (ema < 0.25 && lookup_level <= 1) {
                             0
                         } else {
-                            lookup_level
+                            lookup_level.min(max_lookup_level)
                         };
                         more.truncate(LOOKUP_STEPS[level]);
                         stats.lookup_drafted += more.len();
@@ -1415,66 +2039,47 @@ impl CudaGlimmerEngine {
                 let room_now = (max_new - out.len() - 1)
                     .min(self.opts.ctx_len.saturating_sub(self.tokens.len() + 1))
                     .min(self.opts.max_tok - 1);
+                let max_depth = (GLM_TREE_DEPTH - 1).min(room_now);
                 let d = self.drafter.as_ref().expect("checked above");
                 d.dfl.lattice(n_block, &mut tree_cand, &mut tree_scores)?;
                 let top_k = d.config.selector_top_k;
                 let max_budget = if adaptive_tree {
-                    tree_nodes.max(63).min(room_now).min(GLM_MAX_TREE - 1)
+                    tree_nodes.max(tree_max).min(room_now).min(GLM_MAX_TREE - 1)
                 } else {
                     tree_nodes.min(room_now).min(GLM_MAX_TREE - 1)
                 };
-                let (mut tnodes, mut tparents, tlogps) = ranked_tree_scored(
+                // Optional per-slot top-M logsumexp from drafter (wire to `d.dfl.last_lse()`
+                // once `loopy_glm_dfl_last_lse` lands in `loopy-cuda`).
+                let lse_top_m: Option<&[f32]> = None;
+                let (mut tnodes, mut tparents, tlogps, mut tis_lookup) = build_hybrid_tree(
                     &tree_cand,
                     &tree_scores,
                     top_k,
                     n_block,
                     max_budget,
-                    ranking,
+                    max_depth,
+                    tree_cal,
+                    lse_top_m,
+                    if lookup_max > 0 { Some(&index) } else { None },
+                    &self.tokens,
+                    anchor,
+                    graft_cfg,
+                    ema,
                 );
                 if adaptive_tree {
-                    let cut = adaptive_tree_cut(&tlogps, room_now, adaptive_draft_ms);
+                    let cut = adaptive_tree_cut(&tlogps, room_now, adaptive_draft_ms, tree_lat);
                     tnodes.truncate(cut);
                     tparents.truncate(cut);
+                    tis_lookup.truncate(cut);
                 }
                 nodes = tnodes;
                 parents = tparents;
-                if lookup_multi && !copy_cands.is_empty() && (ema >= 0.25 || copy_matched >= 6) {
-                    let mut best_choice: Option<(bool, f32, usize, Vec<u32>)> = None;
-                    for (cand_seq, mlen) in &copy_cands {
-                        let (hit0, lp) = score_copy_on_lattice(cand_seq, &tree_cand, &tree_scores, top_k, n_block);
-                        let cand_key = (hit0, lp, *mlen);
-                        if best_choice
-                            .as_ref()
-                            .is_none_or(|b| (cand_key.0, cand_key.1, cand_key.2) > (b.0, b.1, b.2))
-                        {
-                            best_choice = Some((hit0, lp, *mlen, cand_seq.clone()));
-                        }
-                    }
-                    if let Some((hit0, _, mlen, chosen)) = best_choice {
-                        if min_graft_match > 0 && mlen < min_graft_match && !hit0 {
-                            copy.clear();
-                        } else {
-                            copy = chosen;
-                            copy.truncate(graft_max.min(n_block).min(room_now));
-                        }
-                    }
-                } else if min_graft_match > 0 && !copy.is_empty() && copy_matched < min_graft_match {
-                    let hit0 = tree_cand.iter().take(top_k).any(|&t| t == copy[0]);
-                    if !hit0 {
-                        copy.clear();
-                    }
-                }
-                copy.truncate(n_block);
-                let g_budget = if graft_expand {
-                    nodes.len().max(31).min(room_now).min(GLM_MAX_TREE - 1)
-                } else {
-                    nodes.len()
-                };
-                graft_start = graft_with_budget(&mut nodes, &mut parents, &copy, g_budget);
-                stats.lookup_drafted += nodes.len() + 1 - graft_start;
+                tree_is_lookup = tis_lookup;
+                let n_tree_lookup = tree_is_lookup.iter().filter(|&&b| b).count();
+                stats.lookup_drafted += n_tree_lookup;
                 // A tree that is one chain of the block's length goes as a plain window, which
                 // is the cheaper pass.
-                if graft_start > nodes.len()
+                if n_tree_lookup == 0
                     && nodes.len() == draft.len()
                     && parents.iter().enumerate().all(|(i, &p)| p as usize == i)
                 {
@@ -1556,21 +2161,47 @@ impl CudaGlimmerEngine {
                 stats.spec.accepted += accepted;
                 stats.spec.hist[accepted.min(n_draft)] += 1;
                 let n_more = if use_tree {
-                    nodes.len() + 1 - graft_start
+                    tree_is_lookup.iter().filter(|&&b| b).count()
                 } else {
                     draft.len() - n_block
                 };
                 let more_hits = if use_tree {
-                    tree_keep.iter().filter(|&&i| i as usize >= graft_start).count()
+                    tree_keep.iter().skip(1).filter(|&&i| tree_is_lookup[i as usize - 1]).count()
                 } else {
                     accepted.saturating_sub(n_block)
                 };
                 if n_more > 0 {
-                    ema = 0.75 * ema + 0.25 * more_hits as f32 / n_more as f32;
+                    // For multi-branch tree grafting, normalize against a single-branch cap so
+                    // sibling lookup branches cannot depress EMA when one branch hits cleanly.
+                    let denom = if use_tree { n_more.min(graft_cfg.max_ext.max(1)) } else { n_more };
+                    let hit_rate = (more_hits as f32 / denom as f32).min(1.0);
+                    ema = 0.75 * ema + 0.25 * hit_rate;
                 }
                 cooldown = skipped && accepted < n_draft;
                 stats.lookup_accepted += more_hits;
-                if !skipped && (n_block < n_draft || accepted < n_block) {
+                if skipped {
+                    if n_more > 0 && more_hits == n_more {
+                        let used = LOOKUP_STEPS
+                            .iter()
+                            .position(|&s| n_draft + s >= n_more)
+                            .unwrap_or(max_lookup_level);
+                        lookup_level = (used.max(lookup_level) + self.opts.lookup_ramp).min(max_lookup_level);
+                    } else if more_hits >= n_draft && more_hits >= n_more / 2 {
+                        lookup_level = lookup_level.max(1);
+                    } else if more_hits < n_draft {
+                        lookup_level = 0;
+                    } else {
+                        lookup_level = lookup_level.saturating_sub(1).max(1);
+                    }
+                } else if use_tree {
+                    if more_hits >= 4 && accepted >= n_block {
+                        lookup_level = (lookup_level + 1).min(max_lookup_level);
+                    } else if n_block < n_draft || accepted < n_block {
+                        lookup_level = lookup_level.saturating_sub(1);
+                    } else {
+                        lookup_level = lookup_level.max(1);
+                    }
+                } else if n_block < n_draft || accepted < n_block {
                     // The block itself was cut short or missed: this is not copied text.
                     lookup_level = lookup_level.saturating_sub(1);
                 } else if n_more == 0 {
@@ -1617,21 +2248,334 @@ impl CudaGlimmerEngine {
 mod lookup_tests {
     use super::*;
 
+    fn verify_tree_invariants(tokens: &[u32], parents: &[u8], logps: &[f32], max_depth: usize) {
+        assert_eq!(tokens.len(), parents.len());
+        assert_eq!(tokens.len(), logps.len());
+        assert!(tokens.len() < GLM_MAX_TREE);
+        let mut depths = vec![0usize; tokens.len() + 1];
+        let mut edges = std::collections::HashSet::new();
+        for i in 0..tokens.len() {
+            let p = parents[i] as usize;
+            assert!(p <= i, "parent {p} must precede node {}", i + 1);
+            let d = depths[p] + 1;
+            assert!(d <= max_depth && d < GLM_TREE_DEPTH, "depth {d} exceeds limit {max_depth}");
+            depths[i + 1] = d;
+            assert!(
+                edges.insert((p, tokens[i])),
+                "duplicate sibling edge (parent={p}, tok={})",
+                tokens[i]
+            );
+            if i > 0 {
+                assert!(
+                    logps[i] <= logps[i - 1] + 1e-5,
+                    "logps not monotone at {i}: {} > {}",
+                    logps[i],
+                    logps[i - 1]
+                );
+            }
+        }
+    }
+
     #[test]
     fn incremental_tail_and_overlap() {
         let text = [4, 1, 2, 3, 7, 1, 2, 3, 9, 1, 2, 3, 7, 1, 2, 3];
-        let mut index = SuffixLookup::default();
+        let mut index = SamLookup::default();
         for i in 0..=text.len() {
             index.update(&text[..i]);
             for j in i..=text.len() {
-                let (want, n) = lookup_continuation(&text[..j], 3, 8);
-                let (got, m) = index.query(&text[..i], &text[i..j], 3, 8);
-                assert_eq!(got, want);
-                if n >= 3 {
-                    assert_eq!(m, n);
+                for min_m in [1usize, 2, 3, 4] {
+                    let (want, n) = lookup_continuation(&text[..j], min_m, 8);
+                    let (got, m) = index.query(&text[..i], &text[i..j], min_m, 8);
+                    assert_eq!(got, want, "i={i} j={j} min_m={min_m}");
+                    assert_eq!(m, n, "match len mismatch i={i} j={j} min_m={min_m}");
                 }
             }
         }
+    }
+
+    #[test]
+    fn sam_no_eviction_unlimited_match_and_rollback() {
+        // Construct a long prompt (>30 occurrences of a common trigram [1,2,3]) so a 16-entry
+        // ring buffer would evict the earliest 40-token passage, then verify SamLookup still
+        // finds the full 40-token match (> old LOOKUP_MAX_MATCH=32 cap).
+        let mut seq = Vec::new();
+        let passage: Vec<u32> = (100..140).collect();
+        seq.extend_from_slice(&[1, 2, 3]);
+        seq.extend_from_slice(&passage);
+        seq.extend_from_slice(&[999, 998, 997]);
+        // Repeat the common trigram [1,2,3] 30 times with different noise after it.
+        for rep in 0..30u32 {
+            seq.extend_from_slice(&[1, 2, 3, 500 + rep, 600 + rep]);
+        }
+        // Now append [1, 2, 3] + first 39 tokens of `passage`, and query with the 40th token as tail.
+        seq.extend_from_slice(&[1, 2, 3]);
+        seq.extend_from_slice(&passage[..39]);
+
+        let mut sam = SamLookup::default();
+        sam.update(&seq);
+        let tail = [passage[39]];
+        let (cont, mlen) = sam.query(&seq, &tail, 3, 8);
+        // Matched [1,2,3] + 40 passage tokens = 43 tokens (> 32)!
+        assert_eq!(mlen, 43);
+        assert_eq!(cont, vec![999, 998, 997, 1, 2, 3, 500, 600]);
+
+        // Rollback/truncate test: shrink & replace history, verify exact agreement with brute force.
+        let replaced = [7u32, 8, 9, 10, 7, 8, 9, 20, 7, 8];
+        sam.update(&replaced);
+        let (cont2, mlen2) = sam.query(&replaced, &[9], 2, 4);
+        assert_eq!(mlen2, 3);
+        assert_eq!(cont2, vec![20, 7, 8, 9]);
+
+        // Clear/reset produces empty state.
+        sam.clear();
+        assert_eq!(sam.query(&[], &[9], 1, 4), (vec![], 0));
+    }
+
+    #[test]
+    fn sam_fuzz_matches_brute_force() {
+        let mut seed = 0x1234_5678u32;
+        let mut next_u32 = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed >> 16
+        };
+        for alphabet in [2u32, 4, 8] {
+            let text: Vec<u32> = (0..64).map(|_| next_u32() % alphabet).collect();
+            let mut sam = SamLookup::default();
+            for split in [0usize, 1, 8, 17, 32, 49, 60, 64] {
+                sam.update(&text[..split]);
+                for end in split..=text.len() {
+                    let (want, wn) = lookup_continuation(&text[..end], 2, 10);
+                    let (got, gn) = sam.query(&text[..split], &text[split..end], 2, 10);
+                    assert_eq!(got, want, "alpha={alphabet} split={split} end={end}");
+                    assert_eq!(gn, wn, "alpha={alphabet} split={split} end={end}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cold_skip_ramp_prevents_t128_explosions() {
+        // Cold (lookup_level = 0): matched=10 (< skip_min=12) does not skip.
+        assert_eq!(skip_draft_limit(10, 127, 0, 3, 12, 31, 15, false), None);
+        // Cold (lookup_level = 0): matched=12 probes cheaply at cold_cap=31 (T032), NOT 127!
+        assert_eq!(skip_draft_limit(12, 127, 0, 3, 12, 31, 15, false), Some(31));
+        // Cold with huge 24+ token match probes at 63 (T064), still never jumping straight to 127.
+        assert_eq!(skip_draft_limit(24, 127, 0, 3, 12, 31, 15, false), Some(63));
+        // Cooldown blocks skipping completely.
+        assert_eq!(skip_draft_limit(30, 127, 3, 3, 12, 31, 15, true), None);
+        // Warm level 1 -> 15 + LOOKUP_STEPS[1] = 31; level 2 -> 63; level 3 -> 127.
+        assert_eq!(skip_draft_limit(10, 127, 1, 3, 12, 31, 15, false), Some(31));
+        assert_eq!(skip_draft_limit(6, 127, 2, 3, 12, 31, 15, false), Some(63));
+        assert_eq!(skip_draft_limit(6, 127, 3, 3, 12, 31, 15, false), Some(127));
+        // Proposal shorter than n_draft never skips.
+        assert_eq!(skip_draft_limit(20, 10, 3, 3, 12, 31, 15, false), None);
+    }
+
+    #[test]
+    fn unified_multi_branch_leaf_grafting_and_depth_limit() {
+        // History has two distinct copied spans:
+        //   Span A: [100, 101, 102, 103] -> [201, 202, 203, 204, 205, 206, 207, 208]
+        //   Span B: [100, 101, 302, 303] -> [401, 402, 403, 404, 405]
+        let mut history = vec![
+            100, 101, 102, 103, 201, 202, 203, 204, 205, 206, 207, 208, 999,
+            100, 101, 302, 303, 401, 402, 403, 404, 405, 998,
+            100,
+        ];
+        let anchor = 101u32;
+        let mut sam = SamLookup::default();
+        sam.update(&history);
+
+        // 2-slot DFlash-2 lattice (top_k=2):
+        //   slot 0: 102 (p=0.55) or 302 (p=0.45)
+        //   slot 1 after 102: 103 (p=0.95) or 900 (p=0.05)
+        //   slot 1 after 302: 303 (p=0.95) or 901 (p=0.05)
+        // Both leaves (102->103 and 302->303) enter 4-gram SAM matches in `history`!
+        let cand = [102u32, 302, 103, 303];
+        let l = |p: f32| p.ln();
+        let scores = [
+            l(0.55), l(0.45), l(0.55), l(0.45),
+            l(0.95), l(0.05), l(0.05), l(0.95),
+        ];
+        let graft_cfg = UnifiedGraftConfig {
+            enabled: true,
+            min_match: 4,
+            max_ext: 16,
+            max_branches: 8,
+            prob_scale: 1.0,
+            allow_bigram_topk: true,
+        };
+        let (tokens, parents, logps, is_lookup) = build_hybrid_tree(
+            &cand,
+            &scores,
+            2,
+            2,
+            31,
+            GLM_TREE_DEPTH - 1,
+            TreeCalibration::uncalibrated(),
+            None,
+            Some(&sam),
+            &history,
+            anchor,
+            graft_cfg,
+            0.8,
+        );
+        verify_tree_invariants(&tokens, &parents, &logps, GLM_TREE_DEPTH - 1);
+        // Both Span A (201..208) AND Span B (401..405) must be grafted onto their respective leaves!
+        assert!(tokens.contains(&201) && tokens.contains(&208), "missing Span A leaf graft: {tokens:?}");
+        assert!(tokens.contains(&401) && tokens.contains(&405), "missing Span B leaf graft: {tokens:?}");
+        assert!(is_lookup.iter().any(|&b| b));
+
+        // Verify strict depth <= GLM_TREE_DEPTH - 1 even with a 50-token match extending past depth 15.
+        history.clear();
+        for t in 1..=60u32 {
+            history.push(t);
+        }
+        history.extend_from_slice(&[1, 2, 3, 4]);
+        sam.update(&history);
+        let (toks2, pars2, lps2, _) = build_hybrid_tree(
+            &[6u32, 70, 7, 71],
+            &[l(0.9), l(0.1), l(0.9), l(0.1), l(0.9), l(0.1), l(0.5), l(0.5)],
+            2,
+            2,
+            63,
+            GLM_TREE_DEPTH - 1,
+            TreeCalibration::uncalibrated(),
+            None,
+            Some(&sam),
+            &history,
+            5,
+            UnifiedGraftConfig { max_ext: 31, ..graft_cfg },
+            0.9,
+        );
+        verify_tree_invariants(&toks2, &pars2, &lps2, GLM_TREE_DEPTH - 1);
+        // Also verify smaller max_depth clamp (e.g. near ctx_len boundary).
+        let (toks3, pars3, lps3, _) = build_hybrid_tree(
+            &[6u32, 70, 7, 71],
+            &[l(0.9), l(0.1), l(0.9), l(0.1), l(0.9), l(0.1), l(0.5), l(0.5)],
+            2,
+            2,
+            63,
+            5,
+            TreeCalibration::uncalibrated(),
+            None,
+            Some(&sam),
+            &history,
+            5,
+            UnifiedGraftConfig { max_ext: 31, ..graft_cfg },
+            0.9,
+        );
+        verify_tree_invariants(&toks3, &pars3, &lps3, 5);
+    }
+
+    #[test]
+    fn calibrated_scoring_lse_tail_and_adaptive_cut() {
+        // 3 slots, top_k=2. Slot 0 has two close candidates; slot 1 is certain inside top-2.
+        let cand = [10u32, 11, 20, 21, 30, 31];
+        let scores = [
+            2.0f32, 1.5, 2.0, 1.5,
+            4.0, 0.0, 4.0, 0.0,
+            4.0, 0.0, 4.0, 0.0,
+        ];
+        let cal = TreeCalibration { temp: 0.85, depth_penalty: 0.08, slot_decay: 0.02, lse_weight: 1.0 };
+
+        // Without lse_top_m vs with high lse_top_m (meaning lots of probability mass outside top_k):
+        let (t0, p0, lp0) = ranked_tree_scored(&cand, &scores, 2, 3, 12, cal, None);
+        let lse_high = [6.0f32, 6.0, 6.0];
+        let (t1, p1, lp1) = ranked_tree_scored(&cand, &scores, 2, 3, 12, cal, Some(&lse_high));
+        verify_tree_invariants(&t0, &p0, &lp0, GLM_TREE_DEPTH - 1);
+        verify_tree_invariants(&t1, &p1, &lp1, GLM_TREE_DEPTH - 1);
+        // True tail mass must lower calibrated node probabilities.
+        assert!(lp1[0] < lp0[0], "lse_top_m tail penalty should reduce logp: {} vs {}", lp1[0], lp0[0]);
+
+        // Adaptive tree cut: with flat 5090 latency curve, medium-entropy 63-node tree selects k=63
+        // (or 47), whereas with v3 cliff curve it stays at k=31; confident tree cuts at k=15.
+        let medium_logps: Vec<f32> = (0..63).map(|i| -0.35 - 0.055 * (i as f32)).collect();
+        let cut_v3 = adaptive_tree_cut(&medium_logps, 63, 1.85, TreeLatencyCurve::V3_DEFAULT);
+        let cut_flat = adaptive_tree_cut(&medium_logps, 63, 1.20, TreeLatencyCurve::FLAT_5090);
+        assert!(cut_v3 <= 31, "v3 cliff should block k=47/63, got {cut_v3}");
+        assert!(cut_flat >= 47, "flat 5090 curve should unlock k=47/63, got {cut_flat}");
+
+        let confident_logps: Vec<f32> = (0..63).map(|i| if i < 15 { -0.05 * (i as f32 + 1.0) } else { -6.0 }).collect();
+        assert_eq!(adaptive_tree_cut(&confident_logps, 63, 1.20, TreeLatencyCurve::FLAT_5090), 15);
+    }
+
+    #[test]
+    fn bigram_topk_confirmation_and_shared_edge_extension() {
+        // History contains bigram [10, 20] followed by [30, 31, 32, 33].
+        // At root (history ends with 10, anchor = 20), match_len == 2.
+        let history = [5u32, 10, 20, 30, 31, 32, 33, 99, 10];
+        let anchor = 20u32;
+        let mut sam = SamLookup::default();
+        sam.update(&history);
+        let l = |p: f32| p.ln();
+        let graft_cfg = UnifiedGraftConfig {
+            enabled: true,
+            min_match: 4,
+            max_ext: 8,
+            max_branches: 4,
+            prob_scale: 1.0,
+            allow_bigram_topk: true,
+        };
+
+        // Case 1: 30 IS in DFlash-2 slot-0 top_k -> bigram confirmed, shares edge 30 and extends 31..33!
+        let cand_hit = [30u32, 80, 90, 91];
+        let scores = [l(0.7), l(0.3), l(0.7), l(0.3), l(0.6), l(0.4), l(0.6), l(0.4)];
+        let (toks, pars, lps, is_lk) = build_hybrid_tree(
+            &cand_hit,
+            &scores,
+            2,
+            2,
+            15,
+            GLM_TREE_DEPTH - 1,
+            TreeCalibration::uncalibrated(),
+            None,
+            Some(&sam),
+            &history,
+            anchor,
+            graft_cfg,
+            0.5,
+        );
+        verify_tree_invariants(&toks, &pars, &lps, GLM_TREE_DEPTH - 1);
+        assert!(toks.contains(&31) && toks.contains(&32), "expected bigram-confirmed extension: {toks:?}");
+        // Shared root edge 30 must be marked non-lookup-only (not duplicated).
+        let idx30 = toks.iter().position(|&t| t == 30).unwrap();
+        assert!(!is_lk[idx30]);
+
+        // Case 2: 30 is NOT in DFlash-2 slot-0 top_k -> unconfirmed bigram must NOT graft!
+        let cand_miss = [77u32, 80, 90, 91];
+        let (toks2, pars2, lps2, is_lk2) = build_hybrid_tree(
+            &cand_miss,
+            &scores,
+            2,
+            2,
+            15,
+            GLM_TREE_DEPTH - 1,
+            TreeCalibration::uncalibrated(),
+            None,
+            Some(&sam),
+            &history,
+            anchor,
+            graft_cfg,
+            0.5,
+        );
+        verify_tree_invariants(&toks2, &pars2, &lps2, GLM_TREE_DEPTH - 1);
+        assert!(!toks2.contains(&30) && !is_lk2.iter().any(|&b| b), "unconfirmed bigram should not graft: {toks2:?}");
+    }
+
+    #[test]
+    fn latency_curve_parsing_and_sam_long_repeat() {
+        assert_eq!(TreeLatencyCurve::parse("flat").ms, TreeLatencyCurve::FLAT_5090.ms);
+        assert_eq!(TreeLatencyCurve::parse("v3").ms, TreeLatencyCurve::V3_DEFAULT.ms);
+        assert_eq!(TreeLatencyCurve::parse("9.1, 9.3, 9.5, 9.8, 10.1").ms, [9.1, 9.3, 9.5, 9.8, 10.1]);
+        assert_eq!(TreeLatencyCurve::parse("invalid").ms, TreeLatencyCurve::V3_DEFAULT.ms);
+
+        // Pathological long repeat: 2048 identical tokens should complete fast with exact match len 2047.
+        let rep = vec![42u32; 2048];
+        let mut sam = SamLookup::default();
+        sam.update(&rep);
+        let (cont, mlen) = sam.query(&rep, &[42], 3, 16);
+        assert_eq!(mlen, 2048);
+        assert_eq!(cont, vec![42]);
     }
 
     #[test]
