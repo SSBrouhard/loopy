@@ -1837,3 +1837,223 @@ pub fn spawn_glimmer_worker(
     });
     tx
 }
+
+/// Continuous-batching worker for Muse Glimmer (`--parallel 2..=64`).
+/// Admits new requests into free KV slots, prefills each arrival via `prefill_slot`,
+/// steps all active slots together in one CUDA-graph `step_batch` pass, and frees
+/// finished or cancelled slots immediately.
+#[cfg(not(target_os = "macos"))]
+pub fn spawn_glimmer_batch_worker(
+    mut engine: loopy_engine::CudaGlimmerEngine,
+    tokenizer: Arc<Tokenizer>,
+    stop_ids: Vec<u32>,
+    metrics: Arc<ServerMetrics>,
+) -> mpsc::Sender<InferenceJob> {
+    let (tx, rx) = mpsc::channel::<InferenceJob>();
+    std::thread::spawn(move || {
+        struct ActiveSlot<'a> {
+            slot: usize,
+            job: InferenceJob,
+            _guard: ActiveMetricGuard,
+            decoder: TokenStreamDecoder<'a>,
+            stops: StopBuffer,
+            next_tok: u32,
+            emitted: usize,
+            ttft_ms: f64,
+            decode_start: Instant,
+        }
+
+        let max_batch = engine.max_batch();
+        let ctx_len = engine.options().ctx_len;
+        let mut free_slots: Vec<usize> = (0..max_batch).rev().collect();
+        let mut active: Vec<ActiveSlot<'_>> = Vec::with_capacity(max_batch);
+
+        fn finish_slot(
+            mut s: ActiveSlot<'_>,
+            reason: StopReason,
+            matched: Option<String>,
+            engine: &mut loopy_engine::CudaGlimmerEngine,
+            free_slots: &mut Vec<usize>,
+            metrics: &Arc<ServerMetrics>,
+        ) {
+            let _ = engine.reset_slot(s.slot);
+            free_slots.push(s.slot);
+            if s.job.tx.is_closed() {
+                return;
+            }
+            let mut hit = matched;
+            if hit.is_none() {
+                let (mut tail, h) = s.stops.push(&s.decoder.finish());
+                hit = h;
+                if hit.is_none() {
+                    tail.push_str(&s.stops.finish());
+                }
+                if !tail.is_empty() {
+                    let _ = s.job.tx.send(StreamEvent::Delta(tail));
+                }
+            }
+            let dec_secs = s.decode_start.elapsed().as_secs_f64();
+            let rate = if dec_secs > 0.0 && s.emitted > 1 {
+                (s.emitted - 1) as f64 / dec_secs
+            } else {
+                0.0
+            };
+            metrics.record_completion(s.job.prompt_tokens.len(), s.emitted, s.ttft_ms, rate);
+            let _ = s.job.tx.send(StreamEvent::Done {
+                finish_reason: if hit.is_some() { StopReason::Stop } else { reason },
+                prompt_tokens: s.job.prompt_tokens.len(),
+                completion_tokens: s.emitted,
+                ttft_ms: s.ttft_ms,
+                decode_tok_s: rate,
+                stop_sequence: hit,
+            });
+        }
+
+        fn admit<'a>(
+            job: InferenceJob,
+            engine: &mut loopy_engine::CudaGlimmerEngine,
+            free_slots: &mut Vec<usize>,
+            active: &mut Vec<ActiveSlot<'a>>,
+            tokenizer: &'a Tokenizer,
+            stop_ids: &[u32],
+            ctx_len: usize,
+            metrics: &Arc<ServerMetrics>,
+        ) {
+            let guard = ActiveMetricGuard::acquire_from_queue(metrics);
+            if job.tx.is_closed() {
+                return;
+            }
+            let Some(slot) = free_slots.pop() else {
+                metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                let _ = job.tx.send(StreamEvent::Error("no free KV slot".to_string()));
+                return;
+            };
+            if job.prompt_tokens.is_empty() || job.prompt_tokens.len() + job.max_tokens > ctx_len {
+                free_slots.push(slot);
+                metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                let _ = job.tx.send(StreamEvent::Error(format!(
+                    "prompt ({}) + max_tokens ({}) exceeds ctx_size ({ctx_len})",
+                    job.prompt_tokens.len(),
+                    job.max_tokens
+                )));
+                return;
+            }
+            let start = Instant::now();
+            if let Err(err) = engine.reset_slot(slot) {
+                free_slots.push(slot);
+                metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                let _ = job.tx.send(StreamEvent::Error(err.to_string()));
+                return;
+            }
+            let first = match engine.prefill_slot(slot, &job.prompt_tokens) {
+                Ok(tok) => tok,
+                Err(err) => {
+                    let _ = engine.reset_slot(slot);
+                    free_slots.push(slot);
+                    metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                    let _ = job.tx.send(StreamEvent::Error(err.to_string()));
+                    return;
+                }
+            };
+            let ttft_ms = start.elapsed().as_secs_f64() * 1000.0;
+            let decoder = make_decoder(tokenizer, job.preserve_special_tags);
+            let stops = StopBuffer::new(job.stop_sequences.clone());
+            let mut st = ActiveSlot {
+                slot,
+                job,
+                _guard: guard,
+                decoder,
+                stops,
+                next_tok: first,
+                emitted: 0,
+                ttft_ms,
+                decode_start: Instant::now(),
+            };
+            if st.job.max_tokens == 0 || stop_ids.contains(&first) {
+                let reason = if st.job.max_tokens == 0 { StopReason::Length } else { StopReason::Eos };
+                finish_slot(st, reason, None, engine, free_slots, metrics);
+                return;
+            }
+            st.emitted = 1;
+            let piece = st.decoder.push(first);
+            let (delta, hit) = st.stops.push(&piece);
+            let send_ok = delta.is_empty() || st.job.tx.send(StreamEvent::Delta(delta)).is_ok();
+            if !send_ok || hit.is_some() || st.emitted >= st.job.max_tokens {
+                let reason = if hit.is_some() { StopReason::Stop } else { StopReason::Length };
+                finish_slot(st, reason, hit, engine, free_slots, metrics);
+                return;
+            }
+            active.push(st);
+        }
+
+        loop {
+            if active.is_empty() {
+                match rx.recv() {
+                    Ok(job) => admit(job, &mut engine, &mut free_slots, &mut active, &tokenizer, &stop_ids, ctx_len, &metrics),
+                    Err(_) => break,
+                }
+            }
+            while !free_slots.is_empty() {
+                match rx.try_recv() {
+                    Ok(job) => admit(job, &mut engine, &mut free_slots, &mut active, &tokenizer, &stop_ids, ctx_len, &metrics),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => break,
+                }
+            }
+            if active.is_empty() {
+                continue;
+            }
+            // Drop any cancelled streams before launching a decode step.
+            let mut i = 0;
+            while i < active.len() {
+                if active[i].job.tx.is_closed() {
+                    let s = active.swap_remove(i);
+                    finish_slot(s, StopReason::Length, None, &mut engine, &mut free_slots, &metrics);
+                } else {
+                    i += 1;
+                }
+            }
+            if active.is_empty() {
+                continue;
+            }
+            let pairs: Vec<(usize, u32)> = active.iter().map(|s| (s.slot, s.next_tok)).collect();
+            let results = match engine.step_batch(&pairs) {
+                Ok(r) => r,
+                Err(err) => {
+                    let msg = err.to_string();
+                    for s in active.drain(..) {
+                        let _ = engine.reset_slot(s.slot);
+                        free_slots.push(s.slot);
+                        metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                        let _ = s.job.tx.send(StreamEvent::Error(msg.clone()));
+                    }
+                    continue;
+                }
+            };
+            let mut next_active = Vec::with_capacity(active.len());
+            for (mut s, (_, tok)) in active.drain(..).zip(results.into_iter()) {
+                if s.job.tx.is_closed() {
+                    finish_slot(s, StopReason::Length, None, &mut engine, &mut free_slots, &metrics);
+                    continue;
+                }
+                if stop_ids.contains(&tok) {
+                    finish_slot(s, StopReason::Eos, None, &mut engine, &mut free_slots, &metrics);
+                    continue;
+                }
+                s.next_tok = tok;
+                s.emitted += 1;
+                let piece = s.decoder.push(tok);
+                let (delta, hit) = s.stops.push(&piece);
+                let send_ok = delta.is_empty() || s.job.tx.send(StreamEvent::Delta(delta)).is_ok();
+                if !send_ok || hit.is_some() || s.emitted >= s.job.max_tokens {
+                    let reason = if hit.is_some() { StopReason::Stop } else { StopReason::Length };
+                    finish_slot(s, reason, hit, &mut engine, &mut free_slots, &metrics);
+                    continue;
+                }
+                next_active.push(s);
+            }
+            active = next_active;
+        }
+    });
+    tx
+}

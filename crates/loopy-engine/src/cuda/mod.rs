@@ -25,7 +25,8 @@ pub use batch::{
 };
 pub use gemma4::{EngineConfig, ForwardWindowOutput, Gemma4Engine, PrefillOutput, SamplingMode};
 pub use glimmer::{
-    draft_tree as glimmer_draft_tree, lookup_continuation as glimmer_lookup_continuation, CudaGlimmerEngine, GlimmerCudaOptions, GlimmerRunStats,
+    draft_tree as glimmer_draft_tree, lookup_continuation as glimmer_lookup_continuation, CudaGlimmerEngine,
+    GlimmerBatchRunStats, GlimmerCudaOptions, GlimmerRunStats,
 };
 pub use inkling2::{CudaInkling2Engine, INKLING2_MAX_WINDOW};
 pub use inkling2_batch::{BatchInkling2Engine, INKLING2_MAX_BATCH_SEQS};

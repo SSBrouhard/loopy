@@ -108,6 +108,7 @@ pub(crate) mod cuda {
     use std::time::Instant;
 
     use loopy_core::{GlimmerConfig, ModelArch};
+    use loopy_cuda::glimmer::GLM_MAX_BATCH;
     use loopy_engine::{CudaGlimmerEngine, GlimmerCudaOptions, GlimmerRunStats};
     use loopy_gguf::{format_glimmer_chat_with, ChatFormatOptions, ChatMessage, GgufFile, Tokenizer};
     use serde::Serialize;
@@ -180,6 +181,38 @@ pub(crate) mod cuda {
             tokenizer,
             stop_ids,
             drafter: drafter.map(|p| p.display().to_string()),
+            load_ms,
+        })
+    }
+
+    pub(crate) fn load_batch(model: &Path, ctx_size: Option<usize>, max_batch: usize) -> anyhow::Result<Loaded> {
+        let t0 = Instant::now();
+        let gguf = GgufFile::open(model)?;
+        let tokenizer = Tokenizer::from_gguf(&gguf)?;
+        let ctx = ctx_size
+            .or_else(|| {
+                std::env::var("LOOPY_GLIMMER_CTX")
+                    .ok()
+                    .and_then(|v| v.trim().parse().ok())
+            })
+            .unwrap_or(DEFAULT_CTX);
+        let opts = GlimmerCudaOptions::from_env(ctx);
+        let engine = CudaGlimmerEngine::load_batch(&gguf, opts, max_batch)?;
+        let stop_ids = stop_ids(engine.config(), &tokenizer);
+        let load_ms = t0.elapsed().as_secs_f64() * 1e3;
+        eprintln!(
+            "[glimmer] loaded batch(max={max_batch}) in {:.1} s: {} layers, {:.2} GiB on device, activations {}, context {}",
+            load_ms / 1e3,
+            engine.config().n_layers,
+            engine.device_bytes()? as f64 / (1u64 << 30) as f64,
+            engine.options().act.name(),
+            ctx
+        );
+        Ok(Loaded {
+            engine,
+            tokenizer,
+            stop_ids,
+            drafter: None,
             load_ms,
         })
     }
@@ -415,6 +448,23 @@ pub(crate) mod cuda {
     }
 
     #[derive(Debug, Serialize)]
+    struct BatchResult {
+        batch_size: usize,
+        prompt_tokens: usize,
+        generated_tokens: usize,
+        prefill_ms: f64,
+        decode_ms: f64,
+        wall_ms: f64,
+        decode_steps: usize,
+        agg_decode_tok_s: f64,
+        agg_e2e_tok_s: f64,
+        per_stream_decode_tok_s: f64,
+        device_bytes: u64,
+        exact_match_slots: Option<usize>,
+        reps_agg_decode_tok_s: Vec<f64>,
+    }
+
+    #[derive(Debug, Serialize)]
     struct GlimmerBenchOutput {
         engine: &'static str,
         model: String,
@@ -428,6 +478,8 @@ pub(crate) mod cuda {
         peak_rss_bytes: u64,
         synthetic: BTreeMap<String, SyntheticResult>,
         prompts: Vec<PromptResult>,
+        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+        batches: BTreeMap<String, BatchResult>,
     }
 
     fn median(mut v: Vec<f64>) -> f64 {
@@ -508,155 +560,302 @@ pub(crate) mod cuda {
     pub fn execute_bench(args: BenchArgs, entries: Option<&[PromptEntry]>) -> anyhow::Result<()> {
         let drafter = resolve_drafter(&args.model, args.assistant.as_deref());
         let (use_drafter, draft_len) = resolve_glimmer_spec(args.spec, args.draft_len, drafter.is_some())?;
-        let mut rt = load(&args.model, drafter.as_deref().filter(|_| use_drafter), args.ctx_size)?;
+        let run_batches = !args.batch.is_empty();
+        let run_single = !args.skip_synthetic
+            || !args.skip_prompts
+            || std::env::var("LOOPY_GLIMMER_PPL_TEXT").is_ok()
+            || !run_batches;
         let reps: usize = std::env::var("LOOPY_BENCH_REPS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(3)
             .max(1);
-        let prepared = match entries {
-            Some(e) if !args.skip_prompts => prepare_prompts(ModelArch::Glimmer, &rt.tokenizer, e)?,
-            _ => Vec::new(),
-        };
 
-        if let Ok(path) = std::env::var("LOOPY_GLIMMER_PPL_TEXT") {
-            let text = std::fs::read_to_string(path)?;
-            let ids = rt.tokenizer.encode(&text, rt.tokenizer.add_bos_token())?;
-            let mut predictions = Vec::new();
-            let mut nll = 0f64;
-            let mut correct = 0usize;
-            let mut count = 0usize;
-            for block in ids.chunks_exact(512).take(64) {
-                rt.engine.reset()?;
-                let mut pos = 0;
-                for chunk in block[..511].chunks(rt.engine.options().max_tok) {
-                    let pred = rt.engine.score_window(chunk)?;
-                    for (i, &top) in pred.iter().enumerate() {
-                        let logits = rt.engine.last_logits(i)?;
-                        let label = block[pos + 1];
-                        let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
-                        nll += max - logits[label as usize] as f64
-                            + logits.iter().map(|&x| (x as f64 - max).exp()).sum::<f64>().ln();
-                        predictions.push(top);
-                        correct += usize::from(top == label);
-                        count += 1;
-                        pos += 1;
+        let mut synthetic = BTreeMap::new();
+        let mut prompts = Vec::new();
+        let mut model_load_ms = 0.0;
+        let mut device_bytes = 0u64;
+        let mut drafter_name = None;
+        let mut act_name = String::new();
+        let mut drafter_act_name = None;
+        let mut batch_prompt_pool: Vec<(String, Vec<u32>, usize)> = Vec::new();
+
+        if run_single {
+            let mut rt = load(&args.model, drafter.as_deref().filter(|_| use_drafter), args.ctx_size)?;
+            model_load_ms = rt.load_ms;
+            device_bytes = rt.engine.device_bytes()?;
+            drafter_name = rt.drafter.clone();
+            act_name = rt.engine.options().act.name().to_string();
+            drafter_act_name = rt.drafter.as_ref().map(|_| rt.engine.options().drafter_act.name().to_string());
+            let all_prepared = match entries {
+                Some(e) if !args.skip_prompts || run_batches => prepare_prompts(ModelArch::Glimmer, &rt.tokenizer, e)?,
+                _ => Vec::new(),
+            };
+            if run_batches {
+                for p in &all_prepared {
+                    let max_new = args.max_tokens.or(p.entry.max_tokens).unwrap_or(128);
+                    batch_prompt_pool.push((p.entry.id.clone(), p.tokens.clone(), max_new));
+                }
+            }
+            let prepared = if args.skip_prompts { Vec::new() } else { all_prepared };
+
+            if let Ok(path) = std::env::var("LOOPY_GLIMMER_PPL_TEXT") {
+                let text = std::fs::read_to_string(path)?;
+                let ids = rt.tokenizer.encode(&text, rt.tokenizer.add_bos_token())?;
+                let mut predictions = Vec::new();
+                let mut nll = 0f64;
+                let mut correct = 0usize;
+                let mut count = 0usize;
+                for block in ids.chunks_exact(512).take(64) {
+                    rt.engine.reset()?;
+                    let mut pos = 0;
+                    for chunk in block[..511].chunks(rt.engine.options().max_tok) {
+                        let pred = rt.engine.score_window(chunk)?;
+                        for (i, &top) in pred.iter().enumerate() {
+                            let logits = rt.engine.last_logits(i)?;
+                            let label = block[pos + 1];
+                            let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+                            nll += max - logits[label as usize] as f64
+                                + logits.iter().map(|&x| (x as f64 - max).exp()).sum::<f64>().ln();
+                            predictions.push(top);
+                            correct += usize::from(top == label);
+                            count += 1;
+                            pos += 1;
+                        }
+                    }
+                }
+                anyhow::ensure!(count > 0, "need at least 512 tokens");
+                if let Ok(path) = std::env::var("LOOPY_GLIMMER_PPL_DUMP") {
+                    let mut bytes = Vec::new();
+                    for id in ids.iter().take(count / 511 * 512).chain(&predictions) {
+                        bytes.extend_from_slice(&id.to_le_bytes());
+                    }
+                    std::fs::write(path, bytes)?;
+                }
+                println!(
+                    "{}",
+                    serde_json::json!({"tokens": count, "ppl": (nll/count as f64).exp(), "top1_accuracy": correct as f64/count as f64})
+                );
+                return Ok(());
+            }
+            if !args.skip_synthetic {
+                // Prompt-shaped tokens: the longest suite prompt repeated, else a fixed id pattern.
+                let vocab = rt.engine.config().vocab_size;
+                let base: Vec<u32> = prepared
+                    .iter()
+                    .map(|p| p.tokens.clone())
+                    .max_by_key(Vec::len)
+                    .unwrap_or_else(|| (0..997u32).map(|i| 1000 + (i * 7919) % (vocab as u32 / 2)).collect());
+                let ctx = rt.engine.options().ctx_len;
+                for n in [128usize, 512, 2048] {
+                    if n + 16 > ctx {
+                        continue;
+                    }
+                    let toks: Vec<u32> = base.iter().copied().cycle().take(n).collect();
+                    rt.engine.bench_target(&toks, 0, &[])?;
+                    let mut best = f64::INFINITY;
+                    for _ in 0..reps {
+                        best = best.min(rt.engine.bench_target(&toks, 0, &[])?.1.prefill_secs);
+                    }
+                    synthetic.insert(
+                        format!("pp{n}"),
+                        SyntheticResult { n_prompt: n, n_gen: 0, wall_ms: best * 1e3, tok_per_sec: n as f64 / best },
+                    );
+                }
+                // Plain decode of 128 tokens after a short prompt, stop tokens ignored.
+                let toks: Vec<u32> = base.iter().copied().take(32).collect();
+                let mut best = f64::INFINITY;
+                for rep in 0..=reps {
+                    let (_, stats) = rt.engine.bench_target(&toks, 129, &[])?;
+                    if rep > 0 {
+                        best = best.min(stats.decode_secs);
+                    }
+                }
+                synthetic.insert(
+                    "tg128".to_string(),
+                    SyntheticResult { n_prompt: 32, n_gen: 128, wall_ms: best * 1e3, tok_per_sec: 128.0 / best },
+                );
+            }
+
+            // A tuning sweep may reuse an independent greedy reference. Do not
+            // copy its timings into the new run or label them as measured here.
+            let mut reference = BTreeMap::<String, Vec<u32>>::new();
+            if let Ok(path) = std::env::var("LOOPY_GLIMMER_REFERENCE") {
+                anyhow::ensure!(use_drafter && args.json, "a saved reference requires DFlash-2 and --json");
+                let data: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+                for row in data["prompts"].as_array().ok_or_else(|| anyhow::anyhow!("no reference prompts"))? {
+                    reference.insert(serde_json::from_value(row["id"].clone())?, serde_json::from_value(row["token_ids"].clone())?);
+                }
+                anyhow::ensure!(!reference.is_empty(), "empty reference");
+            }
+            prompts.reserve(prepared.len());
+            for (index, p) in prepared.iter().enumerate() {
+                eprintln!("[glimmer] {}/{} {}", index + 1, prepared.len(), p.entry.id);
+                let max_new = args.max_tokens.or(p.entry.max_tokens).unwrap_or(128);
+                let (plain, plain_tokens) = if reference.is_empty() {
+                    let (timing, ids) = bench_mode(&mut rt, &p.tokens, max_new, 0, reps)?;
+                    (Some(timing), ids)
+                } else {
+                    let ids = reference.get(&p.entry.id).ok_or_else(|| anyhow::anyhow!("missing reference {}", p.entry.id))?;
+                    (None, ids[..max_new.min(ids.len())].to_vec())
+                };
+                let (spec, tokens_match, actual) = if use_drafter {
+                    let (m, spec_tokens) = bench_mode(&mut rt, &p.tokens, max_new, draft_len, reps)?;
+                    let same = spec_tokens == plain_tokens;
+                    if !same {
+                        eprintln!("[warn] prompt '{}': speculative tokens differ from plain greedy tokens", p.entry.id);
+                    }
+                    (Some(m), Some(same), spec_tokens)
+                } else {
+                    (None, None, Vec::new())
+                };
+                let saved = if plain.is_some() { plain_tokens } else { actual };
+                let text = rt.tokenizer.decode(&saved, false)?;
+                prompts.push(PromptResult {
+                    id: p.entry.id.clone(),
+                    prompt_tokens: p.tokens.len(),
+                    max_tokens: max_new,
+                    plain,
+                    dflash2: spec,
+                    tokens_match,
+                    token_ids: saved,
+                    text,
+                });
+            }
+            // Drop single-stream runtime before loading the multi-slot batched engine so weights
+            // are never resident twice on a 32 GB GPU.
+            drop(rt);
+        }
+
+        let mut batches = BTreeMap::new();
+        if run_batches {
+            let max_batch_req = args.batch.iter().copied().max().unwrap_or(1).clamp(1, GLM_MAX_BATCH);
+            let mut brt = load_batch(&args.model, args.ctx_size, max_batch_req)?;
+            let batch_dev_bytes = brt.engine.device_bytes()?;
+            if !run_single {
+                model_load_ms = brt.load_ms;
+                device_bytes = batch_dev_bytes;
+                act_name = brt.engine.options().act.name().to_string();
+            }
+            if batch_prompt_pool.is_empty() {
+                if let Some(e) = entries {
+                    for p in prepare_prompts(ModelArch::Glimmer, &brt.tokenizer, e)? {
+                        let max_new = args.max_tokens.or(p.entry.max_tokens).unwrap_or(128);
+                        batch_prompt_pool.push((p.entry.id, p.tokens, max_new));
                     }
                 }
             }
-            anyhow::ensure!(count > 0, "need at least 512 tokens");
-            if let Ok(path) = std::env::var("LOOPY_GLIMMER_PPL_DUMP") {
-                let mut bytes = Vec::new();
-                for id in ids.iter().take(count / 511 * 512).chain(&predictions) {
-                    bytes.extend_from_slice(&id.to_le_bytes());
-                }
-                std::fs::write(path, bytes)?;
+            if batch_prompt_pool.is_empty() {
+                let vocab = brt.engine.config().vocab_size as u32;
+                let max_new = args.max_tokens.unwrap_or(128);
+                let toks: Vec<u32> = (0..128u32).map(|i| 1000 + (i * 7919) % (vocab / 2)).collect();
+                batch_prompt_pool.push(("synthetic".to_string(), toks, max_new));
             }
-            println!(
-                "{}",
-                serde_json::json!({"tokens": count, "ppl": (nll/count as f64).exp(), "top1_accuracy": correct as f64/count as f64})
-            );
-            return Ok(());
-        }
-        let mut synthetic = BTreeMap::new();
-        if !args.skip_synthetic {
-            // Prompt-shaped tokens: the longest suite prompt repeated, else a fixed id pattern.
-            let vocab = rt.engine.config().vocab_size;
-            let base: Vec<u32> = prepared
-                .iter()
-                .map(|p| p.tokens.clone())
-                .max_by_key(Vec::len)
-                .unwrap_or_else(|| (0..997u32).map(|i| 1000 + (i * 7919) % (vocab as u32 / 2)).collect());
-            let ctx = rt.engine.options().ctx_len;
-            for n in [128usize, 512, 2048] {
-                if n + 16 > ctx {
-                    continue;
+            let verify_parity = std::env::var("LOOPY_GLIMMER_BATCH_VERIFY").as_deref() != Ok("0");
+            let mut single_ref_cache: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
+
+            for &req_b in &args.batch {
+                let b = req_b.clamp(1, max_batch_req);
+                let mut b_prompts: Vec<&[u32]> = Vec::with_capacity(b);
+                let mut b_max: Vec<usize> = Vec::with_capacity(b);
+                let mut b_pool_idx: Vec<usize> = Vec::with_capacity(b);
+                let ctx_lim = brt.engine.options().ctx_len;
+                for slot in 0..b {
+                    let idx = slot % batch_prompt_pool.len();
+                    let (_, ref toks, max_new) = batch_prompt_pool[idx];
+                    anyhow::ensure!(
+                        toks.len() + max_new + 16 <= ctx_lim,
+                        "batch{b} slot {slot} prompt ({} + {max_new}) exceeds --ctx-size {ctx_lim}",
+                        toks.len()
+                    );
+                    b_prompts.push(toks.as_slice());
+                    b_max.push(max_new);
+                    b_pool_idx.push(idx);
                 }
-                let toks: Vec<u32> = base.iter().copied().cycle().take(n).collect();
-                rt.engine.bench_target(&toks, 0, &[])?;
-                let mut best = f64::INFINITY;
+                // Warmup pass (captures CUDA graphs for prefill chunks and batch size b).
+                let warm = brt.engine.generate_batch_greedy(&b_prompts, &b_max, &brt.stop_ids)?;
+                let mut runs = Vec::with_capacity(reps);
                 for _ in 0..reps {
-                    best = best.min(rt.engine.bench_target(&toks, 0, &[])?.1.prefill_secs);
+                    let st = brt.engine.generate_batch_greedy(&b_prompts, &b_max, &brt.stop_ids)?;
+                    anyhow::ensure!(st.streams == warm.streams, "batch{b}: repeated run produced different tokens");
+                    runs.push(st);
                 }
-                synthetic.insert(
-                    format!("pp{n}"),
-                    SyntheticResult { n_prompt: n, n_gen: 0, wall_ms: best * 1e3, tok_per_sec: n as f64 / best },
+                let exact_match_slots = if verify_parity {
+                    let mut matched = 0usize;
+                    for (slot, &idx) in b_pool_idx.iter().enumerate() {
+                        let ref_toks = if let Some(cached) = single_ref_cache.get(&idx) {
+                            cached.clone()
+                        } else {
+                            let (_, ref toks, max_new) = batch_prompt_pool[idx];
+                            let one = brt.engine.generate_batch_greedy(&[toks.as_slice()], &[max_new], &brt.stop_ids)?;
+                            let v = one.streams[0].clone();
+                            single_ref_cache.insert(idx, v.clone());
+                            v
+                        };
+                        if warm.streams[slot] == ref_toks {
+                            matched += 1;
+                        } else {
+                            eprintln!("[warn] batch{b} slot {slot} ({}) differs from B=1 greedy", batch_prompt_pool[idx].0);
+                        }
+                    }
+                    Some(matched)
+                } else {
+                    None
+                };
+                let rates: Vec<f64> = runs.iter().map(|r| r.agg_decode_tok_per_sec()).collect();
+                let mid = median(rates.clone());
+                let pick = runs
+                    .iter()
+                    .min_by(|a, b| {
+                        (a.agg_decode_tok_per_sec() - mid)
+                            .abs()
+                            .total_cmp(&(b.agg_decode_tok_per_sec() - mid).abs())
+                    })
+                    .expect("at least one repetition");
+                eprintln!(
+                    "[glimmer] batch{b}: {:.1} tok/s agg decode ({:.1}/stream, {:.1} agg e2e, {} tok in {:.1} ms, parity {:?}/{b})",
+                    pick.agg_decode_tok_per_sec(),
+                    pick.per_stream_decode_tok_per_sec(),
+                    pick.agg_e2e_tok_per_sec(),
+                    pick.generated_tokens,
+                    pick.decode_secs * 1e3,
+                    exact_match_slots,
+                );
+                batches.insert(
+                    format!("batch{b}"),
+                    BatchResult {
+                        batch_size: b,
+                        prompt_tokens: pick.prompt_tokens,
+                        generated_tokens: pick.generated_tokens,
+                        prefill_ms: pick.prefill_secs * 1e3,
+                        decode_ms: pick.decode_secs * 1e3,
+                        wall_ms: pick.wall_secs * 1e3,
+                        decode_steps: pick.decode_steps,
+                        agg_decode_tok_s: pick.agg_decode_tok_per_sec(),
+                        agg_e2e_tok_s: pick.agg_e2e_tok_per_sec(),
+                        per_stream_decode_tok_s: pick.per_stream_decode_tok_per_sec(),
+                        device_bytes: batch_dev_bytes,
+                        exact_match_slots,
+                        reps_agg_decode_tok_s: rates,
+                    },
                 );
             }
-            // Plain decode of 128 tokens after a short prompt, stop tokens ignored.
-            let toks: Vec<u32> = base.iter().copied().take(32).collect();
-            let mut best = f64::INFINITY;
-            for rep in 0..=reps {
-                let (_, stats) = rt.engine.bench_target(&toks, 129, &[])?;
-                if rep > 0 {
-                    best = best.min(stats.decode_secs);
-                }
-            }
-            synthetic.insert(
-                "tg128".to_string(),
-                SyntheticResult { n_prompt: 32, n_gen: 128, wall_ms: best * 1e3, tok_per_sec: 128.0 / best },
-            );
-        }
-
-        // A tuning sweep may reuse an independent greedy reference. Do not
-        // copy its timings into the new run or label them as measured here.
-        let mut reference = BTreeMap::<String, Vec<u32>>::new();
-        if let Ok(path) = std::env::var("LOOPY_GLIMMER_REFERENCE") {
-            anyhow::ensure!(use_drafter && args.json, "a saved reference requires DFlash-2 and --json");
-            let data: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
-            for row in data["prompts"].as_array().ok_or_else(|| anyhow::anyhow!("no reference prompts"))? {
-                reference.insert(serde_json::from_value(row["id"].clone())?, serde_json::from_value(row["token_ids"].clone())?);
-            }
-            anyhow::ensure!(!reference.is_empty(), "empty reference");
-        }
-        let mut prompts = Vec::with_capacity(prepared.len());
-        for (index, p) in prepared.iter().enumerate() {
-            eprintln!("[glimmer] {}/{} {}", index + 1, prepared.len(), p.entry.id);
-            let max_new = args.max_tokens.or(p.entry.max_tokens).unwrap_or(128);
-            let (plain, plain_tokens) = if reference.is_empty() {
-                let (timing, ids) = bench_mode(&mut rt, &p.tokens, max_new, 0, reps)?;
-                (Some(timing), ids)
-            } else {
-                let ids = reference.get(&p.entry.id).ok_or_else(|| anyhow::anyhow!("missing reference {}", p.entry.id))?;
-                (None, ids[..max_new.min(ids.len())].to_vec())
-            };
-            let (spec, tokens_match, actual) = if use_drafter {
-                let (m, spec_tokens) = bench_mode(&mut rt, &p.tokens, max_new, draft_len, reps)?;
-                let same = spec_tokens == plain_tokens;
-                if !same {
-                    eprintln!("[warn] prompt '{}': speculative tokens differ from plain greedy tokens", p.entry.id);
-                }
-                (Some(m), Some(same), spec_tokens)
-            } else {
-                (None, None, Vec::new())
-            };
-            let saved = if plain.is_some() { plain_tokens } else { actual };
-            let text = rt.tokenizer.decode(&saved, false)?;
-            prompts.push(PromptResult {
-                id: p.entry.id.clone(),
-                prompt_tokens: p.tokens.len(),
-                max_tokens: max_new,
-                plain,
-                dflash2: spec,
-                tokens_match,
-                token_ids: saved,
-                text,
-            });
         }
 
         let out = GlimmerBenchOutput {
             engine: "loopy-cuda",
             model: args.model.display().to_string(),
-            drafter: rt.drafter.clone(),
-            activations: rt.engine.options().act.name().to_string(),
-            drafter_activations: rt.drafter.as_ref().map(|_| rt.engine.options().drafter_act.name().to_string()),
+            drafter: drafter_name,
+            activations: act_name,
+            drafter_activations: drafter_act_name,
             draft_len,
             reps,
-            model_load_ms: rt.load_ms,
-            device_bytes: rt.engine.device_bytes()?,
+            model_load_ms,
+            device_bytes,
             peak_rss_bytes: peak_rss_bytes(),
             synthetic,
             prompts,
+            batches,
         };
         if args.json {
             println!("{}", serde_json::to_string_pretty(&out)?);
@@ -666,23 +865,46 @@ pub(crate) mod cuda {
         for (name, s) in &out.synthetic {
             println!("  {name:<8} {:>9.1} tok/s  ({:.1} ms)", s.tok_per_sec, s.wall_ms);
         }
-        println!(
-            "  {:<16} {:>7} {:>12} {:>12} {:>12} {:>10} {:>7}",
-            "prompt", "tokens", "prefill t/s", "plain t/s", "dflash2 t/s", "tok/step", "match"
-        );
-        for p in &out.prompts {
-            let plain = p.plain.as_ref();
-            let spec = p.dflash2.as_ref();
+        if !out.prompts.is_empty() {
             println!(
-                "  {:<16} {:>7} {:>12.1} {:>12.1} {:>12} {:>10} {:>7}",
-                p.id,
-                p.prompt_tokens,
-                plain.map_or(0.0, |m| m.prefill_tok_s),
-                plain.map_or(0.0, |m| m.decode_tok_s),
-                spec.map_or("-".to_string(), |m| format!("{:.1}", m.decode_tok_s)),
-                spec.map_or("-".to_string(), |m| format!("{:.2}", m.mean_tokens_per_step)),
-                p.tokens_match.map_or("-", |b| if b { "yes" } else { "NO" })
+                "  {:<16} {:>7} {:>12} {:>12} {:>12} {:>10} {:>7}",
+                "prompt", "tokens", "prefill t/s", "plain t/s", "dflash2 t/s", "tok/step", "match"
             );
+            for p in &out.prompts {
+                let plain = p.plain.as_ref();
+                let spec = p.dflash2.as_ref();
+                println!(
+                    "  {:<16} {:>7} {:>12.1} {:>12.1} {:>12} {:>10} {:>7}",
+                    p.id,
+                    p.prompt_tokens,
+                    plain.map_or(0.0, |m| m.prefill_tok_s),
+                    plain.map_or(0.0, |m| m.decode_tok_s),
+                    spec.map_or("-".to_string(), |m| format!("{:.1}", m.decode_tok_s)),
+                    spec.map_or("-".to_string(), |m| format!("{:.2}", m.mean_tokens_per_step)),
+                    p.tokens_match.map_or("-", |b| if b { "yes" } else { "NO" })
+                );
+            }
+        }
+        if !out.batches.is_empty() {
+            println!("\nBatched throughput:");
+            println!(
+                "  {:<8} {:>7} {:>7} {:>9} {:>10} {:>10} {:>9} {:>8}",
+                "Batch", "P-Tok", "G-Tok", "Dec (ms)", "AggDec/s", "AggE2E/s", "Stream/s", "Parity"
+            );
+            for (name, b) in &out.batches {
+                let par = b.exact_match_slots.map_or("-".to_string(), |m| format!("{m}/{}", b.batch_size));
+                println!(
+                    "  {:<8} {:>7} {:>7} {:>9.1} {:>10.1} {:>10.1} {:>9.1} {:>8}",
+                    name,
+                    b.prompt_tokens,
+                    b.generated_tokens,
+                    b.decode_ms,
+                    b.agg_decode_tok_s,
+                    b.agg_e2e_tok_s,
+                    b.per_stream_decode_tok_s,
+                    par
+                );
+            }
         }
         Ok(())
     }

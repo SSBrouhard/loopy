@@ -131,6 +131,26 @@ On December 20, 2026, the updated [RTX 5090 preset](scripts/glimmer_5090.sh) (`W
   - *Speculative decoding:* depth-32 adaptive expected-value trees calibrated to the measured 5090 verify curve (`SHALLOW_TEMP=1.35`, `SHAPE_DECAY=0.15`), `T256` verbatim copy passes, hybrid copy+tree verification preserving shallow DFlash-2 recovery branches, unlimited-length Suffix Automaton (`SamLookup`) with multi-branch and leaf copy-splicing, cold-skip ramp protection, and tree-preserving 2-block chaining (`5.70 tok/step` overall; CanItEdit `7.11`, CNN/DM `9.85`).
 - **Details and artifacts:** full 120-prompt Wave 5.6 results are in [glimmer_loopy_5090_eval_w56.json](bench/results/glimmer_loopy_5090_eval_w56.json) and orbital in [glimmer_loopy_5090_orbital_w56.json](bench/results/glimmer_loopy_5090_orbital_w56.json). Earlier Wave 4.5 (`411.9 tok/s`) and `v3` (`390.1 tok/s`) results, stage-by-stage progression, roofline analysis, timing controls, WikiText-2 protocol, and reproduction commands live in [glimmer_loopy_5090_v45_eval.json](bench/results/glimmer_loopy_5090_v45_eval.json), [bench/results/glimmer_stages.md](bench/results/glimmer_stages.md), [glimmer_loopy_5090_v3_eval.json](bench/results/glimmer_loopy_5090_v3_eval.json), [glimmer_loopy_5090_v3_orbital.json](bench/results/glimmer_loopy_5090_v3_orbital.json), [glimmer_loopy_5090_v3_prefill.json](bench/results/glimmer_loopy_5090_v3_prefill.json), [glimmer_loopy_5090_v3_prefill_after.json](bench/results/glimmer_loopy_5090_v3_prefill_after.json), [glimmer_loopy_5090_v3_prefill_target.json](bench/results/glimmer_loopy_5090_v3_prefill_target.json), and [glimmer_loopy_5090_v3_int16.json](bench/results/glimmer_loopy_5090_v3_int16.json).
 
+#### Multi-user serving (continuous batching)
+
+![Muse Glimmer 1.5 30B multi-user serving on one RTX 5090](bench/results/loopy_glimmer_5090_multiuser.png)
+
+On December 20, 2026, we added multi-user batched CUDA kernels (`B = 1..64` per-slot KV caches, CUDA-graphed batched decode, and live continuous-batching admission in `loopy serve --parallel N` and `loopy bench --batch`) and ran a paired HTTP streaming comparison against `llama-server -np B` on the same RTX 5090, using distinct prompts from the 120-prompt suite (`max_tokens=256`, greedy, median of 3 passes after warm-up).
+
+| Concurrent users | `loopy serve` steady decode | `llama-server` steady decode | Speedup | `loopy` / user | `llama.cpp` / user | `loopy` E2E gen (incl. prefill) | `llama.cpp` E2E gen | `loopy bench` exact parity vs `B=1` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `B=1` (plain) | `107.0 tok/s` | `90.2 tok/s` | `1.19x` | `107.0` | `90.2` | `105.6 tok/s` | `88.3 tok/s` | `1/1` |
+| `B=2` (`4K`/slot) | `209.8 tok/s` | `167.2 tok/s` | `1.25x` | `104.9` | `83.6` | `204.4 tok/s` | `160.6 tok/s` | `2/2` |
+| `B=3` (`4K`/slot) | `313.2 tok/s` | `237.1 tok/s` | `1.32x` | `104.4` | `79.0` | `301.1 tok/s` | `225.6 tok/s` | `3/3` |
+| `B=4` (`4K`/slot) | `415.4 tok/s` | `317.6 tok/s` | `1.31x` | `103.9` | `79.4` | `394.3 tok/s` | `297.0 tok/s` | `4/4` |
+| `B=8` (`4K`/slot) | `818.3 tok/s` | `586.9 tok/s` | `1.39x` | `102.3` | `73.4` | `740.7 tok/s` | `526.3 tok/s` | `8/8` |
+| `B=16` (`4K`/slot) | `1,534.6 tok/s` | `872.4 tok/s` | `1.76x` | `95.9` | `54.5` | `1,272.4 tok/s` | `727.7 tok/s` | `16/16` |
+| `B=32` (`4K`/slot · 131K KV) | **`2,821.2 tok/s`** | `1,175.5 tok/s` | **`2.40x`** | **`88.2`** | `36.7` | **`2,030.9 tok/s`** | `911.7 tok/s` | `32/32` |
+| `B=64` (`2K`/slot · 131K KV) | **`4,634.1 tok/s`** | `1,408.2 tok/s` | **`3.29x`** | **`72.4`** | `22.0` | **`2,738.7 tok/s`** | `1,019.2 tok/s` | `64/64` |
+
+- **Memory and parity:** Both `B=32` (`4,096` ctx/slot) and `B=64` (`2,048` ctx/slot) hold `131,072` KV cache tokens in **`22.2 GiB`** total GPU VRAM (`21.51 GiB` engine allocation, `~9.6 GiB` free on a 32 GB RTX 5090). In `loopy bench --batch`, all **128/128** tested slots across `B=1..64` match single-stream `B=1` greedy token-for-token (`4,625.6 tok/s` agg decode at `B=64`, `2,818.4` at `B=32`).
+- **Artifacts:** [glimmer_loopy_5090_serve_http.json](bench/results/glimmer_loopy_5090_serve_http.json), [glimmer_loopy_5090_batch_4096.json](bench/results/glimmer_loopy_5090_batch_4096.json), [glimmer_loopy_5090_batch_2048.json](bench/results/glimmer_loopy_5090_batch_2048.json), [glimmer_llama_5090_batch_4096.json](bench/results/glimmer_llama_5090_batch_4096.json), [glimmer_llama_5090_batch_2048.json](bench/results/glimmer_llama_5090_batch_2048.json), and [bench/bench_glimmer_batch_llama.py](bench/bench_glimmer_batch_llama.py).
+
 #### Original benchmark
 
 The CUDA backend runs `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (15.69 GB, a dense 30B model) with its DFlash-2 drafter `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (1.88 GB), both from [meta-models/Muse-Glimmer-1.5-30B-GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF). All runs are from 2026-12-19 on one RTX 5090 with greedy decoding and 15 draft tokens per step. `llama.cpp` is commit `e922afc` with the same two files.

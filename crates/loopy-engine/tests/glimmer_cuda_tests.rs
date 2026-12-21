@@ -1327,3 +1327,117 @@ fn depth_32_tree_matches_plain_path() {
         std::env::remove_var("LOOPY_GLIMMER_TREE_DIRECT");
     }
 }
+
+/// Multi-user batched decode (`B = 4, 8`) with heterogeneous prompt lengths matches
+/// single-stream greedy decoding token for token on every slot.
+#[test]
+fn multi_user_batch_matches_single_stream_exact() {
+    let tg = target_gguf();
+    let vocab = MiniGlimmerSpec::default().vocab_size;
+    let prompt_lens = [5usize, 16, 17, 31, 9, 24, 12, 33];
+    let prompts: Vec<Vec<u32>> = prompt_lens
+        .iter()
+        .enumerate()
+        .map(|(i, &len)| test_tokens(len, vocab, 300 + i as u32))
+        .collect();
+    let max_new = 24usize;
+    for act in [GlimmerActQuant::Int8, GlimmerActQuant::Int16] {
+        let mut single = CudaGlimmerEngine::load(&tg, opts(act, 128), &[]).unwrap();
+        let mut expected = Vec::with_capacity(prompts.len());
+        for p in &prompts {
+            single.reset().unwrap();
+            let (toks, _) = single.generate_greedy(p, max_new, &[], |_| {}).unwrap();
+            expected.push(toks);
+        }
+        drop(single);
+
+        let mut batch = CudaGlimmerEngine::load_batch(&tg, opts(act, 128), 8).unwrap();
+        for b in [2usize, 4, 8] {
+            let refs: Vec<&[u32]> = prompts[..b].iter().map(Vec::as_slice).collect();
+            let lens = vec![max_new; b];
+            let stats = batch.generate_batch_greedy(&refs, &lens, &[]).unwrap();
+            assert_eq!(stats.batch_size, b);
+            assert_eq!(stats.streams.len(), b);
+            for slot in 0..b {
+                assert_eq!(
+                    stats.streams[slot], expected[slot],
+                    "{act:?} batch={b} slot={slot} (prompt len {}) differed from single-stream",
+                    prompts[slot].len()
+                );
+            }
+        }
+    }
+}
+
+/// Continuous batching: slots finishing early are reset and immediately reused by new
+/// arriving requests mid-batch, producing bit-identical outputs to single-stream greedy.
+#[test]
+fn multi_user_continuous_batch_slot_reuse_matches_single_stream() {
+    let tg = target_gguf();
+    let vocab = MiniGlimmerSpec::default().vocab_size;
+    let specs = [
+        (7usize, 6usize, 401u32),
+        (18, 16, 402),
+        (11, 9, 403),
+        (25, 19, 404),
+        (14, 12, 405),
+        (6, 15, 406),
+    ];
+    let prompts: Vec<Vec<u32>> = specs.iter().map(|&(len, _, seed)| test_tokens(len, vocab, seed)).collect();
+
+    let mut single = CudaGlimmerEngine::load(&tg, opts(GlimmerActQuant::Int8, 128), &[]).unwrap();
+    let mut expected = Vec::with_capacity(specs.len());
+    for (i, &(_, max_new, _)) in specs.iter().enumerate() {
+        single.reset().unwrap();
+        let (toks, _) = single.generate_greedy(&prompts[i], max_new, &[], |_| {}).unwrap();
+        expected.push(toks);
+    }
+    drop(single);
+
+    // 3 concurrent slots serving 6 staggered requests.
+    let mut engine = CudaGlimmerEngine::load_batch(&tg, opts(GlimmerActQuant::Int8, 128), 3).unwrap();
+    let mut free_slots: Vec<usize> = vec![2, 1, 0];
+    let mut next_req = 0usize;
+    let mut active: Vec<(usize, usize, u32)> = Vec::new(); // (slot, req_idx, current_tok)
+    let mut outputs: Vec<Vec<u32>> = vec![Vec::new(); specs.len()];
+
+    loop {
+        while let Some(slot) = free_slots.pop() {
+            if next_req >= specs.len() {
+                free_slots.push(slot);
+                break;
+            }
+            let r = next_req;
+            next_req += 1;
+            engine.reset_slot(slot).unwrap();
+            let first = engine.prefill_slot(slot, &prompts[r]).unwrap();
+            outputs[r].push(first);
+            if outputs[r].len() < specs[r].1 {
+                active.push((slot, r, first));
+            } else {
+                engine.reset_slot(slot).unwrap();
+                free_slots.push(slot);
+            }
+        }
+        if active.is_empty() {
+            break;
+        }
+        let pairs: Vec<(usize, u32)> = active.iter().map(|&(s, _, tok)| (s, tok)).collect();
+        let res = engine.step_batch(&pairs).unwrap();
+        let mut next_active = Vec::new();
+        for (&(slot, r, _), (_, tok)) in active.iter().zip(res.into_iter()) {
+            outputs[r].push(tok);
+            if outputs[r].len() < specs[r].1 {
+                next_active.push((slot, r, tok));
+            } else {
+                engine.reset_slot(slot).unwrap();
+                free_slots.push(slot);
+            }
+        }
+        active = next_active;
+    }
+
+    for i in 0..specs.len() {
+        assert_eq!(outputs[i], expected[i], "continuous-batch request {i} differed from single-stream");
+    }
+}

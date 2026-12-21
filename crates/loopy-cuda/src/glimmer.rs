@@ -9,6 +9,8 @@ pub const GLM_MAX_TOK: usize = 2048;
 pub const GLM_MAX_TREE: usize = 64;
 /// Tokens on a root path of a tree pass, the root included (`GLM_TREE_DEPTH`).
 pub const GLM_TREE_DEPTH: usize = 32;
+/// Max concurrent sequences in a multi-user batched context (`GLM_MAX_BATCH`).
+pub const GLM_MAX_BATCH: usize = 64;
 pub const GLM_MAX_TAPS: usize = 8;
 pub const GLM_MAX_SPLIT: usize = 8;
 pub const GLM_MAX_TOPK: usize = 16;
@@ -120,7 +122,14 @@ pub struct GlmDflDesc {
 }
 
 extern "C" {
+    #[allow(dead_code)]
     fn loopy_glm_create(desc: *const GlmDesc, layer_is_swa: *const u8, out_handle: *mut u64) -> i32;
+    fn loopy_glm_create_batch(
+        desc: *const GlmDesc,
+        layer_is_swa: *const u8,
+        max_batch: u32,
+        out_handle: *mut u64,
+    ) -> i32;
     fn loopy_glm_destroy(handle: u64);
     fn loopy_glm_set_embd(handle: u64, rows: *const u8, n_bytes: u64) -> i32;
     fn loopy_glm_set_matrix(
@@ -135,13 +144,33 @@ extern "C" {
     fn loopy_glm_set_vector(handle: u64, layer: u32, slot: u32, values: *const f32, n: u32) -> i32;
     fn loopy_glm_finalize(handle: u64) -> i32;
     fn loopy_glm_seq_len(handle: u64, out: *mut u32) -> i32;
+    fn loopy_glm_seq_len_slot(handle: u64, slot: u32, out: *mut u32) -> i32;
     fn loopy_glm_prefix_page(handle: u64, drafter: u64, pos: u32, data: *mut u16, elements: u64, restore: u32) -> i32;
     fn loopy_glm_truncate(handle: u64, len: u32) -> i32;
+    fn loopy_glm_truncate_slot(handle: u64, slot: u32, len: u32) -> i32;
+    #[allow(dead_code)]
     fn loopy_glm_forward(
         handle: u64,
         tokens: *const u32,
         n: u32,
         head_mode: u32,
+        out_tok: *mut u32,
+        out_val: *mut f32,
+    ) -> i32;
+    fn loopy_glm_forward_slot(
+        handle: u64,
+        slot: u32,
+        tokens: *const u32,
+        n: u32,
+        head_mode: u32,
+        out_tok: *mut u32,
+        out_val: *mut f32,
+    ) -> i32;
+    fn loopy_glm_forward_batch(
+        handle: u64,
+        slots: *const u32,
+        tokens: *const u32,
+        n: u32,
         out_tok: *mut u32,
         out_val: *mut f32,
     ) -> i32;
@@ -221,6 +250,7 @@ fn check(what: &str, err: i32) -> Result<()> {
 pub struct GlmContext {
     handle: u64,
     desc: GlmDesc,
+    max_batch: usize,
 }
 
 // The context is only used from one thread at a time; the handle itself may move.
@@ -228,17 +258,32 @@ unsafe impl Send for GlmContext {}
 
 impl GlmContext {
     pub fn new(desc: &GlmDesc, layer_is_swa: &[bool]) -> Result<Self> {
+        Self::new_batch(desc, layer_is_swa, 1)
+    }
+
+    pub fn new_batch(desc: &GlmDesc, layer_is_swa: &[bool], max_batch: usize) -> Result<Self> {
         if layer_is_swa.len() != desc.n_layers as usize {
             return Err(CudaError::InvalidArgument("one sliding-window flag per layer is required".into()));
         }
+        if max_batch == 0 || max_batch > GLM_MAX_BATCH {
+            return Err(CudaError::InvalidArgument(format!(
+                "glimmer max_batch {max_batch} must be in 1..={GLM_MAX_BATCH}"
+            )));
+        }
         let flags: Vec<u8> = layer_is_swa.iter().map(|&b| b as u8).collect();
         let mut handle = 0u64;
-        check("glimmer context", unsafe { loopy_glm_create(desc, flags.as_ptr(), &mut handle) })?;
-        Ok(Self { handle, desc: *desc })
+        check("glimmer context", unsafe {
+            loopy_glm_create_batch(desc, flags.as_ptr(), max_batch as u32, &mut handle)
+        })?;
+        Ok(Self { handle, desc: *desc, max_batch })
     }
 
     pub fn desc(&self) -> &GlmDesc {
         &self.desc
+    }
+
+    pub fn max_batch(&self) -> usize {
+        self.max_batch
     }
 
     /// Transfer all K/V rows of a 64-token page, including the optional drafter.
@@ -289,30 +334,63 @@ impl GlmContext {
         Ok(out)
     }
 
+    pub fn seq_len_slot(&self, slot: usize) -> Result<u32> {
+        let mut out = 0u32;
+        check("glimmer seq_len_slot", unsafe {
+            loopy_glm_seq_len_slot(self.handle, slot as u32, &mut out)
+        })?;
+        Ok(out)
+    }
+
     /// Drops every position at or past `len`.
     pub fn truncate(&mut self, len: u32) -> Result<()> {
         check("glimmer truncate", unsafe { loopy_glm_truncate(self.handle, len) })
     }
 
-    /// Runs `tokens` at the next positions. Returns the greedy next token and its logit per
-    /// head row: one per token for [`GlmHead::All`] or [`GlmHead::Score`], one for [`GlmHead::Last`], none otherwise.
+    /// Drops every position at or past `len` in KV slot `slot`.
+    pub fn truncate_slot(&mut self, slot: usize, len: u32) -> Result<()> {
+        check("glimmer truncate_slot", unsafe {
+            loopy_glm_truncate_slot(self.handle, slot as u32, len)
+        })
+    }
+
+    /// Runs `tokens` at the next positions of KV slot 0.
     pub fn forward(&mut self, tokens: &[u32], head: GlmHead, out_tok: &mut [u32], out_val: &mut [f32]) -> Result<usize> {
+        self.forward_slot(0, tokens, head, out_tok, out_val)
+    }
+
+    /// Runs `tokens` at the next positions of KV slot `slot`.
+    pub fn forward_slot(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        head: GlmHead,
+        out_tok: &mut [u32],
+        out_val: &mut [f32],
+    ) -> Result<usize> {
         let n_out = match head {
             GlmHead::None => 0,
             GlmHead::All | GlmHead::Score => tokens.len(),
             GlmHead::Last => 1,
         };
-        if tokens.is_empty() || tokens.len() > self.desc.max_tok as usize || out_tok.len() < n_out || out_val.len() < n_out {
+        if slot >= self.max_batch
+            || tokens.is_empty()
+            || tokens.len() > self.desc.max_tok as usize
+            || out_tok.len() < n_out
+            || out_val.len() < n_out
+        {
             return Err(CudaError::InvalidArgument(format!(
-                "glimmer forward of {} tokens (max {}) with {} output slots",
+                "glimmer forward_slot({slot}/{}) of {} tokens (max {}) with {} output slots",
+                self.max_batch,
                 tokens.len(),
                 self.desc.max_tok,
                 out_tok.len().min(out_val.len())
             )));
         }
-        check("glimmer forward", unsafe {
-            loopy_glm_forward(
+        check("glimmer forward_slot", unsafe {
+            loopy_glm_forward_slot(
                 self.handle,
+                slot as u32,
                 tokens.as_ptr(),
                 tokens.len() as u32,
                 head as u32,
@@ -321,6 +399,41 @@ impl GlmContext {
             )
         })?;
         Ok(n_out)
+    }
+
+    /// Runs 1 decode token per active sequence across `slots.len()` distinct KV slots in one pass.
+    pub fn forward_batch(
+        &mut self,
+        slots: &[u32],
+        tokens: &[u32],
+        out_tok: &mut [u32],
+        out_val: &mut [f32],
+    ) -> Result<()> {
+        let n = slots.len();
+        if n == 0
+            || n != tokens.len()
+            || n > self.max_batch
+            || n > GLM_MAX_BATCH
+            || out_tok.len() < n
+            || out_val.len() < n
+        {
+            return Err(CudaError::InvalidArgument(format!(
+                "glimmer forward_batch of {n} slots (max {}) with {} tokens and {} output slots",
+                self.max_batch,
+                tokens.len(),
+                out_tok.len().min(out_val.len())
+            )));
+        }
+        check("glimmer forward_batch", unsafe {
+            loopy_glm_forward_batch(
+                self.handle,
+                slots.as_ptr(),
+                tokens.as_ptr(),
+                n as u32,
+                out_tok.as_mut_ptr(),
+                out_val.as_mut_ptr(),
+            )
+        })
     }
 
     /// Runs a draft tree at the next positions without committing it: `tokens[0]` is the root

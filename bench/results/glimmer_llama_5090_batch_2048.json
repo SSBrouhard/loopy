@@ -1,0 +1,32 @@
+{
+  "engine": "llama.cpp",
+  "llama_version": "version: 1.2.0-dev (build 1, commit e922afc)",
+  "model": "/data/home/.cache/loopy/models/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+  "drafter": null,
+  "slot_ctx": 2048,
+  "max_tokens": 256,
+  "reps": 3,
+  "batches": [
+    {
+      "batch_size": 64,
+      "slot_ctx": 2048,
+      "total_ctx": 131072,
+      "vram_mib": 21637,
+      "load_s": 2.9681773049524054,
+      "total_prompt_tokens": 13767,
+      "total_generated_tokens": 16384,
+      "aggregate_decode_tok_s": 1124.519634594863,
+      "aggregate_steady_decode_tok_s": 1408.223878014845,
+      "sum_reported_decode_tok_s": 1280.760431974042,
+      "aggregate_e2e_gen_tok_s": 1019.2418516057867,
+      "per_stream_decode_tok_s": 17.570619290544734,
+      "mean_ttft_ms": 3174.2332568555867,
+      "max_ttft_ms": 4485.837660031393,
+      "samples_aggregate_decode_tok_s": [
+        1124.519634594863,
+        1104.4217706935992,
+        1128.7736628360315
+      ]
+    }
+  ]
+}

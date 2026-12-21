@@ -36,6 +36,7 @@ extern "C" {
 #define GLM_MAX_BLOCK 16u  // drafter block tokens
 #define GLM_MAX_TREE 64u   // tokens of a tree pass, the anchor included
 #define GLM_TREE_DEPTH 32u // tokens on a root path of a tree pass, the anchor included
+#define GLM_MAX_BATCH 64u  // max concurrent sequences in a batched decode context
 
 // Matrix slots of the target (loopy_glm_set_matrix).
 #define GLM_MAT_QKVG 0u  // rows: attn_q, attn_k, attn_v, attn_gate. K = d
@@ -92,6 +93,9 @@ typedef struct {
 
 // `layer_is_swa` has n_layers bytes.
 int32_t loopy_glm_create(const GlmDesc* desc, const uint8_t* layer_is_swa, uint64_t* out_handle);
+// Multi-user variant allocating `max_batch` independent KV cache slots (1..=GLM_MAX_BATCH).
+int32_t loopy_glm_create_batch(
+    const GlmDesc* desc, const uint8_t* layer_is_swa, uint32_t max_batch, uint64_t* out_handle);
 void loopy_glm_destroy(uint64_t handle);
 int32_t loopy_glm_set_embd(uint64_t handle, const uint8_t* rows, uint64_t n_bytes);
 int32_t loopy_glm_set_matrix(
@@ -102,15 +106,27 @@ int32_t loopy_glm_set_vector(
 // Checks that every weight is set and allocates the activation and KV buffers.
 int32_t loopy_glm_finalize(uint64_t handle);
 int32_t loopy_glm_seq_len(uint64_t handle, uint32_t* out);
+int32_t loopy_glm_seq_len_slot(uint64_t handle, uint32_t slot, uint32_t* out);
 // Drops every position at or past `len`.
 // Save or append a complete 64-token prefix page (all target and optional drafter layers).
 int32_t loopy_glm_prefix_page(uint64_t handle, uint64_t drafter, uint32_t pos,
                               uint16_t* data, uint64_t elements, uint32_t restore);
 int32_t loopy_glm_truncate(uint64_t handle, uint32_t len);
+int32_t loopy_glm_truncate_slot(uint64_t handle, uint32_t slot, uint32_t len);
 // Runs `n` tokens at the next positions. out_tok / out_val receive `n` entries (HEAD_ALL) or one
 // (HEAD_LAST): the greedy next token and its logit after scale and soft cap.
 int32_t loopy_glm_forward(
     uint64_t handle, const uint32_t* tokens, uint32_t n, uint32_t head_mode, uint32_t* out_tok,
+    float* out_val);
+// Runs `n` tokens on KV cache slot `slot` (0..max_batch-1), e.g. for per-user prompt prefill.
+int32_t loopy_glm_forward_slot(
+    uint64_t handle, uint32_t slot, const uint32_t* tokens, uint32_t n, uint32_t head_mode,
+    uint32_t* out_tok, float* out_val);
+// Runs 1 decode token per active user across `n` distinct KV slots (1..=max_batch) in one pass.
+// `slots[i]` selects the KV slot and advances its sequence length by 1; `out_tok[i]` and
+// `out_val[i]` receive the greedy next token and logit for user `i`.
+int32_t loopy_glm_forward_batch(
+    uint64_t handle, const uint32_t* slots, const uint32_t* tokens, uint32_t n, uint32_t* out_tok,
     float* out_val);
 // Runs a draft tree at the next positions: token 0 is the root, parent[i] < i names the parent
 // of token i (parent[0] is ignored), and token i stands at position seq_len + depth(i). Every

@@ -1,0 +1,149 @@
+{
+  "engine": "loopy-cuda",
+  "model": "/data/home/.cache/loopy/models/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+  "drafter": null,
+  "activations": "int8",
+  "drafter_activations": null,
+  "draft_len": 15,
+  "reps": 3,
+  "model_load_ms": 11812.119855,
+  "device_bytes": 23094523472,
+  "peak_rss_bytes": 16384512000,
+  "synthetic": {},
+  "prompts": [],
+  "batches": {
+    "batch1": {
+      "batch_size": 1,
+      "prompt_tokens": 163,
+      "generated_tokens": 256,
+      "prefill_ms": 30.313681,
+      "decode_ms": 2390.680098,
+      "wall_ms": 2420.9938779999998,
+      "decode_steps": 255,
+      "agg_decode_tok_s": 106.66420832018824,
+      "agg_e2e_tok_s": 105.74169655128719,
+      "per_stream_decode_tok_s": 106.66420832018824,
+      "device_bytes": 23094523472,
+      "exact_match_slots": 1,
+      "reps_agg_decode_tok_s": [
+        106.66757698589518,
+        106.66420832018824,
+        106.61278045899816
+      ]
+    },
+    "batch16": {
+      "batch_size": 16,
+      "prompt_tokens": 3055,
+      "generated_tokens": 4096,
+      "prefill_ms": 546.936859,
+      "decode_ms": 2663.4833200000003,
+      "wall_ms": 3210.420488,
+      "decode_steps": 255,
+      "agg_decode_tok_s": 1531.8286280839184,
+      "agg_e2e_tok_s": 1275.845334064539,
+      "per_stream_decode_tok_s": 95.7392892552449,
+      "device_bytes": 23094523472,
+      "exact_match_slots": 16,
+      "reps_agg_decode_tok_s": [
+        1531.8286280839184,
+        1531.8347709897387,
+        1531.8282065193953
+      ]
+    },
+    "batch2": {
+      "batch_size": 2,
+      "prompt_tokens": 350,
+      "generated_tokens": 512,
+      "prefill_ms": 63.100092999999994,
+      "decode_ms": 2439.542911,
+      "wall_ms": 2502.64309,
+      "decode_steps": 255,
+      "agg_decode_tok_s": 209.055556145534,
+      "agg_e2e_tok_s": 204.5837067402208,
+      "per_stream_decode_tok_s": 104.527778072767,
+      "device_bytes": 23094523472,
+      "exact_match_slots": 2,
+      "reps_agg_decode_tok_s": [
+        209.07016491808798,
+        209.055556145534,
+        209.03719469959913
+      ]
+    },
+    "batch3": {
+      "batch_size": 3,
+      "prompt_tokens": 546,
+      "generated_tokens": 768,
+      "prefill_ms": 96.628352,
+      "decode_ms": 2450.443698,
+      "wall_ms": 2547.072235,
+      "decode_steps": 255,
+      "agg_decode_tok_s": 312.18836026486827,
+      "agg_e2e_tok_s": 301.5226617630654,
+      "per_stream_decode_tok_s": 104.0627867549561,
+      "device_bytes": 23094523472,
+      "exact_match_slots": 3,
+      "reps_agg_decode_tok_s": [
+        312.18836026486827,
+        312.16969691627753,
+        312.1939449765632
+      ]
+    },
+    "batch32": {
+      "batch_size": 32,
+      "prompt_tokens": 6205,
+      "generated_tokens": 8192,
+      "prefill_ms": 1128.593801,
+      "decode_ms": 2895.2491729999997,
+      "wall_ms": 4023.843213,
+      "decode_steps": 255,
+      "agg_decode_tok_s": 2818.410268828354,
+      "agg_e2e_tok_s": 2035.8646116065754,
+      "per_stream_decode_tok_s": 88.07532090088607,
+      "device_bytes": 23094523472,
+      "exact_match_slots": 32,
+      "reps_agg_decode_tok_s": [
+        2818.410268828354,
+        2818.8435749367086,
+        2817.7782736576423
+      ]
+    },
+    "batch4": {
+      "batch_size": 4,
+      "prompt_tokens": 727,
+      "generated_tokens": 1024,
+      "prefill_ms": 129.736249,
+      "decode_ms": 2462.0475600000004,
+      "wall_ms": 2591.783907,
+      "decode_steps": 255,
+      "agg_decode_tok_s": 414.2893161657689,
+      "agg_e2e_tok_s": 395.09466712650595,
+      "per_stream_decode_tok_s": 103.57232904144223,
+      "device_bytes": 23094523472,
+      "exact_match_slots": 4,
+      "reps_agg_decode_tok_s": [
+        414.2893161657689,
+        414.2758462350569,
+        414.298189581737
+      ]
+    },
+    "batch8": {
+      "batch_size": 8,
+      "prompt_tokens": 1405,
+      "generated_tokens": 2048,
+      "prefill_ms": 260.451945,
+      "decode_ms": 2501.044915,
+      "wall_ms": 2761.496964,
+      "decode_steps": 255,
+      "agg_decode_tok_s": 815.6590822360341,
+      "agg_e2e_tok_s": 741.6267432840096,
+      "per_stream_decode_tok_s": 101.95738527950427,
+      "device_bytes": 23094523472,
+      "exact_match_slots": 8,
+      "reps_agg_decode_tok_s": [
+        815.7519585438758,
+        815.6590822360341,
+        815.5657011511223
+      ]
+    }
+  }
+}

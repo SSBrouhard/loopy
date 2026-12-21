@@ -123,8 +123,12 @@ __device__ __forceinline__ void fd_write_kv_pre(
 ) {
     constexpr uint32_t hd = static_cast<uint32_t>(HD);
     constexpr uint32_t epl = hd / 32u;
-    const uint32_t pos = loopy_ld_act(&a.st->pos0)
-        + (a.tree != nullptr ? loopy_ld_act(&a.tree->depth[t]) : t);
+    const uint32_t slot = a.batch != nullptr ? loopy_ld_act(&a.batch->slot[t]) : loopy_ld_act(&a.st->slot0);
+    const uint32_t pos = a.batch != nullptr
+        ? loopy_ld_act(&a.batch->pos[t])
+        : (loopy_ld_act(&a.st->pos0) + (a.tree != nullptr ? loopy_ld_act(&a.tree->depth[t]) : t));
+    __half* const kv_k = a.kv_k + static_cast<uint64_t>(slot) * a.kv_slot_stride;
+    __half* const kv_v = a.kv_v + static_cast<uint64_t>(slot) * a.kv_slot_stride;
     const uint64_t at = static_cast<uint64_t>(t) * a.y_stride + static_cast<uint64_t>(c) * hd + lane * epl;
     float k[4];
     float v[4];
@@ -168,23 +172,23 @@ __device__ __forceinline__ void fd_write_kv_pre(
     }
     if (a.mma != 0u) {
         const uint64_t krow = (static_cast<uint64_t>(pos) * a.n_kv_heads + c) * hd;
-        store_k_frag(a.kv_k + krow);
+        store_k_frag(kv_k + krow);
         const uint64_t vtile = (static_cast<uint64_t>(pos / 16u) * a.n_kv_heads + c) * hd * 16u;
         const uint32_t vslot = frag16(pos & 15u);
         #pragma unroll
         for (uint32_t j = 0u; j < epl; ++j) {
             const uint32_t e = lane * epl + j;
-            a.kv_v[vtile + e * 16u + vslot] = __float2half_rn(v[j]);
+            kv_v[vtile + e * 16u + vslot] = __float2half_rn(v[j]);
         }
         return;
     }
     const uint64_t row = (static_cast<uint64_t>(pos) * a.n_kv_heads + c) * hd + lane * epl;
     if constexpr (epl == 4u) {
-        *reinterpret_cast<uint2*>(a.kv_k + row) = make_uint2(pack_h2(k[0], k[1]), pack_h2(k[2], k[3]));
-        *reinterpret_cast<uint2*>(a.kv_v + row) = make_uint2(pack_h2(v[0], v[1]), pack_h2(v[2], v[3]));
+        *reinterpret_cast<uint2*>(kv_k + row) = make_uint2(pack_h2(k[0], k[1]), pack_h2(k[2], k[3]));
+        *reinterpret_cast<uint2*>(kv_v + row) = make_uint2(pack_h2(v[0], v[1]), pack_h2(v[2], v[3]));
     } else {
-        *reinterpret_cast<uint32_t*>(a.kv_k + row) = pack_h2(k[0], k[1]);
-        *reinterpret_cast<uint32_t*>(a.kv_v + row) = pack_h2(v[0], v[1]);
+        *reinterpret_cast<uint32_t*>(kv_k + row) = pack_h2(k[0], k[1]);
+        *reinterpret_cast<uint32_t*>(kv_v + row) = pack_h2(v[0], v[1]);
     }
 }
 
@@ -543,11 +547,16 @@ __global__ void __launch_bounds__(256, STAGE ? 1 : 2) glm_attn_mma_v5_kernel(Att
     const uint32_t grp = lane >> 2;
     const uint32_t tig = lane & 3u;
     const uint32_t group = a.n_heads / a.n_kv_heads;
+    const uint32_t slot = a.batch != nullptr ? loopy_ld_act(&a.batch->slot[tg]) : loopy_ld_act(&a.st->slot0);
+    const __half* const kv_k = a.kv_k + static_cast<uint64_t>(slot) * a.kv_slot_stride;
+    const __half* const kv_v = a.kv_v + static_cast<uint64_t>(slot) * a.kv_slot_stride;
     const uint32_t pos0 = loopy_ld_act(&a.st->pos0);
     const bool tree = !APPEND && a.tree != nullptr;
     const uint32_t dep = tree ? loopy_ld_act(&a.tree->depth[tg]) : 0u;
 
-    const uint32_t p = tree ? (pos0 + dep) : (pos0 + tg);
+    const uint32_t p = a.batch != nullptr
+        ? loopy_ld_act(&a.batch->pos[tg])
+        : (tree ? (pos0 + dep) : (pos0 + tg));
     const uint32_t kmin = (a.window != 0u && p + 1u > a.window) ? (p + 1u - a.window) : 0u;
     const uint32_t t_first = kmin / 16u;
     const uint32_t n_tiles = p / 16u - t_first + 1u;
@@ -623,14 +632,14 @@ __global__ void __launch_bounds__(256, STAGE ? 1 : 2) glm_attn_mma_v5_kernel(Att
             const uint32_t col8 = (i - lk * kRowVec) * 8u;
             *reinterpret_cast<uint4*>(sk + lk * hd + col8) = lk < n_old
                 ? loopy_ld_act(reinterpret_cast<const uint4*>(
-                    a.kv_k + (static_cast<uint64_t>(tile_sm * 16u + lk) * a.n_kv_heads + c) * hd + col8))
+                    kv_k + (static_cast<uint64_t>(tile_sm * 16u + lk) * a.n_kv_heads + c) * hd + col8))
                 : make_uint4(0u, 0u, 0u, 0u);
         }
         const uint32_t tile0_vec = 16u * kRowVec;
         for (uint32_t i = threadIdx.x; i < sm_vec; i += 256u) {
             if (i < tile0_vec && n_old > 0u) {
                 const uint4 raw = loopy_ld_act(reinterpret_cast<const uint4*>(
-                    a.kv_v + (static_cast<uint64_t>(tile_sm) * a.n_kv_heads + c) * hd * 16u + i * 8u));
+                    kv_v + (static_cast<uint64_t>(tile_sm) * a.n_kv_heads + c) * hd * 16u + i * 8u));
                 const uint32_t s0 = (i & 1u) * 8u;
                 const uint32_t m0 = (frag16_inv(s0 + 0u) < n_old ? 0x0000FFFFu : 0u)
                                   | (frag16_inv(s0 + 1u) < n_old ? 0xFFFF0000u : 0u);
@@ -726,8 +735,8 @@ __global__ void __launch_bounds__(256, STAGE ? 1 : 2) glm_attn_mma_v5_kernel(Att
         // 1. Branch-free committed KV cache loop (98%+ of tiles) with pointer stepping.
         const uint32_t fast_end = min(run1, tile_sm);
         if (run0 < fast_end) {
-            const __half* k_ptr = a.kv_k + (static_cast<uint64_t>(run0 * 16u + grp) * a.n_kv_heads + c) * hd + tig * 4u;
-            const __half* v_ptr = a.kv_v + (static_cast<uint64_t>(run0) * a.n_kv_heads + c) * hd * 16u + grp * 16u + tig * 4u;
+            const __half* k_ptr = kv_k + (static_cast<uint64_t>(run0 * 16u + grp) * a.n_kv_heads + c) * hd + tig * 4u;
+            const __half* v_ptr = kv_v + (static_cast<uint64_t>(run0) * a.n_kv_heads + c) * hd * 16u + grp * 16u + tig * 4u;
             if constexpr (STAGE) {
                 // Pointer-stepped half-V + full-K pipeline with strict phase barriers:
                 // peak ~160 regs << 255 -> STACK == 0 with 100% K & V latency hiding!
@@ -821,7 +830,7 @@ __global__ void __launch_bounds__(256, STAGE ? 1 : 2) glm_attn_mma_v5_kernel(Att
                                 a.node_k + (static_cast<uint64_t>(node) * a.n_kv_heads + c) * hd + tig * 4u + st * 16u));
                         }
                         return loopy_ld_act(reinterpret_cast<const u64*>(
-                            a.kv_k + (static_cast<uint64_t>(pos) * a.n_kv_heads + c) * hd + tig * 4u + st * 16u));
+                            kv_k + (static_cast<uint64_t>(pos) * a.n_kv_heads + c) * hd + tig * 4u + st * 16u));
                     };
                     const auto get_v = [&](uint32_t oc) -> u64 {
                         u64 word = 0ull;
@@ -833,7 +842,7 @@ __global__ void __launch_bounds__(256, STAGE ? 1 : 2) glm_attn_mma_v5_kernel(Att
                             if (pos > p) continue;
                             const __half* src;
                             if (pos < pos0) {
-                                src = a.kv_v + ((static_cast<uint64_t>(tile) * a.n_kv_heads + c) * hd + e) * 16u + slot;
+                                src = kv_v + ((static_cast<uint64_t>(tile) * a.n_kv_heads + c) * hd + e) * 16u + slot;
                             } else {
                                 const uint32_t node = loopy_ld_act(&a.tree->anc[tg][pos - pos0]);
                                 src = a.node_v + (static_cast<uint64_t>(node) * a.n_kv_heads + c) * hd + e;

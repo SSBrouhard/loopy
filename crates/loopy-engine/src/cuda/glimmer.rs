@@ -15,7 +15,7 @@ use loopy_cuda::glimmer::{
     GLM_DFL_F32_ATTN_NORM, GLM_DFL_F32_ENC_NORM, GLM_DFL_F32_FFN_CONV_BASE, GLM_DFL_F32_FFN_NORM, GLM_DFL_F32_K_NORM,
     GLM_DFL_F32_OUT_NORM, GLM_DFL_F32_Q_NORM, GLM_DFL_MAT_DOWN, GLM_DFL_MAT_FC, GLM_DFL_MAT_GU, GLM_DFL_MAT_KV_ALL,
     GLM_DFL_MAT_O, GLM_DFL_MAT_QKV, GLM_FLAG_GRAPH, GLM_FLAG_PDL, GLM_MAT_DOWN, GLM_MAT_GU, GLM_MAT_HEAD, GLM_MAT_O,
-    GLM_MAT_QKVG, GLM_MAX_BLOCK, GLM_MAX_TAPS, GLM_MAX_TOK, GLM_MAX_TOPK, GLM_MAX_TREE, GLM_TREE_DEPTH,
+    GLM_MAT_QKVG, GLM_MAX_BATCH, GLM_MAX_BLOCK, GLM_MAX_TAPS, GLM_MAX_TOK, GLM_MAX_TOPK, GLM_MAX_TREE, GLM_TREE_DEPTH,
     GLM_VEC_ATTN_NORM,
     GLM_VEC_FFN_NORM, GLM_VEC_K_NORM, GLM_VEC_OUT_NORM, GLM_VEC_POST_ATTN, GLM_VEC_POST_FFN, GLM_VEC_Q_NORM,
 };
@@ -161,6 +161,50 @@ impl GlimmerRunStats {
     pub fn decode_tok_per_sec(&self) -> f64 {
         if self.decode_secs > 0.0 && self.generated > 1 {
             (self.generated - 1) as f64 / self.decode_secs
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Timing and output tokens of a multi-user batched Muse Glimmer run.
+#[derive(Clone, Debug, Default)]
+pub struct GlimmerBatchRunStats {
+    pub batch_size: usize,
+    pub prompt_tokens: usize,
+    pub generated_tokens: usize,
+    pub prefill_secs: f64,
+    pub decode_secs: f64,
+    pub wall_secs: f64,
+    pub decode_steps: usize,
+    pub streams: Vec<Vec<u32>>,
+}
+
+impl GlimmerBatchRunStats {
+    /// Aggregate decode throughput across all concurrent streams (tokens generated during
+    /// batched decode steps divided by decode wall time).
+    pub fn agg_decode_tok_per_sec(&self) -> f64 {
+        let decode_toks = self.generated_tokens.saturating_sub(self.batch_size);
+        if self.decode_secs > 0.0 && decode_toks > 0 {
+            decode_toks as f64 / self.decode_secs
+        } else {
+            0.0
+        }
+    }
+
+    /// Aggregate end-to-end throughput (all generated tokens over prefill + decode wall time).
+    pub fn agg_e2e_tok_per_sec(&self) -> f64 {
+        if self.wall_secs > 0.0 && self.generated_tokens > 0 {
+            self.generated_tokens as f64 / self.wall_secs
+        } else {
+            0.0
+        }
+    }
+
+    /// Mean per-stream decode throughput across the batch.
+    pub fn per_stream_decode_tok_per_sec(&self) -> f64 {
+        if self.batch_size > 0 {
+            self.agg_decode_tok_per_sec() / self.batch_size as f64
         } else {
             0.0
         }
@@ -2379,6 +2423,16 @@ impl CudaGlimmerEngine {
     /// Repacks and uploads the target. `tap_layers` lists the layers whose input a drafter
     /// reads; [`Self::load_with_drafter`] fills it in.
     pub fn load(gguf: &GgufFile, opts: GlimmerCudaOptions, tap_layers: &[usize]) -> Result<Self> {
+        Self::load_inner(gguf, opts, tap_layers, 1)
+    }
+
+    /// Repacks and uploads the target with `max_batch` independent KV cache slots (1..=`GLM_MAX_BATCH`)
+    /// for concurrent multi-user serving and batched benchmarking.
+    pub fn load_batch(gguf: &GgufFile, opts: GlimmerCudaOptions, max_batch: usize) -> Result<Self> {
+        Self::load_inner(gguf, opts, &[], max_batch)
+    }
+
+    fn load_inner(gguf: &GgufFile, opts: GlimmerCudaOptions, tap_layers: &[usize], max_batch: usize) -> Result<Self> {
         let config = GlimmerConfig::from_gguf(gguf)?;
         let (d, ff, hd) = (config.hidden_size, config.ff_dim, config.head_dim);
         let (q_dim, kv_dim) = (config.q_dim(), config.kv_dim());
@@ -2386,6 +2440,11 @@ impl CudaGlimmerEngine {
             return Err(EngineError::Unsupported(format!(
                 "rope dimension count {} differs from the head dim {hd}",
                 config.rope_dim
+            )));
+        }
+        if max_batch == 0 || max_batch > GLM_MAX_BATCH {
+            return Err(EngineError::InvalidConfig(format!(
+                "max_batch {max_batch} must be in 1..={GLM_MAX_BATCH}"
             )));
         }
         if opts.max_tok == 0 || opts.max_tok > GLM_MAX_TOK {
@@ -2418,7 +2477,7 @@ impl CudaGlimmerEngine {
         for (i, &l) in tap_layers.iter().enumerate() {
             desc.tap_layers[i] = l as u32;
         }
-        let mut ctx = GlmContext::new(&desc, &config.layer_is_swa)?;
+        let mut ctx = GlmContext::new_batch(&desc, &config.layer_is_swa, max_batch)?;
 
         let embd = q4k_matrix(gguf, "token_embd.weight", d, config.vocab_size)?;
         let rows = pack_g256_embedding(embd, config.vocab_size, d)
@@ -2837,6 +2896,156 @@ impl CudaGlimmerEngine {
         let result = self.greedy_inner(prompt, count, stop, |_| true, false);
         self.reset()?;
         result
+    }
+
+    /// Number of independent KV cache slots in this engine (`1` for single-stream).
+    pub fn max_batch(&self) -> usize {
+        self.ctx.max_batch()
+    }
+
+    /// Current committed KV cache length for slot `slot`.
+    pub fn seq_len_slot(&self, slot: usize) -> Result<usize> {
+        Ok(self.ctx.seq_len_slot(slot)? as usize)
+    }
+
+    /// Reset a single KV cache slot back to position 0.
+    pub fn reset_slot(&mut self, slot: usize) -> Result<()> {
+        self.ctx.truncate_slot(slot, 0)?;
+        if slot == 0 {
+            self.tokens.clear();
+            self.tree_tokens.clear();
+            if let Some(d) = &mut self.drafter {
+                d.dfl.truncate(0)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reset every KV cache slot back to position 0.
+    pub fn reset_all_slots(&mut self) -> Result<()> {
+        for slot in 0..self.ctx.max_batch() {
+            self.ctx.truncate_slot(slot, 0)?;
+        }
+        self.tokens.clear();
+        self.tree_tokens.clear();
+        if let Some(d) = &mut self.drafter {
+            d.dfl.truncate(0)?;
+        }
+        Ok(())
+    }
+
+    /// Prefill `prompt` into KV slot `slot` (starting from its current length, usually 0) and
+    /// return the greedy first generated token.
+    pub fn prefill_slot(&mut self, slot: usize, prompt: &[u32]) -> Result<u32> {
+        if prompt.is_empty() {
+            return Err(EngineError::InvalidConfig("prefill_slot requires at least one token".into()));
+        }
+        let cur = self.ctx.seq_len_slot(slot)? as usize;
+        if cur + prompt.len() > self.opts.ctx_len {
+            return Err(EngineError::InvalidConfig(format!(
+                "slot {slot}: prompt ({} tokens at pos {cur}) exceeds ctx_len {}",
+                prompt.len(),
+                self.opts.ctx_len
+            )));
+        }
+        let mut last_tok = 0u32;
+        let max_tok = self.opts.max_tok;
+        let mut off = 0usize;
+        while off < prompt.len() {
+            let end = (off + max_tok).min(prompt.len());
+            let head = if end == prompt.len() { GlmHead::Last } else { GlmHead::None };
+            self.ctx.forward_slot(slot, &prompt[off..end], head, &mut self.out_tok, &mut self.out_val)?;
+            if end == prompt.len() {
+                last_tok = self.out_tok[0];
+            }
+            off = end;
+        }
+        Ok(last_tok)
+    }
+
+    /// Run one greedy batched decode step across all `(slot, token)` pairs in `active`.
+    /// Returns `(slot, next_token)` in the same order.
+    pub fn step_batch(&mut self, active: &[(usize, u32)]) -> Result<Vec<(usize, u32)>> {
+        if active.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut slots = [0u32; GLM_MAX_BATCH];
+        let mut toks = [0u32; GLM_MAX_BATCH];
+        let n = active.len();
+        if n > self.ctx.max_batch() || n > GLM_MAX_BATCH {
+            return Err(EngineError::InvalidConfig(format!(
+                "step_batch size {n} exceeds max_batch {}",
+                self.ctx.max_batch()
+            )));
+        }
+        for (i, &(slot, tok)) in active.iter().enumerate() {
+            slots[i] = slot as u32;
+            toks[i] = tok;
+        }
+        self.ctx.forward_batch(&slots[..n], &toks[..n], &mut self.out_tok[..n], &mut self.out_val[..n])?;
+        Ok(active.iter().enumerate().map(|(i, &(slot, _))| (slot, self.out_tok[i])).collect())
+    }
+
+    /// Prefill `prompts` into slots `0..prompts.len()` and decode all active streams concurrently
+    /// with greedy selection until each hits `max_tokens[i]` or a stop token.
+    pub fn generate_batch_greedy(
+        &mut self,
+        prompts: &[&[u32]],
+        max_tokens: &[usize],
+        stop_ids: &[u32],
+    ) -> Result<GlimmerBatchRunStats> {
+        let b = prompts.len();
+        if b == 0 || b > self.ctx.max_batch() || max_tokens.len() != b {
+            return Err(EngineError::InvalidConfig(format!(
+                "generate_batch_greedy invalid batch size {b} (max_batch {}, max_tokens len {})",
+                self.ctx.max_batch(),
+                max_tokens.len()
+            )));
+        }
+        self.reset_all_slots()?;
+        let t_wall = Instant::now();
+        let t_pf = Instant::now();
+        let mut streams: Vec<Vec<u32>> = max_tokens.iter().map(|&m| Vec::with_capacity(m)).collect();
+        let mut active: Vec<(usize, u32)> = Vec::with_capacity(b);
+        let mut prompt_tokens = 0usize;
+        for (slot, &prompt) in prompts.iter().enumerate() {
+            prompt_tokens += prompt.len();
+            let first = self.prefill_slot(slot, prompt)?;
+            if max_tokens[slot] > 0 {
+                streams[slot].push(first);
+                if streams[slot].len() < max_tokens[slot] && !stop_ids.contains(&first) {
+                    active.push((slot, first));
+                }
+            }
+        }
+        let prefill_secs = t_pf.elapsed().as_secs_f64();
+
+        let t_dec = Instant::now();
+        let mut decode_steps = 0usize;
+        while !active.is_empty() {
+            let next_pairs = self.step_batch(&active)?;
+            decode_steps += 1;
+            active.clear();
+            for (slot, tok) in next_pairs {
+                streams[slot].push(tok);
+                if streams[slot].len() < max_tokens[slot] && !stop_ids.contains(&tok) {
+                    active.push((slot, tok));
+                }
+            }
+        }
+        let decode_secs = t_dec.elapsed().as_secs_f64();
+        let wall_secs = t_wall.elapsed().as_secs_f64();
+        let generated_tokens = streams.iter().map(Vec::len).sum();
+        Ok(GlimmerBatchRunStats {
+            batch_size: b,
+            prompt_tokens,
+            generated_tokens,
+            prefill_secs,
+            decode_secs,
+            wall_secs,
+            decode_steps,
+            streams,
+        })
     }
 
     /// Reuse the live committed prefix or a previously saved prompt branch.
