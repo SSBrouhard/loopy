@@ -606,34 +606,29 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                 }
             }
             ModelArch::Glimmer => {
-                #[cfg(target_os = "macos")]
-                anyhow::bail!("Muse Glimmer serving requires CUDA");
-                #[cfg(not(target_os = "macos"))]
-                {
-                    let parallel = args.parallel.unwrap_or(1).clamp(1, 64);
-                    if parallel > 1 {
-                        let rt = crate::glimmer::cuda::load_batch(
-                            &model_path, Some(args.ctx_size), parallel,
-                        )?;
-                        let tokenizer = Arc::new(rt.tokenizer);
-                        let tx = engine_pool::spawn_glimmer_batch_worker(
-                            rt.engine, Arc::clone(&tokenizer), rt.stop_ids, Arc::clone(&metrics),
-                        );
-                        (tokenizer, ServeBackend::Glimmer { tx }, parallel, "off".to_string())
-                    } else {
-                        let (spec, draft_len) = crate::glimmer::resolve_glimmer_spec(
-                            args.spec, args.draft_len, args.assistant.is_some(),
-                        )?;
-                        let rt = crate::glimmer::cuda::load(
-                            &model_path, args.assistant.as_deref().filter(|_| spec), Some(args.ctx_size),
-                        )?;
-                        let tokenizer = Arc::new(rt.tokenizer);
-                        let tx = engine_pool::spawn_glimmer_worker(
-                            rt.engine, Arc::clone(&tokenizer), rt.stop_ids, draft_len, Arc::clone(&metrics),
-                        );
-                        let label = if spec { "dflash2" } else { "off" };
-                        (tokenizer, ServeBackend::Glimmer { tx }, 1, label.to_string())
-                    }
+                let parallel = args.parallel.unwrap_or(1).clamp(1, 64);
+                if parallel > 1 {
+                    let rt = crate::glimmer::backend::load_batch(
+                        &model_path, Some(args.ctx_size), parallel,
+                    )?;
+                    let tokenizer = Arc::new(rt.tokenizer);
+                    let tx = engine_pool::spawn_glimmer_batch_worker(
+                        rt.engine, Arc::clone(&tokenizer), rt.stop_ids, Arc::clone(&metrics),
+                    );
+                    (tokenizer, ServeBackend::Glimmer { tx }, parallel, "off".to_string())
+                } else {
+                    let (spec, draft_len) = crate::glimmer::resolve_glimmer_spec(
+                        args.spec, args.draft_len, args.assistant.is_some(),
+                    )?;
+                    let rt = crate::glimmer::backend::load(
+                        &model_path, args.assistant.as_deref().filter(|_| spec), Some(args.ctx_size),
+                    )?;
+                    let tokenizer = Arc::new(rt.tokenizer);
+                    let tx = engine_pool::spawn_glimmer_worker(
+                        rt.engine, Arc::clone(&tokenizer), rt.stop_ids, draft_len, Arc::clone(&metrics),
+                    );
+                    let label = if spec { "dflash2" } else { "off" };
+                    (tokenizer, ServeBackend::Glimmer { tx }, 1, label.to_string())
                 }
             }
             ModelArch::Gemma4 => {

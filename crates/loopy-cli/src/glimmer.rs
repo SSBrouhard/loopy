@@ -11,15 +11,14 @@ use loopy_gguf::{glimmer_reasoning_strength, GLIMMER_DEFAULT_REASONING_STRENGTH}
 
 use crate::SpecArg;
 
-/// Drafts per verify step when `--draft-len` is not given: a full DFlash-2 block.
+/// Drafts per verify step when `--draft-len` is not given: 15 on CUDA (full DFlash-2 block),
+/// 7 on Apple Silicon Metal (fits inside one 8-token `simdgroup_matrix` tile).
+#[cfg(not(target_os = "macos"))]
 pub const DEFAULT_GLIMMER_DRAFT_LEN: usize = 15;
-/// Largest `--draft-len`: the block of 16 holds the anchor and 15 drafts.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
-pub const MAX_GLIMMER_DRAFT_LEN: usize = 15;
-
 #[cfg(target_os = "macos")]
-pub const GLIMMER_CUDA_ONLY_MSG: &str =
-    "Muse Glimmer runs on the CUDA engine only; on macOS use loopy inspect or the CPU reference tests";
+pub const DEFAULT_GLIMMER_DRAFT_LEN: usize = 7;
+/// Largest `--draft-len`: the block of 16 holds the anchor and 15 drafts.
+pub const MAX_GLIMMER_DRAFT_LEN: usize = 15;
 
 /// The drafter to load: `--assistant`, else `dflash-<model file>` beside the model.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
@@ -87,29 +86,20 @@ fn civil_date(days: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-#[cfg(not(target_os = "macos"))]
-pub use cuda::{execute_bench, execute_run};
+pub use backend::{execute_bench, execute_run};
 
-#[cfg(target_os = "macos")]
-pub fn execute_run(_args: crate::run::RunArgs, _model: &Path, _raw_prompt: Option<String>) -> anyhow::Result<()> {
-    anyhow::bail!(GLIMMER_CUDA_ONLY_MSG)
-}
-
-#[cfg(target_os = "macos")]
-pub fn execute_bench(_args: crate::bench::BenchArgs, _entries: Option<&[crate::bench::PromptEntry]>) -> anyhow::Result<()> {
-    anyhow::bail!(GLIMMER_CUDA_ONLY_MSG)
-}
-
-#[cfg(not(target_os = "macos"))]
-pub(crate) mod cuda {
+pub(crate) mod backend {
     use std::collections::BTreeMap;
     use std::io::{self, BufRead, Write};
     use std::path::Path;
     use std::time::Instant;
 
     use loopy_core::{GlimmerConfig, ModelArch};
-    use loopy_cuda::glimmer::GLM_MAX_BATCH;
-    use loopy_engine::{CudaGlimmerEngine, GlimmerCudaOptions, GlimmerRunStats};
+    use loopy_engine::{GlimmerRunStats, GLM_MAX_BATCH};
+    #[cfg(not(target_os = "macos"))]
+    use loopy_engine::{CudaGlimmerEngine as GlimmerEngine, GlimmerCudaOptions as GlimmerOptions};
+    #[cfg(target_os = "macos")]
+    use loopy_engine::{Device, GlimmerMetalOptions as GlimmerOptions, MetalGlimmerEngine as GlimmerEngine};
     use loopy_gguf::{format_glimmer_chat_with, ChatFormatOptions, ChatMessage, GgufFile, Tokenizer};
     use serde::Serialize;
 
@@ -118,10 +108,13 @@ pub(crate) mod cuda {
     use crate::run::{RunArgs, TokenDump};
     use crate::sys::peak_rss_bytes;
 
+    #[cfg(not(target_os = "macos"))]
     const DEFAULT_CTX: usize = 8192;
+    #[cfg(target_os = "macos")]
+    const DEFAULT_CTX: usize = 4096;
 
     pub(crate) struct Loaded {
-        pub(crate) engine: CudaGlimmerEngine,
+        pub(crate) engine: GlimmerEngine,
         pub(crate) tokenizer: Tokenizer,
         pub(crate) stop_ids: Vec<u32>,
         drafter: Option<String>,
@@ -144,7 +137,7 @@ pub(crate) mod cuda {
 
     pub(crate) fn load(model: &Path, drafter: Option<&Path>, ctx_size: Option<usize>) -> anyhow::Result<Loaded> {
         let t0 = Instant::now();
-        let gguf = GgufFile::open(model)?;
+        let gguf = std::sync::Arc::new(GgufFile::open(model)?);
         let tokenizer = Tokenizer::from_gguf(&gguf)?;
         let ctx = ctx_size
             .or_else(|| {
@@ -153,14 +146,27 @@ pub(crate) mod cuda {
                     .and_then(|v| v.trim().parse().ok())
             })
             .unwrap_or(DEFAULT_CTX);
-        let opts = GlimmerCudaOptions::from_env(ctx);
+        let opts = GlimmerOptions::from_env(ctx);
+        #[cfg(not(target_os = "macos"))]
         let engine = match drafter {
             Some(p) => {
                 anyhow::ensure!(p.exists(), "DFlash-2 drafter GGUF not found: {}", p.display());
                 let dg = GgufFile::open(p)?;
-                CudaGlimmerEngine::load_with_drafter(&gguf, &dg, opts)?
+                GlimmerEngine::load_with_drafter(&gguf, &dg, opts)?
             }
-            None => CudaGlimmerEngine::load(&gguf, opts, &[])?,
+            None => GlimmerEngine::load(&gguf, opts, &[])?,
+        };
+        #[cfg(target_os = "macos")]
+        let engine = {
+            let dev = Device::system_default()?;
+            match drafter {
+                Some(p) => {
+                    anyhow::ensure!(p.exists(), "DFlash-2 drafter GGUF not found: {}", p.display());
+                    let dg = std::sync::Arc::new(GgufFile::open(p)?);
+                    GlimmerEngine::load_with_drafter(dev, gguf, dg, opts)?
+                }
+                None => GlimmerEngine::load(dev, gguf, opts, &[])?,
+            }
         };
         let stop_ids = stop_ids(engine.config(), &tokenizer);
         let load_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -187,7 +193,7 @@ pub(crate) mod cuda {
 
     pub(crate) fn load_batch(model: &Path, ctx_size: Option<usize>, max_batch: usize) -> anyhow::Result<Loaded> {
         let t0 = Instant::now();
-        let gguf = GgufFile::open(model)?;
+        let gguf = std::sync::Arc::new(GgufFile::open(model)?);
         let tokenizer = Tokenizer::from_gguf(&gguf)?;
         let ctx = ctx_size
             .or_else(|| {
@@ -196,8 +202,11 @@ pub(crate) mod cuda {
                     .and_then(|v| v.trim().parse().ok())
             })
             .unwrap_or(DEFAULT_CTX);
-        let opts = GlimmerCudaOptions::from_env(ctx);
-        let engine = CudaGlimmerEngine::load_batch(&gguf, opts, max_batch)?;
+        let opts = GlimmerOptions::from_env(ctx);
+        #[cfg(not(target_os = "macos"))]
+        let engine = GlimmerEngine::load_batch(&gguf, opts, max_batch)?;
+        #[cfg(target_os = "macos")]
+        let engine = GlimmerEngine::load_batch(Device::system_default()?, gguf, opts, max_batch)?;
         let stop_ids = stop_ids(engine.config(), &tokenizer);
         let load_ms = t0.elapsed().as_secs_f64() * 1e3;
         eprintln!(
@@ -226,7 +235,7 @@ pub(crate) mod cuda {
         )
     }
 
-    fn check_fits(engine: &CudaGlimmerEngine, prompt: usize, max_new: usize) -> anyhow::Result<()> {
+    fn check_fits(engine: &GlimmerEngine, prompt: usize, max_new: usize) -> anyhow::Result<()> {
         // A verify pass may run a full block past the last kept token.
         let need = prompt + max_new + 16;
         anyhow::ensure!(
@@ -237,7 +246,7 @@ pub(crate) mod cuda {
         Ok(())
     }
 
-    pub(crate) fn start_prompt(engine: &mut CudaGlimmerEngine, prompt: &[u32]) -> anyhow::Result<usize> {
+    pub(crate) fn start_prompt(engine: &mut GlimmerEngine, prompt: &[u32]) -> anyhow::Result<usize> {
         if std::env::var("LOOPY_GLIMMER_PREFIX_CACHE").as_deref() == Ok("1") {
             for var in ["LOOPY_GLIMMER_PF_ATTN", "LOOPY_GLIMMER_PF_FP4", "LOOPY_GLIMMER_DYNAMIC_SPLIT"] {
                 anyhow::ensure!(std::env::var(var).as_deref().unwrap_or("0") == "0",
@@ -251,7 +260,7 @@ pub(crate) mod cuda {
     }
 
     fn generate(
-        engine: &mut CudaGlimmerEngine,
+        engine: &mut GlimmerEngine,
         stop: &[u32],
         prompt: &[u32],
         max_new: usize,
@@ -843,7 +852,7 @@ pub(crate) mod cuda {
         }
 
         let out = GlimmerBenchOutput {
-            engine: "loopy-cuda",
+            engine: if cfg!(target_os = "macos") { "loopy-metal" } else { "loopy-cuda" },
             model: args.model.display().to_string(),
             drafter: drafter_name,
             activations: act_name,
@@ -918,7 +927,7 @@ mod tests {
     fn spec_resolution() {
         assert_eq!(resolve_glimmer_spec(SpecArg::Off, Some(8), true).unwrap(), (false, 0));
         assert_eq!(resolve_glimmer_spec(SpecArg::Auto, None, false).unwrap(), (false, 0));
-        assert_eq!(resolve_glimmer_spec(SpecArg::Auto, None, true).unwrap(), (true, 15));
+        assert_eq!(resolve_glimmer_spec(SpecArg::Auto, None, true).unwrap(), (true, DEFAULT_GLIMMER_DRAFT_LEN));
         assert_eq!(resolve_glimmer_spec(SpecArg::Mtp, Some(40), true).unwrap(), (true, 15));
         assert_eq!(resolve_glimmer_spec(SpecArg::Mtp, Some(0), true).unwrap(), (true, 1));
         assert!(resolve_glimmer_spec(SpecArg::Mtp, None, false).is_err());

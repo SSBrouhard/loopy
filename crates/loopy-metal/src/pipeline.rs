@@ -138,6 +138,10 @@ pub enum ShaderSuite {
     Inkling2Ops,
     /// Inkling 2 DSpark speculative drafter kernels: `shaders/inkling2_dspark.metal`, `src/inkling2_dspark.rs`.
     Inkling2DSpark,
+    /// Muse Glimmer 1.5 target non-weight kernels: `shaders/glimmer_ops.metal`, `src/glimmer_ops.rs`.
+    GlimmerOps,
+    /// Muse Glimmer 1.5 DFlash-2 drafter kernels: `shaders/glimmer_dflash2.metal`, `src/glimmer_dflash2.rs`.
+    GlimmerDFlash2,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -209,8 +213,10 @@ static SRC_QWEN4_OPS: &str = include_str!("../shaders/qwen4_ops.metal");
 static SRC_INKLING2_QUANT: &str = include_str!("../shaders/inkling2_quant.metal");
 static SRC_INKLING2_OPS: &str = include_str!("../shaders/inkling2_ops.metal");
 static SRC_INKLING2_DSPARK: &str = include_str!("../shaders/inkling2_dspark.metal");
+static SRC_GLIMMER_OPS: &str = include_str!("../shaders/glimmer_ops.metal");
+static SRC_GLIMMER_DFLASH2: &str = include_str!("../shaders/glimmer_dflash2.metal");
 
-const N_SUITES: usize = 13;
+const N_SUITES: usize = 15;
 
 pub struct PipelineCache {
     device: MetalDevice,
@@ -257,6 +263,8 @@ impl PipelineCache {
             ShaderSuite::Inkling2Quant => 10,
             ShaderSuite::Inkling2Ops => 11,
             ShaderSuite::Inkling2DSpark => 12,
+            ShaderSuite::GlimmerOps => 13,
+            ShaderSuite::GlimmerDFlash2 => 14,
         }
     }
 
@@ -275,6 +283,8 @@ impl PipelineCache {
             ShaderSuite::Inkling2Quant => "inkling2_quant.metal",
             ShaderSuite::Inkling2Ops => "inkling2_ops.metal",
             ShaderSuite::Inkling2DSpark => "inkling2_dspark.metal",
+            ShaderSuite::GlimmerOps => "glimmer_ops.metal",
+            ShaderSuite::GlimmerDFlash2 => "glimmer_dflash2.metal",
         }
     }
 
@@ -300,6 +310,8 @@ impl PipelineCache {
             ShaderSuite::Inkling2Quant => format!("{SRC_COMMON}\n{SRC_INKLING2_QUANT}"),
             ShaderSuite::Inkling2Ops => format!("{SRC_COMMON}\n{SRC_INKLING2_OPS}"),
             ShaderSuite::Inkling2DSpark => format!("{SRC_COMMON}\n{SRC_INKLING2_DSPARK}"),
+            ShaderSuite::GlimmerOps => format!("{SRC_COMMON}\n{SRC_GLIMMER_OPS}"),
+            ShaderSuite::GlimmerDFlash2 => format!("{SRC_COMMON}\n{SRC_GLIMMER_DFLASH2}"),
         }
     }
 

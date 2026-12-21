@@ -212,7 +212,6 @@ pub enum ServeBackend {
     Batch {
         tx: mpsc::Sender<InferenceJob>,
     },
-    #[cfg(not(target_os = "macos"))]
     Glimmer { tx: mpsc::Sender<InferenceJob> },
     #[cfg(not(target_os = "macos"))]
     Qwen4Hybrid {
@@ -285,7 +284,6 @@ pub fn dispatch_job(
             }
             Ok(())
         }
-        #[cfg(not(target_os = "macos"))]
         ServeBackend::Glimmer { tx } => {
             if tx.send(job).is_err() {
                 metrics.queued_requests.fetch_sub(1, Ordering::AcqRel);
@@ -1749,11 +1747,15 @@ fn run_inkling2_batch_drain(
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+type GlimmerServeEngine = loopy_engine::CudaGlimmerEngine;
+#[cfg(target_os = "macos")]
+type GlimmerServeEngine = loopy_engine::MetalGlimmerEngine;
+
 /// A single engine owns the live prefix and its bounded host cache. Request
 /// cancellation is checked on every emitted token, including inside a tree.
-#[cfg(not(target_os = "macos"))]
 pub fn spawn_glimmer_worker(
-    mut engine: loopy_engine::CudaGlimmerEngine,
+    mut engine: GlimmerServeEngine,
     tokenizer: Arc<Tokenizer>,
     stop_ids: Vec<u32>,
     draft_len: usize,
@@ -1777,7 +1779,7 @@ pub fn spawn_glimmer_worker(
                 matched = hit;
                 (delta.is_empty() || job.tx.send(StreamEvent::Delta(delta)).is_ok()) && matched.is_none()
             };
-            let result = crate::glimmer::cuda::start_prompt(&mut engine, &job.prompt_tokens).and_then(|cached| {
+            let result = crate::glimmer::backend::start_prompt(&mut engine, &job.prompt_tokens).and_then(|cached| {
                 if cached > 0 && std::env::var("LOOPY_GLIMMER_CACHE_TRACE").as_deref() == Ok("1") {
                     eprintln!("[glimmer] reused {cached} tokens");
                 }
@@ -1842,9 +1844,8 @@ pub fn spawn_glimmer_worker(
 /// Admits new requests into free KV slots, prefills each arrival via `prefill_slot`,
 /// steps all active slots together in one CUDA-graph `step_batch` pass, and frees
 /// finished or cancelled slots immediately.
-#[cfg(not(target_os = "macos"))]
 pub fn spawn_glimmer_batch_worker(
-    mut engine: loopy_engine::CudaGlimmerEngine,
+    mut engine: GlimmerServeEngine,
     tokenizer: Arc<Tokenizer>,
     stop_ids: Vec<u32>,
     metrics: Arc<ServerMetrics>,
@@ -1872,7 +1873,7 @@ pub fn spawn_glimmer_batch_worker(
             mut s: ActiveSlot<'_>,
             reason: StopReason,
             matched: Option<String>,
-            engine: &mut loopy_engine::CudaGlimmerEngine,
+            engine: &mut GlimmerServeEngine,
             free_slots: &mut Vec<usize>,
             metrics: &Arc<ServerMetrics>,
         ) {
@@ -1911,7 +1912,7 @@ pub fn spawn_glimmer_batch_worker(
 
         fn admit<'a>(
             job: InferenceJob,
-            engine: &mut loopy_engine::CudaGlimmerEngine,
+            engine: &mut GlimmerServeEngine,
             free_slots: &mut Vec<usize>,
             active: &mut Vec<ActiveSlot<'a>>,
             tokenizer: &'a Tokenizer,

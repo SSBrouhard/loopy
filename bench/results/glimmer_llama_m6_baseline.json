@@ -1,0 +1,47 @@
+{
+  "engine": "llama.cpp",
+  "llama_version": "version: 1.1.1-dev (build 13041, commit 56354d960)",
+  "model": "/Users/admin/.cache/loopy/models/Muse-Glimmer-1.5-30B-UD-IQ2_XS.gguf",
+  "drafter": "/Users/admin/.cache/loopy/models/dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf",
+  "draft_len": 15,
+  "reps": 1,
+  "synthetic": {
+    "pp128": {
+      "n_prompt": 128,
+      "n_gen": 0,
+      "wall_ms": 7411.365708,
+      "tok_per_sec": 17.270771,
+      "samples_tok_s": [
+        17.2708
+      ]
+    },
+    "pp512": {
+      "n_prompt": 512,
+      "n_gen": 0,
+      "wall_ms": 19180.766833,
+      "tok_per_sec": 26.693406,
+      "samples_tok_s": [
+        26.6934
+      ]
+    },
+    "pp2048": {
+      "n_prompt": 2048,
+      "n_gen": 0,
+      "wall_ms": 79621.309875,
+      "tok_per_sec": 25.721757,
+      "samples_tok_s": [
+        25.7218
+      ]
+    },
+    "tg128": {
+      "n_prompt": 0,
+      "n_gen": 128,
+      "wall_ms": 47622.561334,
+      "tok_per_sec": 2.687802,
+      "samples_tok_s": [
+        2.6878
+      ]
+    }
+  },
+  "modes": {}
+}

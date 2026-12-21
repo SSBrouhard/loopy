@@ -196,6 +196,32 @@ The `code_refactor` answer repeats the prompt's code, and the copy lookup verifi
 
 Result files are [glimmer_loopy_5090_eval.json](bench/results/glimmer_loopy_5090_eval.json), [glimmer_llama_5090_eval.json](bench/results/glimmer_llama_5090_eval.json), [glimmer_loopy_5090_orbital.json](bench/results/glimmer_loopy_5090_orbital.json), [glimmer_llama_5090_orbital.json](bench/results/glimmer_llama_5090_orbital.json), [glimmer_loopy_5090_v2.json](bench/results/glimmer_loopy_5090_v2.json) and [glimmer_llama_5090.json](bench/results/glimmer_llama_5090.json). The evaluation files omit generated text, because the summary prompts quote news articles, and keep token IDs. Build the 120 prompts with `bench/build_glimmer_eval_prompts.py`, run `loopy bench --prompts-json <file> --json` and `bench/bench_glimmer_llama.py`, and render the chart with `scripts/render_glimmer_card.py`.
 
+### Muse Glimmer 1.5 30B UD-IQ2_XS on Apple M6 (16 GB, Metal)
+
+![Muse Glimmer 1.5 30B UD-IQ2_XS on Apple M6 Mac mini (16 GB, Metal)](bench/results/loopy_glimmer_m6.png)
+
+On December 20, 2026, we brought native Metal support for Muse Glimmer 1.5 30B (target + DFlash-2 drafter + adaptive trees + SAM lookup + multi-user continuous batching in `loopy run`, `loopy bench --batch`, and `loopy serve --parallel`) to an Apple M6 Mac mini VM (`16 GB` unified memory, `14 GiB` Metal working set). Running `Muse-Glimmer-1.5-30B-UD-IQ2_XS.gguf` (`10.72 GiB`, from `unsloth/Muse-Glimmer-1.5-30B-GGUF`) alongside `dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf` (`1.47 GiB`, from `ggml-org/dflash-Muse-Glimmer-1.5-30B-GGUF`) fits both models and KV caches in **`12.92 GiB`** device memory with zero swap (`11.90 GiB` target-only for `B=1..8` multi-user serving).
+
+| Metric | `loopy` (Metal) | `llama.cpp` (`56354d960`) | Speedup |
+| --- | ---: | ---: | ---: |
+| Synthetic `pp128` prefill | **`80.3 tok/s`** | `17.3 tok/s` | **`4.64x`** |
+| Synthetic `pp512` prefill | **`75.1 tok/s`** | `26.7 tok/s` | **`2.81x`** |
+| Synthetic `pp2048` prefill | **`65.6 tok/s`** | `25.7 tok/s` | **`2.55x`** |
+| Synthetic `tg128` plain decode | **`9.96 tok/s`** | `2.69 tok/s` | **`3.70x`** |
+| DFlash-2 4-prompt mean (`dl=7`, `tree=7`) | **`24.26 tok/s`** (`2.51x` plain) | — | — |
+| `short_qa` (166p / 128g, `3.37 tok/step`) | **`20.46 tok/s`** (`9.78` plain) | `0.78 tok/s` DFlash-2 (`2.66` plain) | **`26.2x`** (`7.7x` vs plain) |
+| `code_refactor` (669p / 128g, `4.13 tok/step`) | **`17.82 tok/s`** (`9.64` plain) | `2.3 tok/s` plain | **`7.7x`** vs plain |
+| `story_gen` (178p / 128g, `3.85 tok/step`) | **`21.40 tok/s`** (`9.77` plain) | — | — |
+| `long_context` (2,870p / 128g, `25.6 tok/step`) | **`37.38 tok/s`** (`9.43` plain) | — | — |
+| Multi-user `B=1` / `B=2` (`ctx=2048`/slot) | `9.78` / `11.40 tok/s` | — | `1/1`, `2/2` exact |
+| Multi-user `B=4` (`ctx=2048`/slot) | **`22.71 tok/s`** (`5.68/user`) | — | `4/4` exact (`22.83` live HTTP) |
+| Multi-user `B=8` (`ctx=2048`/slot) | **`44.93 tok/s`** (`5.62/user`) | — | **`4.60x` `B=1`**, `8/8` exact |
+
+- **Exactness:** DFlash-2 with draft trees and SAM lookup matched plain `loopy` greedy output token-for-token on **4/4** prompts (`512/512` tokens). Batched decode matched `B=1` single-stream greedy output on **15/15** tested slots across `B=1, 2, 4, 8`.
+- **Virtualization caveat:** This VM exposes `Apple Paravirtual device` (`MTLGPUFamilyApple5`). Stock `llama.cpp` disables Metal simdgroup reductions and simdgroup matrix multiplication on `Apple5` virtualized GPUs (which explains its `2.69 tok/s` plain and `0.78 tok/s` DFlash-2 rates), whereas `loopy` executes `simd_sum` and `simdgroup_half8x8 -> simdgroup_float8x8` natively on the M6 GPU.
+- **Implementation notes:** Zero-copy multi-span `mmap` keeps each Metal buffer under the `8 GiB` `maxBufferLength` limit without needing `MTLResidencySet`; all Glimmer target and DFlash-2 ops use pure Metal 2.4 shaders (`glimmer_ops.metal`, `glimmer_dflash2.metal`) reusing `loopy`'s `IQ2_XS` / `Q4_0` / `Q4_K` / `Q6_K` / `Q8_0` / `NVFP4` GEMV and `simdgroup_matrix` MMA kernels. Default Metal draft/tree length is `7` (`n=8` verify pass) to stay at the base M6 compute sweet spot (`+47%` faster than `dl=15`).
+- **Artifacts:** [glimmer_loopy_m6_main.json](bench/results/glimmer_loopy_m6_main.json), [glimmer_loopy_m6_batch.json](bench/results/glimmer_loopy_m6_batch.json), and [glimmer_llama_m6_baseline.json](bench/results/glimmer_llama_m6_baseline.json).
+
 ### Gemma 4
 
 - **Apple M1 Max (26B-A4B Q4_0)** in [bench/results/comparison.md](bench/results/comparison.md), 3 interleaved rounds: `81.07 tok/s` `tg128`, `1.16x`, `84.32 tok/s` `short_qa` decode at `0.55 GB` peak host RSS vs `10.78 GB` for llama.cpp, and prefill at `0.61x` to `0.70x` of llama.cpp. `batch8` aggregate decode is `147.88 tok/s`, `1.58x`, with `24/24` parity. End to end the same batch is slower than llama.cpp, `52.70` against `73.78 tok/s`. The `Q2_K` file in the same report is also slower than llama.cpp, `59.82` against `64.33 tok/s` on `tg128`, `0.93x`.

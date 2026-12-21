@@ -1,4 +1,5 @@
 pub mod error;
+pub mod glimmer_spec;
 pub mod profiler;
 pub mod qwen4_spec_policy;
 pub mod speculative;
@@ -9,6 +10,10 @@ pub mod assistant;
 pub mod batch;
 #[cfg(target_os = "macos")]
 pub mod gemma4;
+#[cfg(target_os = "macos")]
+pub mod glimmer;
+#[cfg(target_os = "macos")]
+pub mod glimmer_weights;
 #[cfg(target_os = "macos")]
 pub mod kv_cache;
 #[cfg(target_os = "macos")]
@@ -50,6 +55,11 @@ pub use batch::{
 #[cfg(target_os = "macos")]
 pub use gemma4::{EngineConfig, ForwardWindowOutput, Gemma4Engine, PrefillOutput, SamplingMode};
 #[cfg(target_os = "macos")]
+pub use glimmer::{GlimmerMetalOptions, HeadMode as GlimmerHeadMode, MetalGlimmerEngine};
+#[cfg(target_os = "macos")]
+pub use glimmer_weights::{DFlash2Weights, GlimmerWeights};
+pub use glimmer_spec::{GlimmerBatchRunStats, GlimmerRunStats, GLM_MAX_BATCH};
+#[cfg(target_os = "macos")]
 pub use inkling2::MetalInkling2Engine;
 #[cfg(target_os = "macos")]
 pub use inkling2_batch::BatchInkling2Engine;
@@ -82,7 +92,7 @@ pub use cuda::{
     BatchInkling2Engine, BatchQwen4Engine, BatchRunStats, BatchStepOutput, BatchStreamOutput,
     BatchedKvCache, CudaDSparkDrafter, CudaGlimmerEngine, CudaInkling2Engine,
     CudaQwen4DFlash2Drafter, CudaQwen4Engine, DSparkCudaOptions, DSparkRunStats, EngineConfig,
-    ForwardWindowOutput, Gemma4Assistant, Gemma4Engine, GlimmerBatchRunStats, GlimmerCudaOptions, GlimmerRunStats,
+    ForwardWindowOutput, Gemma4Assistant, Gemma4Engine, GlimmerCudaOptions,
     Inkling2RepackMode, Inkling2Weights, KvCache, LoadOptions, ModelWeights, PrefillOutput,
     Q4DFlashDebugOut, Q4DFlashOptions, Q4DFlashRunStats, Qwen4Weights, SamplingMode,
     UnifiedMtpStepResult, DEFAULT_MTP_DRAFT_CONF, DEFAULT_MTP_K_MAX, DEFAULT_SWA_SLACK,

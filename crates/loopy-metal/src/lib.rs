@@ -16,6 +16,10 @@ pub mod inkling2_ops;
 pub mod inkling2_quant;
 /// Inkling 2 DSpark speculative drafter kernels.
 pub mod inkling2_dspark;
+/// Muse Glimmer 1.5 target non-weight kernels.
+pub mod glimmer_ops;
+/// Muse Glimmer 1.5 DFlash-2 speculative drafter kernels.
+pub mod glimmer_dflash2;
 
 pub use buffer::{align_down, align_up, mmap_advise, BufferView, MetalBuffer, MmapAdvice, MmapWeightBacking};
 pub use command::{CommandBatch, CommandTiming, PendingCommandBatch, PreparedCommandBatch, ProfileReport, StageStats};
