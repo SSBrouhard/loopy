@@ -2195,22 +2195,25 @@ const fn q4q_ilv4_block_bytes(ggml_type: GgmlType) -> usize {
     }
 }
 
-/// Gemma 4 dense layer matrices (attention and MLP, not the experts or the embedding), with
+/// Dense layer matrices (attention, MLP, and standalone output head), with
 /// whole 4-row groups and 256-column blocks.
 fn q4q_ilv4_eligible(name: &str, ndims: u32, dims: &[u64; 4]) -> bool {
-    const SUFFIXES: [&str; 7] = [
+    const SUFFIXES: [&str; 8] = [
         "attn_q.weight",
         "attn_k.weight",
         "attn_v.weight",
+        "attn_gate.weight",
         "attn_output.weight",
         "ffn_gate.weight",
         "ffn_up.weight",
         "ffn_down.weight",
     ];
-    ndims == 2
+    let is_2d = ndims == 2 || (ndims >= 2 && ndims <= 4 && dims[2] == 1 && dims[3] == 1);
+    is_2d
         && dims[0].is_multiple_of(256)
         && dims[1].is_multiple_of(4)
-        && parse_blk_layer_suffix(name).is_some_and(|(_, suffix)| SUFFIXES.contains(&suffix))
+        && (name == "output.weight"
+            || parse_blk_layer_suffix(name).is_some_and(|(_, suffix)| SUFFIXES.contains(&suffix)))
 }
 
 /// Packs `group_count` 4-row groups of GGUF rows (`src`, `n_blocks` blocks of `block_bytes` each

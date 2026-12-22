@@ -11,12 +11,9 @@ use loopy_gguf::{glimmer_reasoning_strength, GLIMMER_DEFAULT_REASONING_STRENGTH}
 
 use crate::SpecArg;
 
-/// Drafts per verify step when `--draft-len` is not given: 15 on CUDA (full DFlash-2 block),
-/// 7 on Apple Silicon Metal (fits inside one 8-token `simdgroup_matrix` tile).
-#[cfg(not(target_os = "macos"))]
+/// Drafts per verify step when `--draft-len` is not given: 15 (full DFlash-2 block on both CUDA
+/// and Metal `mmh_small_multi` + 2-stage 1-bit head).
 pub const DEFAULT_GLIMMER_DRAFT_LEN: usize = 15;
-#[cfg(target_os = "macos")]
-pub const DEFAULT_GLIMMER_DRAFT_LEN: usize = 7;
 /// Largest `--draft-len`: the block of 16 holds the anchor and 15 drafts.
 pub const MAX_GLIMMER_DRAFT_LEN: usize = 15;
 

@@ -1,0 +1,35 @@
+{
+  "engine": "loopy-metal",
+  "model": "/Users/admin/.cache/loopy/models/Muse-Glimmer-1.5-30B-UD-IQ2_XS.gguf",
+  "drafter": null,
+  "activations": "none",
+  "drafter_activations": null,
+  "draft_len": 0,
+  "reps": 3,
+  "model_load_ms": 1254.432542,
+  "device_bytes": 12498592768,
+  "peak_rss_bytes": 168050688,
+  "synthetic": {},
+  "prompts": [],
+  "batches": {
+    "batch16": {
+      "batch_size": 16,
+      "prompt_tokens": 5231,
+      "generated_tokens": 2048,
+      "prefill_ms": 58445.659292000004,
+      "decode_ms": 27214.898875,
+      "wall_ms": 85660.558209,
+      "decode_steps": 127,
+      "agg_decode_tok_s": 74.66498440185735,
+      "agg_e2e_tok_s": 23.908319567602643,
+      "per_stream_decode_tok_s": 4.666561525116085,
+      "device_bytes": 12498592768,
+      "exact_match_slots": 16,
+      "reps_agg_decode_tok_s": [
+        74.66498440185735,
+        74.66873991458756,
+        74.66477909284245
+      ]
+    }
+  }
+}

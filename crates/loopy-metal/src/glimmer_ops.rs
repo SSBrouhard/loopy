@@ -35,9 +35,9 @@ pub struct GlmPostNormResParams {
     pub x_stride: u32,
     pub y_stride: u32,
     pub eps: f32,
-    pub _pad0: u32,
-    pub _pad1: u32,
-    pub _pad2: u32,
+    pub pre_eps: f32,
+    pub out_stride: u32,
+    pub act_quant: u32,
 }
 
 #[repr(C)]
@@ -154,6 +154,27 @@ impl GlimmerOps {
         want.min(max_keys.max(1))
     }
 
+    pub fn choose_splits_gqa(
+        max_keys: u32,
+        n_tok: u32,
+        n_heads: u32,
+        n_kv_heads: u32,
+        hd: u32,
+        mode: u32,
+    ) -> u32 {
+        if hd == 128 && n_kv_heads > 0 && n_heads == n_kv_heads * 16 {
+            let t_tiles = if mode == 1 { n_tok } else { n_tok.div_ceil(4) };
+            let base_tgs = (n_kv_heads * t_tiles).max(1);
+            if base_tgs >= 24 || max_keys <= 128 {
+                return 1;
+            }
+            let by_keys = max_keys.div_ceil(128);
+            let by_cores = 48u32.div_ceil(base_tgs);
+            return by_keys.min(by_cores).clamp(1, GLM_METAL_MAX_SPLITS);
+        }
+        Self::choose_splits(max_keys, n_tok, n_heads)
+    }
+
     pub fn rms_norm(
         &self,
         cmd: &CommandBatch<'_>,
@@ -203,6 +224,30 @@ impl GlimmerOps {
         cmd.set_view(1, y);
         cmd.set_view(2, w);
         cmd.set_bytes(3, &p);
+        cmd.dispatch_threadgroups([p.n_tok, 1, 1], [256, 1, 1]);
+        Ok(())
+    }
+
+    pub fn post_norm_res_pre_norm(
+        &self,
+        cmd: &CommandBatch<'_>,
+        x: &BufferView,
+        y: &BufferView,
+        post_w: &BufferView,
+        pre_w: &BufferView,
+        out: &BufferView,
+        p: GlmPostNormResParams,
+    ) -> Result<(), MetalError> {
+        let pso = self
+            .cache
+            .get_pipeline(PipelineKey::simple(ShaderSuite::GlimmerOps, "glm_post_norm_res_pre_norm"))?;
+        cmd.set_pipeline(&pso);
+        cmd.set_view(0, x);
+        cmd.set_view(1, y);
+        cmd.set_view(2, post_w);
+        cmd.set_view(3, pre_w);
+        cmd.set_view(4, out);
+        cmd.set_bytes(5, &p);
         cmd.dispatch_threadgroups([p.n_tok, 1, 1], [256, 1, 1]);
         Ok(())
     }
@@ -273,6 +318,39 @@ impl GlimmerOps {
         out: &BufferView,
         p: GlmAttnParams,
     ) -> Result<(), MetalError> {
+        let use_flash = p.hd == 128
+            && p.n_kv_heads > 0
+            && p.n_heads == p.n_kv_heads * 16
+            && std::env::var("LOOPY_GLIMMER_FLASH_ATTN").as_deref() != Ok("0");
+        if use_flash {
+            let pso_f = self.cache.get_pipeline(PipelineKey::simple(ShaderSuite::GlimmerOps, "glm_attn_gqa16_flash"))?;
+            cmd.set_pipeline(&pso_f);
+            cmd.set_view(0, q);
+            cmd.set_view(1, kv_k);
+            cmd.set_view(2, kv_v);
+            cmd.set_view(3, node_k);
+            cmd.set_view(4, node_v);
+            cmd.set_view(5, meta);
+            cmd.set_view(6, partials);
+            cmd.set_view(7, gate);
+            cmd.set_view(8, out);
+            cmd.set_bytes(9, &p);
+            let ty = if p.mode == 1 { p.n_tok } else { p.n_tok.div_ceil(4) };
+            cmd.dispatch_threadgroups([p.n_kv_heads, ty, p.n_splits], [128, 1, 1]);
+            if p.n_splits == 1 {
+                return Ok(());
+            }
+            cmd.memory_barrier_buffers();
+            let pso_m = self.cache.get_pipeline(PipelineKey::simple(ShaderSuite::GlimmerOps, "glm_attn_merge"))?;
+            cmd.set_pipeline(&pso_m);
+            cmd.set_view(0, partials);
+            cmd.set_view(1, gate);
+            cmd.set_view(2, out);
+            cmd.set_bytes(3, &p);
+            cmd.dispatch_threadgroups([p.n_heads, p.n_tok, 1], [32, 1, 1]);
+            return Ok(());
+        }
+
         let pso_s = self.cache.get_pipeline(PipelineKey::simple(ShaderSuite::GlimmerOps, "glm_attn_split"))?;
         cmd.set_pipeline(&pso_s);
         cmd.set_view(0, q);

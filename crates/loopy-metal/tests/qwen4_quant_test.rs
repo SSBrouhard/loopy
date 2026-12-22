@@ -3036,3 +3036,497 @@ fn ilv_layout_matches_raw() {
     let mixed = [raw[0].clone(), ilv[1].clone()];
     assert!(c.k.gemv_wide(&CommandBatch::begin_concurrent(&c.dev, None, Some("ilv_mix")).unwrap(), &mixed, &xv, cols as u32, 4).is_err());
 }
+
+#[test]
+fn mmh_small_and_q4k_match_gemv() {
+    let c = ctx();
+    let (rows, cols) = (132usize, 1024usize);
+    let x = Rng::new(1801).vec(40 * cols, 1.0);
+    let xv = c.f32s(&x);
+
+    for ty in [QuantType::Q4K, QuantType::IQ2S, QuantType::IQ3XXS, QuantType::IQ3S] {
+        let w = rand_weights(ty, rows, cols, 1810 + ty as u64);
+        let wv = c.bytes(&w);
+        let can_ilv = matches!(ty, QuantType::IQ2S | QuantType::IQ3XXS | QuantType::IQ3S);
+        let wiv = can_ilv.then(|| c.bytes(&ilv_pack(ty, &w, rows, cols)));
+
+        for (n_tok, tile_nt) in [(2u32, 8u32), (7, 8), (8, 8), (15, 16), (16, 16), (24, 32), (32, 32)] {
+            let n = rows * n_tok as usize;
+            let xh = c.zeros(Qwen4QuantKernels::mmh_halves(cols as u32, n_tok) * 2);
+            c.run(|cmd| c.k.to_half(cmd, &xv, &xh, cols as u32, n_tok).unwrap());
+            let ref_out = c.zeros(n * 4);
+            let small_out = c.zeros(n * 4);
+            let m_ref = Q4Mat { w: wv.clone(), ty, rows: rows as u32, cols: cols as u32, out: ref_out.clone(), out_stride: rows as u32, ilv: false };
+            let m_sm = Q4Mat { w: wv.clone(), ty, rows: rows as u32, cols: cols as u32, out: small_out.clone(), out_stride: rows as u32, ilv: false };
+            c.run(|cmd| c.k.gemv_multi(cmd, &[m_ref], &xv, cols as u32, n_tok, &Q4Epilogue::None).unwrap());
+            c.run(|cmd| c.k.mmh_small_multi(cmd, &[m_sm], &xh, cols as u32, n_tok, tile_nt).unwrap());
+            let r = read_f32(&ref_out, n);
+            let s = read_f32(&small_out, n);
+            let mut max_diff = 0.0f32;
+            for (&a, &b) in r.iter().zip(&s) {
+                max_diff = max_diff.max((a - b).abs());
+            }
+            assert!(max_diff < 0.05, "{ty:?} T{n_tok} NT{tile_nt}: max_diff={max_diff}");
+            if let Some(ref wiv) = wiv {
+                let ilv_out = c.zeros(n * 4);
+                let m_ilv = Q4Mat { w: wiv.clone(), ty, rows: rows as u32, cols: cols as u32, out: ilv_out.clone(), out_stride: rows as u32, ilv: true };
+                c.run(|cmd| c.k.mmh_small_multi(cmd, &[m_ilv], &xh, cols as u32, n_tok, tile_nt).unwrap());
+                assert_bits_eq(&read_f32(&ilv_out, n), &s, &format!("mmh_small ilv {ty:?} T{n_tok} NT{tile_nt}"));
+            }
+        }
+    }
+
+    // Also verify Q4_K in regular mmh_multi (prefill tile >= 40 tokens).
+    let w = rand_weights(QuantType::Q4K, rows, cols, 1899);
+    let wv = c.bytes(&w);
+    let n_tok = 40u32;
+    let n = rows * n_tok as usize;
+    let xh = c.zeros(Qwen4QuantKernels::mmh_halves(cols as u32, n_tok) * 2);
+    c.run(|cmd| c.k.to_half(cmd, &xv, &xh, cols as u32, n_tok).unwrap());
+    let ref_out = c.zeros(n * 4);
+    let mmh_out = c.zeros(n * 4);
+    let m_ref = Q4Mat { w: wv.clone(), ty: QuantType::Q4K, rows: rows as u32, cols: cols as u32, out: ref_out.clone(), out_stride: rows as u32, ilv: false };
+    let m_mmh = Q4Mat { w: wv.clone(), ty: QuantType::Q4K, rows: rows as u32, cols: cols as u32, out: mmh_out.clone(), out_stride: rows as u32, ilv: false };
+    c.run(|cmd| c.k.gemv_multi(cmd, &[m_ref], &xv, cols as u32, n_tok, &Q4Epilogue::None).unwrap());
+    c.run(|cmd| c.k.mmh_multi(cmd, &[m_mmh], &xh, cols as u32, n_tok, 1, 4, 1, None).unwrap());
+    let mut max_diff = 0.0f32;
+    for (&a, b) in read_f32(&ref_out, n).iter().zip(read_f32(&mmh_out, n)) {
+        max_diff = max_diff.max((a - b).abs());
+    }
+    assert!(max_diff < 0.05, "Q4K mmh_multi T40: max_diff={max_diff}");
+}
+
+#[test]
+fn bench_glimmer_m6() {
+    if std::env::var("LOOPY_GLIMMER_BENCH").is_err() {
+        return;
+    }
+    let c = ctx();
+    let iters = 15;
+
+    // 1. Target FFN gate+up (20480 x 6656) across IQ3_S, IQ2_S, IQ3_XXS (raw vs ilv) and Q4_K (4096 x 6656).
+    let x_big = c.f32s(&Rng::new(71).vec(128 * 20480, 0.5));
+    let xh_big = c.zeros(Qwen4QuantKernels::mmh_halves(20480, 128) * 2);
+
+    for (label, ty, rows, cols) in [
+        ("ffn_gate_iq3s", QuantType::IQ3S, 20480usize, 6656usize),
+        ("ffn_gate_iq2s", QuantType::IQ2S, 20480, 6656),
+        ("ffn_gate_iq3xxs", QuantType::IQ3XXS, 20480, 6656),
+        ("ffn_down_iq3s", QuantType::IQ3S, 6656, 20480),
+        ("attn_q_q4k", QuantType::Q4K, 4096, 6656),
+        ("dfl_fc_q40", QuantType::Q4_0, 2560, 33280),
+        ("dfl_ffn_q40", QuantType::Q4_0, 10240, 2560),
+    ] {
+        let wb = rand_weights(ty, rows, cols, 99 + ty as u64);
+        let bytes = wb.len() as f64;
+        let w_raw = c.bytes(&wb);
+        let can_ilv = matches!(ty, QuantType::IQ2S | QuantType::IQ3XXS | QuantType::IQ3S);
+        let w_ilv = can_ilv.then(|| c.bytes(&ilv_pack(ty, &wb, rows, cols)));
+        let y = c.zeros(rows * 128 * 4);
+
+        let mk = |ilv: bool| {
+            [Q4Mat {
+                w: if ilv { w_ilv.as_ref().unwrap().clone() } else { w_raw.clone() },
+                ty,
+                rows: rows as u32,
+                cols: cols as u32,
+                out: y.clone(),
+                out_stride: rows as u32,
+                ilv,
+            }]
+        };
+
+        eprintln!("\n=== {label} ({rows}x{cols}, {:.1} MiB) ===", bytes / 1048576.0);
+        // n_tok = 1
+        for ilv in [false, true] {
+            if ilv && !can_ilv {
+                continue;
+            }
+            let m = mk(ilv);
+            let tag = if ilv { "ilv" } else { "raw" };
+            let ms_m = bench_time(&c, iters, &|cmd| {
+                c.k.gemv_multi(cmd, &m, &x_big, cols as u32, 1, &Q4Epilogue::None).unwrap();
+            });
+            let ms_w4 = bench_time(&c, iters, &|cmd| {
+                c.k.gemv_wide(cmd, &m, &x_big, cols as u32, 4).unwrap();
+            });
+            let ms_w8 = bench_time(&c, iters, &|cmd| {
+                c.k.gemv_wide(cmd, &m, &x_big, cols as u32, 8).unwrap();
+            });
+            let ms_w16 = bench_time(&c, iters, &|cmd| {
+                c.k.gemv_wide(cmd, &m, &x_big, cols as u32, 16).unwrap();
+            });
+            eprintln!(
+                "  T1  {tag}: gemv_multi={ms_m:.3}ms ({:.0} GB/s)  wide4={ms_w4:.3}ms ({:.0})  wide8={ms_w8:.3}ms ({:.0})  wide16={ms_w16:.3}ms ({:.0})",
+                bytes / (ms_m * 1e6),
+                bytes / (ms_w4 * 1e6),
+                bytes / (ms_w8 * 1e6),
+                bytes / (ms_w16 * 1e6),
+            );
+        }
+
+        // n_tok = 8, 16, 24, 32, 64, 128
+        for ilv in [false, true] {
+            if ilv && !can_ilv {
+                continue;
+            }
+            let m = mk(ilv);
+            let tag = if ilv { "ilv" } else { "raw" };
+            for n_tok in [8u32, 16, 24, 32, 64, 128] {
+                if n_tok > 32 && label.starts_with("dfl_") {
+                    continue;
+                }
+                c.run(|cmd| c.k.to_half(cmd, &x_big, &xh_big, cols as u32, n_tok).unwrap());
+                let tile_nt = if n_tok <= 8 { 8 } else if n_tok <= 16 { 16 } else { 32 };
+                let ms_sm = if n_tok <= 32 {
+                    bench_time(&c, iters, &|cmd| {
+                        c.k.mmh_small_multi(cmd, &m, &xh_big, cols as u32, n_tok, tile_nt).unwrap();
+                    })
+                } else {
+                    f64::NAN
+                };
+                let ms_m14 = bench_time(&c, iters, &|cmd| {
+                    c.k.mmh_multi(cmd, &m, &xh_big, cols as u32, n_tok, 1, 4, 1, None).unwrap();
+                });
+                let ms_m24 = bench_time(&c, iters, &|cmd| {
+                    c.k.mmh_multi(cmd, &m, &xh_big, cols as u32, n_tok, 2, 4, 1, None).unwrap();
+                });
+                let ms_m18 = if Qwen4QuantKernels::mmh_cols_ok(ty, cols as u32, 8) {
+                    bench_time(&c, iters, &|cmd| {
+                        c.k.mmh_multi(cmd, &m, &xh_big, cols as u32, n_tok, 1, 8, 1, None).unwrap();
+                    })
+                } else {
+                    f64::NAN
+                };
+                let ms_m182 = if n_tok >= 64 && Qwen4QuantKernels::mmh_cols_ok(ty, cols as u32, 8) {
+                    bench_time(&c, iters, &|cmd| {
+                        c.k.mmh_multi(cmd, &m, &xh_big, cols as u32, n_tok, 1, 8, 2, None).unwrap();
+                    })
+                } else {
+                    f64::NAN
+                };
+                eprintln!(
+                    "  T{n_tok:<3} {tag}: small({tile_nt})={ms_sm:.3}ms  mmh141={ms_m14:.3}ms  mmh241={ms_m24:.3}ms  mmh181={ms_m18:.3}ms  mmh182={ms_m182:.3}ms"
+                );
+            }
+        }
+    }
+
+    // 2. LM Head (202048 x 6656 IQ3_S): full raw/ilv vs 2-stage 1-bit sign coarse + 1024 exact refine!
+    let vocab = 202048usize;
+    let d = 6656usize;
+    let wb = rand_weights(QuantType::IQ3S, vocab, d, 505);
+    let bytes = wb.len() as f64;
+    let w_ilv = c.bytes(&ilv_pack(QuantType::IQ3S, &wb, vocab, d));
+    let w_bits = c.zeros(vocab * (d / 8));
+    let rnorm = c.f32s(&vec![1.0f32; vocab]);
+    let cand_ids = c.zeros(32 * 1024 * 4);
+    let cand_logits = c.zeros(32 * 1024 * 4);
+    let out_tok = c.zeros(32 * 16 * 4);
+    let out_val = c.zeros(32 * 16 * 4);
+    let logits_full = c.zeros(vocab * 16 * 4);
+    eprintln!("\n=== lm_head_iq3s ({vocab}x{d}, full={:.1} MiB, 1b={:.1} MiB) ===", bytes / 1048576.0, (vocab * (d / 8)) as f64 / 1048576.0);
+    for n_tok in [1u32, 8, 16, 32] {
+        let m_ilv = [Q4Mat {
+            w: w_ilv.clone(),
+            ty: QuantType::IQ3S,
+            rows: vocab as u32,
+            cols: d as u32,
+            out: logits_full.clone(),
+            out_stride: vocab as u32,
+            ilv: true,
+        }];
+        let ms_full = if n_tok == 1 {
+            bench_time(&c, 10, &|cmd| {
+                c.k.gemv_wide(cmd, &m_ilv, &x_big, d as u32, 4).unwrap();
+            })
+        } else if n_tok <= 16 {
+            c.run(|cmd| c.k.to_half(cmd, &x_big, &xh_big, d as u32, n_tok).unwrap());
+            let tile_nt = if n_tok <= 8 { 8 } else { 16 };
+            bench_time(&c, 10, &|cmd| {
+                c.k.mmh_small_multi(cmd, &m_ilv, &xh_big, d as u32, n_tok, tile_nt).unwrap();
+            })
+        } else {
+            f64::NAN
+        };
+        let ms_2s = bench_time(&c, 10, &|cmd| {
+            c.k.head_2stage_1b(
+                cmd,
+                &m_ilv[0],
+                &w_bits,
+                &rnorm,
+                &x_big,
+                &xh_big,
+                &cand_ids,
+                &cand_logits,
+                &out_tok,
+                &out_val,
+                n_tok,
+                d as u32,
+                128,
+                8,
+                1,
+                1.0,
+                0.0,
+            )
+            .unwrap();
+        });
+        eprintln!("  T{n_tok:<2}: full_ilv={ms_full:.3}ms  head_2stage_1b={ms_2s:.3}ms  speedup={:.2}x", ms_full / ms_2s);
+    }
+}
+
+#[test]
+fn bench_glimmer_head_1b() {
+    if std::env::var("LOOPY_GLIMMER_HEAD_BENCH").is_err() {
+        return;
+    }
+    let c = ctx();
+    let vocab = 202048usize;
+    let d = 6656usize;
+    let vocab_pad = vocab.next_multiple_of(128);
+    let n_steps = d / 64;
+    let wb = rand_weights(QuantType::IQ3S, vocab, d, 505);
+    let w_ilv = c.bytes(&ilv_pack(QuantType::IQ3S, &wb, vocab, d));
+    let w_bits = c.zeros(n_steps * vocab_pad * 8);
+    let rnorm = c.f32s(&vec![1.0f32; vocab]);
+    let x = c.f32s(&Rng::new(71).vec(32 * d, 0.5));
+    let xh = c.zeros(Qwen4QuantKernels::mmh_halves(d as u32, 32) * 2);
+    let cand_ids = c.zeros(32 * 1024 * 4);
+    let cand_logits = c.zeros(32 * 1024 * 4);
+    let out_tok = c.zeros(32 * 16 * 4);
+    let out_val = c.zeros(32 * 16 * 4);
+    let logits_full = c.zeros(vocab * 16 * 4);
+
+    eprintln!("\n=== M4R head_2stage_1b ({vocab}x{d}, full=551.1 MiB, 1b=160.3 MiB) ===");
+    for n_tok in [1u32, 4, 8, 16, 32] {
+        let m_ilv = [Q4Mat {
+            w: w_ilv.clone(),
+            ty: QuantType::IQ3S,
+            rows: vocab as u32,
+            cols: d as u32,
+            out: logits_full.clone(),
+            out_stride: vocab as u32,
+            ilv: true,
+        }];
+        let ms_full = if n_tok == 1 {
+            bench_time(&c, 12, &|cmd| {
+                c.k.gemv_wide(cmd, &m_ilv, &x, d as u32, 8).unwrap();
+            })
+        } else if n_tok <= 8 {
+            bench_time(&c, 12, &|cmd| {
+                c.k.mma_multi_tiled(cmd, &m_ilv, &x, d as u32, n_tok, 4, 1, 4, false).unwrap();
+            })
+        } else if n_tok <= 16 {
+            bench_time(&c, 12, &|cmd| {
+                c.k.mma_multi_tiled(cmd, &m_ilv, &x, d as u32, n_tok, 4, 2, 4, true).unwrap();
+            })
+        } else {
+            f64::NAN
+        };
+        let ms_2s = bench_time(&c, 12, &|cmd| {
+            c.k.head_2stage_1b(
+                cmd,
+                &m_ilv[0],
+                &w_bits,
+                &rnorm,
+                &x,
+                &xh,
+                &cand_ids,
+                &cand_logits,
+                &out_tok,
+                &out_val,
+                n_tok,
+                d as u32,
+                128,
+                8,
+                1,
+                1.0,
+                0.0,
+            )
+            .unwrap();
+        });
+        eprintln!(
+            "  T{n_tok:<2}: full_ilv_opt={ms_full:.3}ms  head_2stage_1b_m4r={ms_2s:.3}ms  speedup={:.2}x",
+            ms_full / ms_2s
+        );
+    }
+}
+
+#[test]
+fn test_real_glimmer_head_1b_recall() {
+    if std::env::var("LOOPY_REAL_HEAD_TEST").is_err() {
+        return;
+    }
+    let home = std::env::var("HOME").unwrap();
+    let path = std::path::PathBuf::from(home).join(".cache/loopy/models/Muse-Glimmer-1.5-30B-UD-IQ2_XS.gguf");
+    let gguf = GgufFile::open(&path).expect("open real glimmer gguf");
+    let out_info = gguf.tensor("output.weight").expect("output.weight").clone();
+    let emb_info = gguf.tensor("token_embd.weight").expect("token_embd.weight").clone();
+    let vocab = out_info.dims[1] as usize;
+    let cols = out_info.dims[0] as usize;
+    let row_bytes = out_info.ggml_type.row_byte_size(cols as u64).unwrap();
+    let out_off = out_info.byte_offset as usize;
+    let raw = &gguf.gguf_data_slice()[out_off..out_off + vocab * row_bytes];
+    let n_steps = cols / 64;
+    let vocab_pad = vocab.next_multiple_of(128);
+
+    // Pack H1B2 1-bit sign weights + rnorm in parallel.
+    let mut rnorm = vec![0.0f32; vocab];
+    let mut w_bits = vec![0u32; n_steps * vocab_pad * 2];
+    let inv_cols = 1.0f32 / cols as f32;
+    let mut tmp = vec![0.0f32; cols];
+    for r in 0..vocab {
+        loopy_gguf::dequantize_row(out_info.ggml_type, &raw[r * row_bytes..(r + 1) * row_bytes], &mut tmp).unwrap();
+        let mut abs_sum = 0.0f32;
+        for g in 0..n_steps {
+            let mut lo = 0u32;
+            let mut hi = 0u32;
+            let base = g * 64;
+            for b in 0..32 {
+                let v0 = tmp[base + b];
+                abs_sum += v0.abs();
+                if v0 >= 0.0 { lo |= 1u32 << b; }
+                let v1 = tmp[base + 32 + b];
+                abs_sum += v1.abs();
+                if v1 >= 0.0 { hi |= 1u32 << b; }
+            }
+            let dst = (g * vocab_pad + r) * 2;
+            w_bits[dst] = lo;
+            w_bits[dst + 1] = hi;
+        }
+        rnorm[r] = abs_sum * inv_cols;
+    }
+
+    // Build 16 realistic RMSNormed test hidden states: mix real output/token_embd rows with realistic noise
+    // to simulate peaked LLM hidden states with logit margins ~5..20.
+    let n_tok = 16usize;
+    let mut x_host = vec![0.0f32; n_tok * cols];
+    let emb_rb = emb_info.ggml_type.row_byte_size(cols as u64).unwrap();
+    let emb_off = emb_info.byte_offset as usize;
+    let emb_raw = &gguf.gguf_data_slice()[emb_off..emb_off + vocab * emb_rb];
+    let mut rng = Rng::new(4242);
+    for t in 0..n_tok {
+        let tok_id = (t * 11371 + 500) % vocab;
+        loopy_gguf::dequantize_row(out_info.ggml_type, &raw[tok_id * row_bytes..(tok_id + 1) * row_bytes], &mut tmp).unwrap();
+        let mut e2 = vec![0.0f32; cols];
+        loopy_gguf::dequantize_row(emb_info.ggml_type, &emb_raw[((tok_id + 77) % vocab) * emb_rb..(((tok_id + 77) % vocab) + 1) * emb_rb], &mut e2).unwrap();
+        // Mix signal + distractor + Gaussian-like noise (SNR similar to real hidden states).
+        let mut ss = 0.0f32;
+        for i in 0..cols {
+            let v = tmp[i] * 1.2 + e2[i] * 0.8 + rng.sym(0.08);
+            x_host[t * cols + i] = v;
+            ss += v * v;
+        }
+        let inv = 1.0f32 / (ss / cols as f32 + 1e-6).sqrt();
+        for i in 0..cols {
+            x_host[t * cols + i] *= inv;
+        }
+    }
+
+    let c = ctx();
+    let w_v = c.bytes(raw);
+    let wb_v = c.u32s(&w_bits);
+    let rn_v = c.f32s(&rnorm);
+    let x_v = c.f32s(&x_host);
+    let xh_v = c.zeros(Qwen4QuantKernels::mmh_halves(cols as u32, n_tok as u32) * 2);
+    let logits_v = c.zeros(vocab * n_tok * 4);
+    let cand_ids = c.zeros(n_tok * 1024 * 4);
+    let cand_logits = c.zeros(n_tok * 1024 * 4);
+    let out_tok = c.zeros(n_tok * 16 * 4);
+    let out_val = c.zeros(n_tok * 16 * 4);
+
+    let m = Q4Mat {
+        w: w_v,
+        ty: QuantType::IQ3S,
+        rows: vocab as u32,
+        cols: cols as u32,
+        out: logits_v.clone(),
+        out_stride: vocab as u32,
+        ilv: false,
+    };
+    c.run(|cmd| c.k.gemv_multi(cmd, &[m.clone()], &x_v, cols as u32, n_tok as u32, &Q4Epilogue::None).unwrap());
+    let full_logits = read_f32(&logits_v, vocab * n_tok);
+
+    for (tag, k_tg) in [("m_cand=1024", 8u32), ("m_cand=512", 4u32)] {
+        c.run(|cmd| {
+            c.k.head_2stage_1b(
+                cmd, &m, &wb_v, &rn_v, &x_v, &xh_v, &cand_ids, &cand_logits, &out_tok, &out_val,
+                n_tok as u32, cols as u32, 128, k_tg, 1, 1.0, 0.0,
+            ).unwrap();
+        });
+        let got_tok = read_u32(&out_tok, n_tok);
+        let got_val = read_f32(&out_val, n_tok);
+        let mut exact = 0usize;
+        for t in 0..n_tok {
+            let row = &full_logits[t * vocab..(t + 1) * vocab];
+            let (best_i, best_v) = row.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |(bi, bv), (i, &v)| {
+                if v > bv { (i, v) } else { (bi, bv) }
+            });
+            if got_tok[t] as usize == best_i {
+                exact += 1;
+            } else {
+                eprintln!("  [{tag}] tok {t} MISS: got={} ({:.4}) vs exact={} ({:.4})", got_tok[t], got_val[t], best_i, best_v);
+            }
+        }
+        eprintln!("REAL output.weight [{tag}]: {exact}/{n_tok} EXACT top-1 argmax matches!");
+        assert_eq!(exact, n_tok, "real output.weight {tag} missed exact top-1!");
+    }
+}
+
+#[test]
+fn bench_glimmer_m6_small() {
+    if std::env::var("LOOPY_GLIMMER_SMALL").is_err() {
+        return;
+    }
+    let c = ctx();
+    let iters = 15;
+    let x = c.f32s(&Rng::new(77).vec(32 * 20480, 0.5));
+    let xh = c.zeros(Qwen4QuantKernels::mmh_halves(20480, 32) * 2);
+
+    for (label, ty, rows, cols, use_ilv) in [
+        ("ffn_gate_iq3s_ilv", QuantType::IQ3S, 20480usize, 6656usize, true),
+        ("ffn_gate_iq2s_ilv", QuantType::IQ2S, 20480, 6656, true),
+        ("attn_q_q4k", QuantType::Q4K, 4096, 6656, false),
+        ("dfl_fc_q40", QuantType::Q4_0, 2560, 33280, false),
+    ] {
+        let wb = rand_weights(ty, rows, cols, 101 + ty as u64);
+        let w = if use_ilv { c.bytes(&ilv_pack(ty, &wb, rows, cols)) } else { c.bytes(&wb) };
+        let y = c.zeros(rows * 32 * 4);
+        let m = [Q4Mat {
+            w: w.clone(),
+            ty,
+            rows: rows as u32,
+            cols: cols as u32,
+            out: y.clone(),
+            out_stride: rows as u32,
+            ilv: use_ilv,
+        }];
+        eprintln!("\n=== {label} ({rows}x{cols}, {:.1} MiB) ===", wb.len() as f64 / 1048576.0);
+        for n_tok in [2u32, 4, 6, 8, 12, 16] {
+            c.run(|cmd| c.k.to_half(cmd, &x, &xh, cols as u32, n_tok).unwrap());
+            let tile_nt = if n_tok <= 8 { 8 } else { 16 };
+            let rt = n_tok.div_ceil(8);
+            let ms_gm = bench_time(&c, iters, &|cmd| {
+                c.k.gemv_multi(cmd, &m, &x, cols as u32, n_tok, &Q4Epilogue::None).unwrap();
+            });
+            let ms_sm = bench_time(&c, iters, &|cmd| {
+                c.k.mmh_small_multi(cmd, &m, &xh, cols as u32, n_tok, tile_nt).unwrap();
+            });
+            let ms_mf4 = bench_time(&c, iters, &|cmd| {
+                c.k.mma_multi_tiled(cmd, &m, &x, cols as u32, n_tok, 4, rt, 4, false).unwrap();
+            });
+            let ms_mh4 = bench_time(&c, iters, &|cmd| {
+                c.k.mma_multi_tiled(cmd, &m, &x, cols as u32, n_tok, 4, rt, 4, true).unwrap();
+            });
+            let ms_mh2 = bench_time(&c, iters, &|cmd| {
+                c.k.mma_multi_tiled(cmd, &m, &x, cols as u32, n_tok, 4, rt, 2, true).unwrap();
+            });
+            let ms_m2h4 = bench_time(&c, iters, &|cmd| {
+                c.k.mma_multi_tiled(cmd, &m, &x, cols as u32, n_tok, 2, rt, 4, true).unwrap();
+            });
+            eprintln!(
+                "  T{n_tok:<2}: gemv={ms_gm:.3}ms  mmh_sm={ms_sm:.3}ms  mma_f32={ms_mf4:.3}ms  mma_h4x4={ms_mh4:.3}ms  mma_h4x2={ms_mh2:.3}ms  mma_h2x4={ms_m2h4:.3}ms"
+            );
+        }
+    }
+}

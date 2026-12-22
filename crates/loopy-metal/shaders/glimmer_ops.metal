@@ -23,9 +23,9 @@ struct GlmPostNormResParams {
     uint x_stride;
     uint y_stride;
     float eps;
-    uint _pad0;
-    uint _pad1;
-    uint _pad2;
+    float pre_eps;
+    uint out_stride;
+    uint act_quant;
 };
 
 struct GlmSwigluParams {
@@ -242,6 +242,62 @@ kernel void glm_post_norm_res(
     float inv = rsqrt(glm_tg_sum(ss, lid, nthr, smem) / float(p.d) + p.eps);
     for (uint i = lid; i < p.d; i += nthr) {
         xr[i] += yr[i] * inv * w[i];
+    }
+}
+
+// Fused post-norm + residual add + next pre-norm:
+//   x[t] += rms_norm(y[t], eps) * post_w
+//   out[t] = rms_norm(x[t], pre_eps) * pre_w (+ optional act_quant)
+// Eliminates 103 full-tensor kernel launches + 103 GPU barriers + 103 round-trips of x per pass.
+kernel void glm_post_norm_res_pre_norm(
+    device float* x [[buffer(0)]],
+    device const float* y [[buffer(1)]],
+    device const float* post_w [[buffer(2)]],
+    device const float* pre_w [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    constant GlmPostNormResParams& p [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint nthr [[threads_per_threadgroup]]
+) {
+    if (tgid >= p.n_tok) return;
+    threadgroup float smem[32];
+    device float* xr = x + ulong(tgid) * p.x_stride;
+    device const float* yr = y + ulong(tgid) * p.y_stride;
+    device float* hr = out + ulong(tgid) * p.out_stride;
+
+    float ssy = 0.0f;
+    for (uint i = lid; i < p.d; i += nthr) {
+        float v = yr[i];
+        ssy += v * v;
+    }
+    float inv_y = rsqrt(glm_tg_sum(ssy, lid, nthr, smem) / float(p.d) + p.eps);
+
+    float ssx = 0.0f;
+    for (uint i = lid; i < p.d; i += nthr) {
+        float xv = xr[i] + yr[i] * inv_y * post_w[i];
+        xr[i] = xv;
+        ssx += xv * xv;
+    }
+    float inv_x = rsqrt(glm_tg_sum(ssx, lid, nthr, smem) / float(p.d) + p.pre_eps);
+
+    if (p.act_quant == 0u) {
+        for (uint i = lid; i < p.d; i += nthr) {
+            hr[i] = xr[i] * inv_x * pre_w[i];
+        }
+        return;
+    }
+
+    float amax = 0.0f;
+    for (uint i = lid; i < p.d; i += nthr) {
+        float v = xr[i] * inv_x * pre_w[i];
+        hr[i] = v;
+        amax = max(amax, fabs(v));
+    }
+    amax = glm_tg_max(amax, lid, nthr, smem);
+    float scale = glm_act_scale(amax, p.act_quant);
+    for (uint i = lid; i < p.d; i += nthr) {
+        hr[i] = glm_quant_val(hr[i], scale, p.act_quant);
     }
 }
 
@@ -547,6 +603,315 @@ kernel void glm_attn_merge(
             float gv = gr[i];
             float sig = 1.0f / (1.0f + exp(-gv));
             yr[i] = (acc[r] * inv_l) * sig;
+        }
+    }
+}
+
+inline uint glm_mma_fm(uint l) { return ((l >> 2) & 4u) + ((l >> 1) & 3u); }
+
+// GQA-16 FlashAttention-2 with simdgroup_half8x8 MMA (`hd == 128`, `gqa == 16`).
+// Shares every 32x128 K/V tile across all 16 GQA heads x up to 4 tokens (64 queries/TG -> 64x less KV BW).
+// When `p.n_splits == 1`, fuses `inv_l * sigmoid(gate)` directly into `out` (eliminating glm_attn_merge).
+// Grid: [n_kv_heads, (mode == 1 ? n_tok : ceil(n_tok / 4)), n_splits], TPG: [128, 1, 1].
+kernel void glm_attn_gqa16_flash(
+    device const float* q [[buffer(0)]],
+    device const half* kv_k [[buffer(1)]],
+    device const half* kv_v [[buffer(2)]],
+    device const half* node_k [[buffer(3)]],
+    device const half* node_v [[buffer(4)]],
+    device const uint* meta [[buffer(5)]],
+    device float* partials [[buffer(6)]],
+    device const float* gate [[buffer(7)]],
+    device float* out [[buffer(8)]],
+    constant GlmAttnParams& p [[buffer(9)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint kvh = tgid.x;
+    const uint sp = tgid.z;
+    if (kvh >= p.n_kv_heads || sp >= p.n_splits) return;
+
+    const bool is_batch = (p.mode == 1u);
+    const uint tok0 = is_batch ? tgid.y : (tgid.y * 4u);
+    const uint t = is_batch ? tgid.y : (tok0 + sgid);
+    const bool active = is_batch ? (sgid == 0u && t < p.n_tok) : (t < p.n_tok);
+    const uint h_base = kvh * 16u;
+
+    uint slot = p.slot0;
+    uint pos_t = p.pos0 + t;
+    uint tree_d = 0u;
+    if (is_batch) {
+        slot = meta[tok0];
+        pos_t = meta[64u + tok0];
+    } else if (p.mode == 2u) {
+        tree_d = active ? meta[t] : 0u;
+        pos_t = p.pos0 + tree_d;
+    }
+
+    uint first_t = (p.is_swa != 0u && p.sliding_window > 0u && pos_t >= p.sliding_window)
+        ? (pos_t + 1u - p.sliding_window) : 0u;
+
+    // Shared key range [tg_k_first, tg_k_end) across all active tokens in this TG.
+    uint tg_k_first = 0u;
+    uint tg_k_end = 0u;
+    if (is_batch) {
+        tg_k_first = first_t;
+        tg_k_end = pos_t + 1u;
+    } else if (p.mode == 0u) {
+        uint pos_lo = p.pos0 + tok0;
+        uint t_hi = min(tok0 + 4u, p.n_tok) - 1u;
+        tg_k_first = (p.is_swa != 0u && p.sliding_window > 0u && pos_lo >= p.sliding_window)
+            ? (pos_lo + 1u - p.sliding_window) : 0u;
+        tg_k_end = p.pos0 + t_hi + 1u;
+    } else {
+        // Tree mode: committed prefix [first(pos0), pos0) + all n_tok tree nodes [pos0, pos0 + n_tok).
+        tg_k_first = (p.is_swa != 0u && p.sliding_window > 0u && p.pos0 >= p.sliding_window)
+            ? (p.pos0 + 1u - p.sliding_window) : 0u;
+        tg_k_end = p.pos0 + p.n_tok;
+    }
+
+    uint total_k = (tg_k_end > tg_k_first) ? (tg_k_end - tg_k_first) : 0u;
+    uint n_blocks_all = (total_k + 31u) >> 5;
+    uint b_per_sp = (n_blocks_all + p.n_splits - 1u) / p.n_splits;
+    uint k_beg = tg_k_first + sp * b_per_sp * 32u;
+    uint k_end = min(tg_k_first + (sp + 1u) * b_per_sp * 32u, tg_k_end);
+
+    if (k_beg >= k_end) {
+        if (active && p.n_splits > 1u) {
+            ulong part_stride = 130ul;
+            for (uint h = 0u; h < 16u; ++h) {
+                device float* pout = partials + ((ulong(t) * p.n_heads + h_base + h) * p.n_splits + sp) * part_stride;
+                if (lane == 0u) {
+                    pout[128u] = -INFINITY;
+                    pout[129u] = 0.0f;
+                }
+            }
+        }
+        return;
+    }
+
+    // 16 KB threadgroup memory: 8 KB K/V tile (32x128 half) + 8 KB S/P scratch (4x16x32 float).
+    threadgroup half kv_tile[32u * 128u];
+    threadgroup float s_buf[4u * 16u * 32u];
+    threadgroup float alpha_buf[4u * 16u];
+
+    // Load Q (16 x 128) pre-scaled by p.scale into simdgroup_half8x8 registers via kv_tile (2 passes of 2 SGs).
+    simdgroup_half8x8 Q[2][16];
+    for (uint half_tg = 0u; half_tg < 2u; ++half_tg) {
+        if (active && (sgid >> 1) == half_tg) {
+            threadgroup half* qdst = kv_tile + (sgid & 1u) * 2048u;
+            device const float* qsrc = q + ulong(t) * p.q_stride + h_base * 128u;
+            for (uint idx = lane; idx < 512u; idx += 32u) {
+                float4 v = *(device const float4*)(qsrc + idx * 4u) * p.scale;
+                *(threadgroup half4*)(qdst + idx * 4u) = half4(v);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (active && (sgid >> 1) == half_tg) {
+            threadgroup const half* qsrc_tg = kv_tile + (sgid & 1u) * 2048u;
+            _Pragma("clang loop unroll(full)") for (uint hi = 0u; hi < 2u; ++hi) {
+                _Pragma("clang loop unroll(full)") for (uint di = 0u; di < 16u; ++di) {
+                    simdgroup_load(Q[hi][di], qsrc_tg + hi * 8u * 128u + di * 8u, 128u);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    simdgroup_float8x8 O[2][16];
+    _Pragma("clang loop unroll(full)") for (uint hi = 0u; hi < 2u; ++hi) {
+        _Pragma("clang loop unroll(full)") for (uint di = 0u; di < 16u; ++di) {
+            O[hi][di] = simdgroup_float8x8(0.0f);
+        }
+    }
+
+    float m_row[16];
+    float l_row[16];
+    _Pragma("clang loop unroll(full)") for (uint h = 0u; h < 16u; ++h) {
+        m_row[h] = -INFINITY;
+        l_row[h] = 0.0f;
+    }
+
+    const ulong slot_off = ulong(slot) * p.kv_slot_stride + ulong(kvh) * 128u;
+    const uint fm = glm_mma_fm(lane);
+    threadgroup float* sg_s = s_buf + sgid * 512u;
+    threadgroup half* sg_p = (threadgroup half*)sg_s;
+    threadgroup float* sg_alpha = alpha_buf + sgid * 16u;
+
+    for (uint k0 = k_beg; k0 < k_end; k0 += 32u) {
+        // 1. Cooperatively load 32 x 128 half K tile into kv_tile (8 half4s/thread, 100% coalesced).
+        _Pragma("clang loop unroll(full)") for (uint r = 0u; r < 8u; ++r) {
+            uint idx = tid + r * 128u;
+            uint kr = idx >> 5;
+            uint kc = (idx & 31u) * 4u;
+            uint k_idx = k0 + kr;
+            half4 kv = half4(0.0h);
+            if (k_idx < k_end) {
+                if (p.mode == 2u && k_idx >= p.pos0) {
+                    uint node = k_idx - p.pos0;
+                    kv = *(device const half4*)(node_k + ulong(node) * p.kv_dim + ulong(kvh) * 128u + kc);
+                } else {
+                    kv = *(device const half4*)(kv_k + slot_off + ulong(k_idx) * p.kv_dim + kc);
+                }
+            }
+            *(threadgroup half4*)(kv_tile + kr * 128u + kc) = kv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 2. S[16x32] = Q[16x128] @ K^T[128x32] + online softmax + O rescale.
+        if (active) {
+            uint k_lane = k0 + lane;
+            bool valid_k = (k_lane < k_end);
+            if (valid_k) {
+                if (p.mode == 0u || is_batch) {
+                    valid_k = (k_lane >= first_t) && (k_lane <= pos_t);
+                } else if (k_lane < p.pos0) {
+                    valid_k = (k_lane >= first_t);
+                } else {
+                    uint node = k_lane - p.pos0;
+                    uint nd = meta[node];
+                    valid_k = (nd <= tree_d)
+                        && (meta[64u + t * GLM_TREE_DEPTH + nd] == node)
+                        && ((p.pos0 + nd) >= first_t);
+                }
+            }
+
+            if (simd_any(valid_k)) {
+                simdgroup_float8x8 S[2][4];
+                _Pragma("clang loop unroll(full)") for (uint hi = 0u; hi < 2u; ++hi) {
+                    _Pragma("clang loop unroll(full)") for (uint kj = 0u; kj < 4u; ++kj) {
+                        S[hi][kj] = simdgroup_float8x8(0.0f);
+                    }
+                }
+                _Pragma("clang loop unroll(full)") for (uint di = 0u; di < 16u; ++di) {
+                    _Pragma("clang loop unroll(full)") for (uint kj = 0u; kj < 4u; ++kj) {
+                        simdgroup_half8x8 Kt;
+                        simdgroup_load(Kt, kv_tile + kj * 8u * 128u + di * 8u, 128u, ulong2(0u, 0u), true);
+                        simdgroup_multiply_accumulate(S[0][kj], Q[0][di], Kt, S[0][kj]);
+                        simdgroup_multiply_accumulate(S[1][kj], Q[1][di], Kt, S[1][kj]);
+                    }
+                }
+                _Pragma("clang loop unroll(full)") for (uint hi = 0u; hi < 2u; ++hi) {
+                    _Pragma("clang loop unroll(full)") for (uint kj = 0u; kj < 4u; ++kj) {
+                        simdgroup_store(S[hi][kj], sg_s + hi * 8u * 32u + kj * 8u, 32u);
+                    }
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                half w_reg[16];
+                _Pragma("clang loop unroll(full)") for (uint h = 0u; h < 16u; ++h) {
+                    float sc = valid_k ? sg_s[h * 32u + lane] : -INFINITY;
+                    float rmax = simd_max(sc);
+                    float m_old = m_row[h];
+                    float m_new = max(m_old, rmax);
+                    float alpha = (m_old == -INFINITY) ? 0.0f : exp(m_old - m_new);
+                    float w = valid_k ? exp(sc - m_new) : 0.0f;
+                    float rsum = simd_sum(w);
+                    l_row[h] = l_row[h] * alpha + rsum;
+                    m_row[h] = m_new;
+                    if (lane == 0u) sg_alpha[h] = alpha;
+                    w_reg[h] = half(w);
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                _Pragma("clang loop unroll(full)") for (uint h = 0u; h < 16u; ++h) {
+                    sg_p[h * 32u + lane] = w_reg[h];
+                }
+                float a0 = sg_alpha[fm];
+                float a1 = sg_alpha[8u + fm];
+                _Pragma("clang loop unroll(full)") for (uint di = 0u; di < 16u; ++di) {
+                    O[0][di].thread_elements()[0] *= a0;
+                    O[0][di].thread_elements()[1] *= a0;
+                    O[1][di].thread_elements()[0] *= a1;
+                    O[1][di].thread_elements()[1] *= a1;
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            } else {
+                _Pragma("clang loop unroll(full)") for (uint h = 0u; h < 16u; ++h) {
+                    sg_p[h * 32u + lane] = 0.0h;
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 3. Cooperatively load 32 x 128 half V tile into kv_tile.
+        _Pragma("clang loop unroll(full)") for (uint r = 0u; r < 8u; ++r) {
+            uint idx = tid + r * 128u;
+            uint kr = idx >> 5;
+            uint kc = (idx & 31u) * 4u;
+            uint k_idx = k0 + kr;
+            half4 vv = half4(0.0h);
+            if (k_idx < k_end) {
+                if (p.mode == 2u && k_idx >= p.pos0) {
+                    uint node = k_idx - p.pos0;
+                    vv = *(device const half4*)(node_v + ulong(node) * p.kv_dim + ulong(kvh) * 128u + kc);
+                } else {
+                    vv = *(device const half4*)(kv_v + slot_off + ulong(k_idx) * p.kv_dim + kc);
+                }
+            }
+            *(threadgroup half4*)(kv_tile + kr * 128u + kc) = vv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 4. O[16x128] += P[16x32] @ V[32x128].
+        if (active) {
+            _Pragma("clang loop unroll(full)") for (uint kj = 0u; kj < 4u; ++kj) {
+                simdgroup_half8x8 P0, P1;
+                simdgroup_load(P0, sg_p + kj * 8u, 32u);
+                simdgroup_load(P1, sg_p + 8u * 32u + kj * 8u, 32u);
+                _Pragma("clang loop unroll(full)") for (uint di = 0u; di < 16u; ++di) {
+                    simdgroup_half8x8 Vm;
+                    simdgroup_load(Vm, kv_tile + kj * 8u * 128u + di * 8u, 128u);
+                    simdgroup_multiply_accumulate(O[0][di], P0, Vm, O[0][di]);
+                    simdgroup_multiply_accumulate(O[1][di], P1, Vm, O[1][di]);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // 5. Epilogue: write directly to `out` (with fused sigmoid(gate)) if n_splits == 1, else `partials`.
+    if (!active) return;
+    if (p.n_splits == 1u) {
+        for (uint ch = 0u; ch < 4u; ++ch) {
+            _Pragma("clang loop unroll(full)") for (uint hi = 0u; hi < 2u; ++hi) {
+                _Pragma("clang loop unroll(full)") for (uint j = 0u; j < 4u; ++j) {
+                    simdgroup_store(O[hi][ch * 4u + j], sg_s + hi * 8u * 32u + j * 8u, 32u);
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            uint col = ch * 32u + lane;
+            for (uint h = 0u; h < 16u; ++h) {
+                float inv_l = (l_row[h] > 0.0f) ? (1.0f / l_row[h]) : 0.0f;
+                float gv = gate[ulong(t) * p.gate_stride + (h_base + h) * 128u + col];
+                float sig = 1.0f / (1.0f + exp(-gv));
+                out[ulong(t) * p.out_stride + (h_base + h) * 128u + col] = (sg_s[h * 32u + lane] * inv_l) * sig;
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    } else {
+        ulong part_stride = 130ul;
+        for (uint ch = 0u; ch < 4u; ++ch) {
+            _Pragma("clang loop unroll(full)") for (uint hi = 0u; hi < 2u; ++hi) {
+                _Pragma("clang loop unroll(full)") for (uint j = 0u; j < 4u; ++j) {
+                    simdgroup_store(O[hi][ch * 4u + j], sg_s + hi * 8u * 32u + j * 8u, 32u);
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            uint col = ch * 32u + lane;
+            for (uint h = 0u; h < 16u; ++h) {
+                device float* pout = partials + ((ulong(t) * p.n_heads + h_base + h) * p.n_splits + sp) * part_stride;
+                pout[col] = sg_s[h * 32u + lane];
+                if (ch == 0u && lane == 0u) {
+                    pout[128u] = m_row[h];
+                    pout[129u] = l_row[h];
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
 }

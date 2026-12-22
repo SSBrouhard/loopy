@@ -678,21 +678,23 @@ pub(crate) fn graft(nodes: &mut Vec<u32>, parents: &mut Vec<u8>, copy: &[u32]) -
 /// `[<=16, <=24, <=32, <=48, <=64, <=96, <=128]` tokens (anchor included).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TreeLatencyCurve {
+    /// Target pass latency at `pass_tok <= 8` (same as `ms[0]` on RTX 5090, ~1.79x faster on Apple M6).
+    pub(crate) ms_t8: f32,
     pub(crate) ms: [f32; 7],
 }
 
 impl TreeLatencyCurve {
     /// Measured RTX 5090 v3 baseline latency curve (`LOOPY_GLIMMER_TREE_LAT_MS=v3`).
-    const V3_DEFAULT: Self = Self { ms: [10.89, 11.76, 12.11, 15.34, 17.34, 22.50, 27.90] };
+    const V3_DEFAULT: Self = Self { ms_t8: 10.89, ms: [10.89, 11.76, 12.11, 15.34, 17.34, 22.50, 27.90] };
     /// Measured Wave 4.5 RTX 5090 latency curve (`LOOPY_GLIMMER_TREE_LAT_MS=w45`).
-    const DEFAULT_5090: Self = Self { ms: [10.66, 11.07, 11.48, 13.60, 16.03, 19.71, 23.40] };
+    const DEFAULT_5090: Self = Self { ms_t8: 10.66, ms: [10.66, 11.07, 11.48, 13.60, 16.03, 19.71, 23.40] };
     /// Wave 5 target RTX 5090 latency curve (FlashDecoding + flattened GEMMs: R032 < 10ms,
     /// R048/R064 = 11.0/12.2ms -> unlocks `k=47/63` automatically; `LOOPY_GLIMMER_TREE_LAT_MS=w5`).
-    const W5_5090: Self = Self { ms: [9.20, 9.50, 9.80, 11.00, 12.20, 14.60, 17.00] };
+    const W5_5090: Self = Self { ms_t8: 9.20, ms: [9.20, 9.50, 9.80, 11.00, 12.20, 14.60, 17.00] };
     /// Aggressive Wave 5 flattened R048/R064/R096 preset (`LOOPY_GLIMMER_TREE_LAT_MS=w5_flat`).
-    const W5_FLAT_5090: Self = Self { ms: [8.90, 9.15, 9.40, 10.30, 11.20, 13.00, 14.80] };
+    const W5_FLAT_5090: Self = Self { ms_t8: 8.90, ms: [8.90, 9.15, 9.40, 10.30, 11.20, 13.00, 14.80] };
     /// Ultra-flat R048/R064/R096 curve preset (`LOOPY_GLIMMER_TREE_LAT_MS=flat`).
-    const FLAT_5090: Self = Self { ms: [9.50, 9.70, 9.90, 10.30, 10.60, 11.80, 13.00] };
+    const FLAT_5090: Self = Self { ms_t8: 9.50, ms: [9.50, 9.70, 9.90, 10.30, 10.60, 11.80, 13.00] };
 
     pub(crate) fn from_env() -> Self {
         match std::env::var("LOOPY_GLIMMER_TREE_LAT_MS") {
@@ -723,12 +725,14 @@ impl TreeLatencyCurve {
             .filter_map(|s| s.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v > 0.0)
             .collect();
-        if vals.len() == 7 {
-            Self { ms: [vals[0], vals[1], vals[2], vals[3], vals[4], vals[5], vals[6]] }
+        if vals.len() == 8 {
+            Self { ms_t8: vals[0], ms: [vals[1], vals[2], vals[3], vals[4], vals[5], vals[6], vals[7]] }
+        } else if vals.len() == 7 {
+            Self { ms_t8: vals[0], ms: [vals[0], vals[1], vals[2], vals[3], vals[4], vals[5], vals[6]] }
         } else if vals.len() == 5 {
             // Backward-compatible 5-bucket input (`t16,t24,t32,t48,t64`): extrapolate R096/R128 smoothly.
             let slope = (vals[4] - vals[3]).max(0.5);
-            Self { ms: [vals[0], vals[1], vals[2], vals[3], vals[4], vals[4] + 1.5 * slope, vals[4] + 3.0 * slope] }
+            Self { ms_t8: vals[0], ms: [vals[0], vals[1], vals[2], vals[3], vals[4], vals[4] + 1.5 * slope, vals[4] + 3.0 * slope] }
         } else {
             Self::DEFAULT_5090
         }
@@ -736,7 +740,9 @@ impl TreeLatencyCurve {
 
     #[inline]
     pub(crate) fn target_ms(&self, pass_tok: usize) -> f32 {
-        if pass_tok <= 16 {
+        if pass_tok <= 8 {
+            self.ms_t8
+        } else if pass_tok <= 16 {
             self.ms[0]
         } else if pass_tok <= 24 {
             self.ms[1]
@@ -968,7 +974,7 @@ pub(crate) fn adaptive_tree_cut_damped(
     corr_decay: f32,
 ) -> usize {
     let limit = logps.len().min(room);
-    let floor_k = min_k.max(15).min(limit);
+    let floor_k = min_k.max(7).min(limit);
     if limit <= floor_k {
         return limit;
     }
@@ -987,7 +993,7 @@ pub(crate) fn adaptive_tree_cut_damped(
             depth_of[i + 1] = depth_of[p].saturating_add(1);
         }
     }
-    let cands = [15usize, 23, 31, 47, 63, 95, 127];
+    let cands = [7usize, 15, 23, 31, 47, 63, 95, 127];
     let mut best_k = floor_k;
     let mut best_rate = 0.0f32;
     for &raw_k in &cands {

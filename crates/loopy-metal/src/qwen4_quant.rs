@@ -204,6 +204,23 @@ pub struct Q4qDeqParams {
     pub _pad: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Q4qHead1bParams {
+    pub vocab: u32,
+    pub cols: u32,
+    pub vocab_pad: u32,
+    pub n_tok: u32,
+    pub x_stride: u32,
+    pub n_tg: u32,
+    pub k_tg: u32,
+    pub row_bytes: u32,
+    pub m_cand: u32,
+    pub top_k: u32,
+    pub logit_scale: f32,
+    pub softcap: f32,
+}
+
 // ---------------------------------------------------------------------------
 // Public argument types
 // ---------------------------------------------------------------------------
@@ -980,6 +997,7 @@ impl Qwen4QuantKernels {
                 | QuantType::IQ3S
                 | QuantType::IQ4XS
                 | QuantType::Q4_0
+                | QuantType::Q4K
                 | QuantType::BF16
                 | QuantType::F32
                 | QuantType::Q6K
@@ -1118,6 +1136,79 @@ impl Qwen4QuantKernels {
             cmd.set_bytes(2, &[m.rows, m.out_stride, n_tok, nk]);
             cmd.dispatch_threadgroups([(m.rows / 4).div_ceil(64), n_tok.div_ceil(4), 1], [64, 4, 1]);
         }
+        Ok(())
+    }
+
+    /// Small-window half-staged GEMM (`tile_nt` in `{8, 16, 32}`, 64 rows per TG, 4 active simdgroups).
+    /// Keeps 100% of MMA lanes busy during speculative verification and small-batch decode.
+    pub fn mmh_small_multi(
+        &self,
+        cmd: &CommandBatch<'_>,
+        mats: &[Q4Mat],
+        xh: &BufferView,
+        x_stride: u32,
+        n_tok: u32,
+        tile_nt: u32,
+    ) -> Result<(), MetalError> {
+        let mode_id = match tile_nt {
+            8 => 801u32,
+            16 => 802u32,
+            32 => 803u32,
+            other => return Err(invalid(format!("mmh_small_multi: unsupported tile_nt {other}"))),
+        };
+        if mats.is_empty() || mats.len() > 4 || n_tok == 0 {
+            return Err(invalid(format!("mmh_small_multi: {} matrices, n_tok={n_tok}", mats.len())));
+        }
+        if !xh.offset.is_multiple_of(16) || !x_stride.is_multiple_of(8) {
+            return Err(invalid(format!("mmh_small_multi: activation offset {} / stride {x_stride}", xh.offset)));
+        }
+        let qt = mats[0].ty;
+        let mut qt2 = qt;
+        for m in mats {
+            check_w("mmh_small_multi", &m.w, m.ty)?;
+            if !Self::mmh_supports(m.ty) || !Self::mmh_cols_ok(m.ty, m.cols, 4) {
+                return Err(invalid(format!("mmh_small_multi: {:?} cols {}", m.ty, m.cols)));
+            }
+            if m.ty != qt {
+                if qt2 != qt && m.ty != qt2 {
+                    return Err(invalid("mmh_small_multi: more than 2 weight types".into()));
+                }
+                qt2 = m.ty;
+            }
+            if m.cols > x_stride {
+                return Err(invalid(format!("mmh_small_multi: x_stride {x_stride} < cols {}", m.cols)));
+            }
+        }
+        let mut p = Q4qGemvParams { n_mats: mats.len() as u32, n_tok, x_stride, k_split: 1, ..Default::default() };
+        let mut tg = 0u32;
+        for (i, m) in mats.iter().enumerate() {
+            let count = m.rows.div_ceil(64);
+            p.m[i] = Q4qMatDesc {
+                rows: m.rows,
+                cols: m.cols,
+                ty: ggml_id(m.ty),
+                ks: 0,
+                row_bytes: mat_row_bytes(m),
+                out_stride: m.out_stride,
+                tg_begin: tg,
+                tg_count: count,
+            };
+            tg += count;
+        }
+        let mut pk = self.key("q4q_mmh", qt, qt2, mode_id);
+        pk.ilv = mats_ilv("mmh_small_multi", mats)?;
+        let pso = self.cache.get_pipeline(pk)?;
+        cmd.set_pipeline(&pso);
+        for i in 0..4 {
+            let m = mats.get(i).unwrap_or(&mats[0]);
+            cmd.set_view(i, &m.w);
+            cmd.set_view(5 + i, &m.out);
+        }
+        cmd.set_view(4, xh);
+        cmd.set_bytes(10, &p);
+        cmd.set_threadgroup_memory(0, hgrid_bytes(qt).max(hgrid_bytes(qt2)));
+        cmd.set_threadgroup_memory(1, 2 * 64 * 64 * 2);
+        cmd.dispatch_threadgroups([tg, n_tok.div_ceil(tile_nt), 1], [128, 1, 1]);
         Ok(())
     }
 
@@ -3037,6 +3128,100 @@ impl Qwen4QuantKernels {
         cmd.set_bytes(2, &p);
         cmd.set_threadgroup_memory(0, grid_bytes(w.ty));
         cmd.dispatch_threadgroups([rows, 1, 1], TPG);
+        Ok(())
+    }
+
+    /// Two-stage 1-bit sign coarse -> exact quant refine LM head (target argmax when `top_k == 1`,
+    /// drafter top-K when `top_k <= 16`). Reads the packed 1-bit sign matrix once per 16-token
+    /// tile and evaluates the exact quantized rows only on the `m_cand = n_tg * k_tg` shortlist.
+    #[allow(clippy::too_many_arguments)]
+    pub fn head_2stage_1b(
+        &self,
+        cmd: &CommandBatch<'_>,
+        w_exact: &Q4Mat,
+        w_bits: &BufferView,
+        rnorm: &BufferView,
+        x: &BufferView,
+        xh: &BufferView,
+        cand_ids: &BufferView,
+        cand_logits: &BufferView,
+        out_tok: &BufferView,
+        out_val: &BufferView,
+        n_tok: u32,
+        x_stride: u32,
+        n_tg: u32,
+        k_tg: u32,
+        top_k: u32,
+        logit_scale: f32,
+        softcap: f32,
+    ) -> Result<(), MetalError> {
+        check_ty("head_2stage_1b", w_exact.ty)?;
+        if n_tok == 0 || !w_exact.cols.is_multiple_of(256) || k_tg == 0 || k_tg > 8 || n_tg == 0 {
+            return Err(invalid(format!(
+                "head_2stage_1b: invalid shape n_tok={n_tok} cols={} n_tg={n_tg} k_tg={k_tg}",
+                w_exact.cols
+            )));
+        }
+        let m_cand = n_tg * k_tg;
+        let vocab_pad = w_exact.rows.next_multiple_of(128);
+        let p = Q4qHead1bParams {
+            vocab: w_exact.rows,
+            cols: w_exact.cols,
+            vocab_pad,
+            n_tok,
+            x_stride,
+            n_tg,
+            k_tg,
+            row_bytes: mat_row_bytes(w_exact),
+            m_cand,
+            top_k,
+            logit_scale,
+            softcap,
+        };
+        let _ = xh;
+
+        // 1. Coarse 1-bit sign M4R LUT GEMM + parallel per-TG top-k_tg shortlist (no to_half needed).
+        let (nt_blk, lut_bytes) = if n_tok == 1 {
+            (1u32, 2 * 256 * 4)
+        } else if n_tok <= 4 {
+            (4u32, 2 * 256 * 8)
+        } else if n_tok <= 8 {
+            (8u32, 2 * 2 * 256 * 8)
+        } else {
+            (16u32, 2 * 4 * 256 * 8)
+        };
+        self.bind(cmd, "q4q_head_coarse_1b", QuantType::F32, QuantType::F32, nt_blk)?;
+        cmd.set_view(0, w_bits);
+        cmd.set_view(1, rnorm);
+        cmd.set_view(2, x);
+        cmd.set_view(3, cand_ids);
+        cmd.set_bytes(4, &p);
+        cmd.set_threadgroup_memory(0, lut_bytes);
+        cmd.dispatch_threadgroups([n_tg, n_tok.div_ceil(nt_blk), 1], [128, 1, 1]);
+        cmd.memory_barrier_buffers();
+
+        // 2. Exact quantized dot product ONLY on shortlisted candidate rows.
+        let mut pk = self.key("q4q_head_refine_exact", w_exact.ty, w_exact.ty, 1);
+        pk.ilv = w_exact.ilv;
+        let pso = self.cache.get_pipeline(pk)?;
+        cmd.set_pipeline(&pso);
+        cmd.set_view(0, &w_exact.w);
+        cmd.set_view(1, x);
+        cmd.set_view(2, cand_ids);
+        cmd.set_view(3, cand_logits);
+        cmd.set_bytes(4, &p);
+        cmd.set_threadgroup_memory(0, hgrid_bytes(w_exact.ty));
+        cmd.dispatch_threadgroups([m_cand.div_ceil(8), n_tok, 1], [128, 1, 1]);
+        cmd.memory_barrier_buffers();
+
+        // 3. Final exact top-k / argmax reduction with logit_scale + softcap.
+        self.bind(cmd, "q4q_head_select_topk", QuantType::F32, QuantType::F32, 1)?;
+        cmd.set_view(0, cand_ids);
+        cmd.set_view(1, cand_logits);
+        cmd.set_view(2, out_tok);
+        cmd.set_view(3, out_val);
+        cmd.set_bytes(4, &p);
+        cmd.dispatch_threadgroups([n_tok, 1, 1], [128, 1, 1]);
         Ok(())
     }
 }

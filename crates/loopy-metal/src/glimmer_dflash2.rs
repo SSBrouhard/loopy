@@ -152,8 +152,48 @@ impl GlimmerDFlash2Ops {
         blk_v: &BufferView,
         partials: &BufferView,
         out: &BufferView,
-        p: DflBlockAttnParams,
+        mut p: DflBlockAttnParams,
     ) -> Result<(), MetalError> {
+        let gqa = if p.n_kv_heads > 0 && p.n_heads % p.n_kv_heads == 0 {
+            p.n_heads / p.n_kv_heads
+        } else {
+            0
+        };
+        let use_flash = p.hd == 128
+            && matches!(gqa, 2 | 4)
+            && p.n_block <= 16
+            && std::env::var("LOOPY_GLIMMER_FLASH_ATTN").as_deref() != Ok("0");
+        if use_flash {
+            let ty = if gqa == 4 { p.n_block.div_ceil(8) } else { 1 };
+            let total_k = p.n_ctx + p.n_block;
+            p.n_splits = total_k
+                .div_ceil(128)
+                .min(48u32.div_ceil((p.n_kv_heads * ty).max(1)))
+                .clamp(1, crate::glimmer_ops::GLM_METAL_MAX_SPLITS);
+            let pso_f = self.cache.get_pipeline(PipelineKey::simple(ShaderSuite::GlimmerDFlash2, "dfl_block_attn_flash"))?;
+            cmd.set_pipeline(&pso_f);
+            cmd.set_view(0, q);
+            cmd.set_view(1, ctx_k);
+            cmd.set_view(2, ctx_v);
+            cmd.set_view(3, blk_k);
+            cmd.set_view(4, blk_v);
+            cmd.set_view(5, partials);
+            cmd.set_view(6, out);
+            cmd.set_bytes(7, &p);
+            cmd.dispatch_threadgroups([p.n_kv_heads, ty, p.n_splits], [128, 1, 1]);
+            if p.n_splits == 1 {
+                return Ok(());
+            }
+            cmd.memory_barrier_buffers();
+            let pso_m = self.cache.get_pipeline(PipelineKey::simple(ShaderSuite::GlimmerDFlash2, "dfl_block_attn_merge"))?;
+            cmd.set_pipeline(&pso_m);
+            cmd.set_view(0, partials);
+            cmd.set_view(1, out);
+            cmd.set_bytes(2, &p);
+            cmd.dispatch_threadgroups([p.n_heads, p.n_block, 1], [32, 1, 1]);
+            return Ok(());
+        }
+
         let pso_s = self.cache.get_pipeline(PipelineKey::simple(ShaderSuite::GlimmerDFlash2, "dfl_block_attn_split"))?;
         cmd.set_pipeline(&pso_s);
         cmd.set_view(0, q);

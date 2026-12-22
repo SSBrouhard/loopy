@@ -63,7 +63,7 @@ impl Default for GlimmerMetalOptions {
             lookup_strong_match: 12,
             lookup_strong_level: 3,
             lookup_ramp: 2,
-            tree_nodes: 7,
+            tree_nodes: 15,
         }
     }
 }
@@ -139,7 +139,9 @@ struct TargetScratch {
     ff_up: Arc<MetalBuffer>,        // [max_tok][ff] f32
     ff_mid: Arc<MetalBuffer>,       // [max_tok][ff] f32
     xh: Arc<MetalBuffer>,           // f16 staged activations for q4q_mmh
-    logits: Arc<MetalBuffer>,       // [max_head_tok][vocab] f32
+    logits: Arc<MetalBuffer>,       // [1 or max_head_tok][vocab] f32 (full only when score_window is used)
+    cand_ids: Arc<MetalBuffer>,     // [max_head_tok][1024] u32 (2-stage 1-bit LM head shortlist)
+    cand_logits: Arc<MetalBuffer>,  // [max_head_tok][1024] f32
     part_tok: Arc<MetalBuffer>,     // [max_head_tok][ARGMAX_TGS] u32
     part_val: Arc<MetalBuffer>,     // [max_head_tok][ARGMAX_TGS] f32
     out_tok: Arc<MetalBuffer>,      // [max_head_tok] u32 (shared)
@@ -167,6 +169,8 @@ struct MetalDFlash2State {
     ctx_v: Vec<Arc<MetalBuffer>>,
     // Working buffers
     rope_freq: Arc<MetalBuffer>,
+    tap_gather: Arc<MetalBuffer>,   // [GLM_TREE_DEPTH][fc_in] f32 (pre-allocated gather scratch)
+    xh: Arc<MetalBuffer>,           // f16 staged activations for drafter mmh (up to 64 tokens, fc_in stride)
     fused: Arc<MetalBuffer>,        // [max_tok][d] f32
     inj_k: Arc<MetalBuffer>,        // [max_tok][kv_dim] f32
     inj_v: Arc<MetalBuffer>,        // [max_tok][kv_dim] f32
@@ -184,7 +188,9 @@ struct MetalDFlash2State {
     ff_up: Arc<MetalBuffer>,        // [max_block][ff] f32
     ff_mid: Arc<MetalBuffer>,       // [max_block][ff] f32
     hidden: Arc<MetalBuffer>,       // [max_block][d] f32
-    logits: Arc<MetalBuffer>,       // [max_block - 1][vocab] f32
+    logits: Arc<MetalBuffer>,       // [1 or (max_block - 1)][vocab] f32
+    cand_ids: Arc<MetalBuffer>,     // [max_block - 1][1024] u32
+    cand_logits: Arc<MetalBuffer>,  // [max_block - 1][1024] f32
     part_tok: Arc<MetalBuffer>,     // [max_block - 1][TOPK_TGS][top_k] u32
     part_val: Arc<MetalBuffer>,     // [max_block - 1][TOPK_TGS][top_k] f32
     out_cand: Arc<MetalBuffer>,     // [max_block - 1][top_k] u32 (shared)
@@ -311,7 +317,11 @@ impl MetalGlimmerEngine {
         let ff_mid = alloc_priv(mt * ff, 4, "glm_ff_mid")?;
         let xh_stride = d.max(q_dim).max(ff) as u32;
         let xh = alloc_priv(Qwen4QuantKernels::mmh_halves(xh_stride, mt as u32), 2, "glm_xh")?;
-        let logits = alloc_shared(max_head_tok * vocab, 4, "glm_logits")?;
+        let use_2stage = weights.output_1b.is_some();
+        let logits_rows = if use_2stage { 1 } else { max_head_tok };
+        let logits = alloc_shared(logits_rows * vocab, 4, "glm_logits")?;
+        let cand_ids = alloc_priv(max_head_tok * 1024, 4, "glm_cand_ids")?;
+        let cand_logits = alloc_priv(max_head_tok * 1024, 4, "glm_cand_logits")?;
         let part_tok = alloc_priv(max_head_tok * (GLM_METAL_ARGMAX_TGS as usize), 4, "glm_ptok")?;
         let part_val = alloc_priv(max_head_tok * (GLM_METAL_ARGMAX_TGS as usize), 4, "glm_pval")?;
         let out_tok = alloc_shared(max_head_tok, 4, "glm_otok")?;
@@ -350,6 +360,8 @@ impl MetalGlimmerEngine {
             ff_mid,
             xh,
             logits,
+            cand_ids,
+            cand_logits,
             part_tok,
             part_val,
             out_tok,
@@ -407,8 +419,12 @@ impl MetalGlimmerEngine {
                     .token_embd
                     .dequant_row_host(weights.gguf(), dcfg.mask_token_id as usize, &mut mask_embd)?;
 
+                let dfl_xh_stride = dcfg.fc_in().max(dcfg.ff_dim).max(dq_dim).max(d) as u32;
+                let dfl_logits_elems = if use_2stage { 4 } else { n_slots * vocab };
                 let dfl_state = MetalDFlash2State {
                     rope_freq: make_rope_freqs(&device, dcfg.rope_theta, dcfg.rope_dim, "dfl_rope_freq")?,
+                    tap_gather: da_priv(GLM_TREE_DEPTH * dcfg.fc_in(), 4, "dfl_tap_gather")?,
+                    xh: da_priv(Qwen4QuantKernels::mmh_halves(dfl_xh_stride, 64), 2, "dfl_xh")?,
                     fused: da_priv(mt * d, 4, "dfl_fused")?,
                     inj_k: da_priv(mt * dk_dim, 4, "dfl_inj_k")?,
                     inj_v: da_priv(mt * dk_dim, 4, "dfl_inj_v")?,
@@ -430,7 +446,9 @@ impl MetalGlimmerEngine {
                     ff_up: da_priv(nb * dcfg.ff_dim, 4, "dfl_ff_up")?,
                     ff_mid: da_priv(nb * dcfg.ff_dim, 4, "dfl_ff_mid")?,
                     hidden: da_priv(nb * d, 4, "dfl_hidden")?,
-                    logits: da_priv(n_slots * vocab, 4, "dfl_logits")?,
+                    logits: da_priv(dfl_logits_elems, 4, "dfl_logits")?,
+                    cand_ids: da_priv(n_slots * 1024, 4, "dfl_cand_ids")?,
+                    cand_logits: da_priv(n_slots * 1024, 4, "dfl_cand_logits")?,
                     part_tok: da_priv(n_slots * (DFL_METAL_TOPK_TGS as usize) * top_k, 4, "dfl_ptok")?,
                     part_val: da_priv(n_slots * (DFL_METAL_TOPK_TGS as usize) * top_k, 4, "dfl_pval")?,
                     out_cand: da_shared(n_slots * top_k, 4, "dfl_cand")?,
@@ -514,9 +532,22 @@ impl MetalGlimmerEngine {
                 .map_or(0, |d| d.weights.gpu_bytes() + d.total_bytes)) as u64)
     }
 
-    /// Runs a window of tokens on slot 0 and keeps the logits buffer valid for `last_logits`.
+    /// Runs a window of tokens on slot 0 and keeps the full logits buffer valid for `last_logits`.
     pub fn score_window(&mut self, tokens: &[u32]) -> Result<Vec<u32>> {
-        let (ot, _) = self.forward_slot(0, tokens, HeadMode::All)?;
+        let vocab = self.weights.config().vocab_size;
+        let need_bytes = (tokens.len() * vocab * 4).next_multiple_of(16);
+        if self.scratch.logits.len() < need_bytes {
+            self.scratch.logits = self
+                .weights
+                .device()
+                .alloc_shared_zeroed(need_bytes, Some("glm_logits_full"))?;
+        }
+        let max_k = (self.slot_seq_len[0] + tokens.len()) as u32;
+        let capture_taps = !self.tap_layers.is_empty();
+        let (ot, _) = self.run_target_pass_inner(tokens, 0, 0, HeadMode::All, max_k, capture_taps, true)?;
+        self.slot_seq_len[0] += tokens.len();
+        self.history.extend_from_slice(tokens);
+        self.tree_pending_n = 0;
         Ok(ot)
     }
 
@@ -650,6 +681,7 @@ impl MetalGlimmerEngine {
         let mut xh_converted = false;
         while !q4_list.is_empty() {
             let t0 = q4_list[0].ty;
+            let ilv0 = q4_list[0].ilv;
             let mut t1 = t0;
             let mut group: Vec<Q4Mat> = vec![q4_list[0].clone()];
             let mut taken = vec![false; q4_list.len()];
@@ -657,6 +689,9 @@ impl MetalGlimmerEngine {
             for j in 1..q4_list.len() {
                 if group.len() >= 4 {
                     break;
+                }
+                if q4_list[j].ilv != ilv0 {
+                    continue;
                 }
                 let tj = q4_list[j].ty;
                 if tj == t0 || tj == t1 || t1 == t0 {
@@ -668,7 +703,22 @@ impl MetalGlimmerEngine {
                 }
             }
 
-            let mmh_min = if mat_mode == "mmh" { 8u32 } else { 32u32 };
+            // Apple M6 optimal dispatch table (measured across IQ3_S/IQ2_S/IQ3_XXS/Q4_K/Q4_0):
+            //   n_tok == 1:      gemv_wide(8) for ilv (128-129 GB/s), gemv_wide(4) for wide Q4_0, gemv_multi otherwise.
+            //   n_tok == 2:      gemv_multi (beats MMA & MMH with zero staging).
+            //   n_tok == 3..8:   mma_multi_tiled(nr=4, rt=1, nsg=4, half=false) — 2.15x faster than mmh141, zero to_half, FP32 exact!
+            //   n_tok == 9..16:  mma_multi_tiled(nr=4, rt=2, nsg=4, half=true)  — 1.18x faster than mmh141, zero to_half!
+            //   n_tok >= 17:     mmh_multi(1, 4, 1) — fastest up to T=2048 prefill.
+            let cols_256 = group.iter().all(|m| m.cols.is_multiple_of(256));
+            let mmh_min = if mat_mode == "mma_f16" {
+                u32::MAX
+            } else if mat_mode == "mmh64" {
+                32u32
+            } else if mat_mode == "mmh_small" {
+                2u32
+            } else {
+                17u32
+            };
             let can_mmh = n_tok >= mmh_min
                 && mat_mode != "gemv"
                 && mat_mode != "gemm_pf"
@@ -680,7 +730,21 @@ impl MetalGlimmerEngine {
                     .all(|m| Qwen4QuantKernels::mmh_supports(m.ty) && Qwen4QuantKernels::mmh_cols_ok(m.ty, m.cols, 4));
 
             if n_tok == 1 || mat_mode == "gemv" {
+                if n_tok == 1 && ilv0 {
+                    q4q.gemv_wide(cmd, &group, x, x_stride, 8)?;
+                } else if n_tok == 1 && group.len() == 1 && group[0].ty == loopy_metal::QuantType::Q4_0 && group[0].cols >= 16384 {
+                    q4q.gemv_wide(cmd, &group, x, x_stride, 4)?;
+                } else {
+                    q4q.gemv_multi(cmd, &group, x, x_stride, n_tok, &Q4Epilogue::None)?;
+                }
+            } else if n_tok == 2 && mat_mode != "mmh_small" && mat_mode != "mma_f16" {
                 q4q.gemv_multi(cmd, &group, x, x_stride, n_tok, &Q4Epilogue::None)?;
+            } else if n_tok <= 16 && cols_256 && mat_mode != "mmh_small" && mat_mode != "gemm_pf" {
+                if n_tok <= 8 {
+                    q4q.mma_multi_tiled(cmd, &group, x, x_stride, n_tok, 4, 1, mma_nsg, true)?;
+                } else {
+                    q4q.mma_multi_tiled(cmd, &group, x, x_stride, n_tok, 4, 2, mma_nsg, true)?;
+                }
             } else if can_mmh {
                 let xhv = xh.unwrap();
                 if !xh_converted {
@@ -688,10 +752,10 @@ impl MetalGlimmerEngine {
                     cmd.memory_barrier_buffers();
                     xh_converted = true;
                 }
-                let use_128 = n_tok >= 96
-                    && group.iter().all(|m| Qwen4QuantKernels::mmh_cols_ok(m.ty, m.cols, 8));
-                if use_128 {
-                    q4q.mmh_multi(cmd, &group, xhv, x_stride, n_tok, 1, 8, 2, None)?;
+                if n_tok <= 8 && mat_mode == "mmh_small" {
+                    q4q.mmh_small_multi(cmd, &group, xhv, x_stride, n_tok, 8)?;
+                } else if n_tok <= 16 && mat_mode == "mmh_small" {
+                    q4q.mmh_small_multi(cmd, &group, xhv, x_stride, n_tok, 16)?;
                 } else {
                     q4q.mmh_multi(cmd, &group, xhv, x_stride, n_tok, 1, 4, 1, None)?;
                 }
@@ -784,6 +848,19 @@ impl MetalGlimmerEngine {
         max_keys_hint: u32,
         capture_taps: bool,
     ) -> Result<(Vec<u32>, Vec<f32>)> {
+        self.run_target_pass_inner(tokens, slot, mode, head, max_keys_hint, capture_taps, false)
+    }
+
+    fn run_target_pass_inner(
+        &mut self,
+        tokens: &[u32],
+        slot: usize,
+        mode: u32,
+        head: HeadMode,
+        max_keys_hint: u32,
+        capture_taps: bool,
+        force_full_logits: bool,
+    ) -> Result<(Vec<u32>, Vec<f32>)> {
         let n = tokens.len();
         let cfg = self.weights.config().clone();
         let d = cfg.hidden_size as u32;
@@ -821,7 +898,14 @@ impl MetalGlimmerEngine {
         let rope_v = full_view(&self.scratch.rope_freq);
         let taps_v = full_view(&self.scratch.taps);
 
-        let n_splits = GlimmerOps::choose_splits(max_keys_hint.max(1), n_u32, cfg.n_heads as u32);
+        let n_splits = GlimmerOps::choose_splits_gqa(
+            max_keys_hint.max(1),
+            n_u32,
+            cfg.n_heads as u32,
+            cfg.n_kv_heads as u32,
+            cfg.head_dim as u32,
+            mode,
+        );
         let attn_scale = 1.0f32 / (cfg.head_dim as f32).sqrt();
         let n_taps = self.tap_layers.len() as u32;
 
@@ -847,23 +931,26 @@ impl MetalGlimmerEngine {
             let layer = &self.weights.layers[il];
             let is_swa = u32::from(cfg.layer_is_swa[il]);
 
-            // 1. Attention pre-norm (+ optional Int8/Int16 fake-quant)
-            self.ops.rms_norm(
-                &cmd,
-                &x_v,
-                &layer.attn_norm,
-                &h_v,
-                GlmRmsParams {
-                    n_tok: n_u32,
-                    d,
-                    x_stride: d,
-                    out_stride: d,
-                    act_quant: act_q,
-                    eps: cfg.rms_norm_eps,
-                    ..Default::default()
-                },
-            )?;
-            cmd.memory_barrier_buffers();
+            // 1. Attention pre-norm (+ optional Int8/Int16 fake-quant).
+            // For il > 0 this was already fused into the previous layer's post_ffw_norm + residual!
+            if il == 0 {
+                self.ops.rms_norm(
+                    &cmd,
+                    &x_v,
+                    &layer.attn_norm,
+                    &h_v,
+                    GlmRmsParams {
+                        n_tok: n_u32,
+                        d,
+                        x_stride: d,
+                        out_stride: d,
+                        act_quant: act_q,
+                        eps: cfg.rms_norm_eps,
+                        ..Default::default()
+                    },
+                )?;
+                cmd.memory_barrier_buffers();
+            }
 
             // 2. Q, K, V, Gate projections
             Self::dispatch_mats(
@@ -972,7 +1059,7 @@ impl MetalGlimmerEngine {
             }
             cmd.memory_barrier_buffers();
 
-            // 5. Output projection + fused post-attention norm & residual add
+            // 5. Output projection + fused post-attention norm, residual add, and FFN pre-norm!
             Self::dispatch_mats(
                 &self.q4q,
                 &self.ink2q,
@@ -987,40 +1074,27 @@ impl MetalGlimmerEngine {
             )?;
             cmd.memory_barrier_buffers();
 
-            self.ops.post_norm_res(
+            self.ops.post_norm_res_pre_norm(
                 &cmd,
                 &x_v,
                 &y_o_v,
                 &layer.post_attn_norm,
+                &layer.ffn_norm,
+                &h_v,
                 GlmPostNormResParams {
                     n_tok: n_u32,
                     d,
                     x_stride: d,
                     y_stride: d,
                     eps: GLIMMER_POST_NORM_EPS,
-                    ..Default::default()
-                },
-            )?;
-            cmd.memory_barrier_buffers();
-
-            // 6. FFN pre-norm + fused Gate & Up projection
-            self.ops.rms_norm(
-                &cmd,
-                &x_v,
-                &layer.ffn_norm,
-                &h_v,
-                GlmRmsParams {
-                    n_tok: n_u32,
-                    d,
-                    x_stride: d,
+                    pre_eps: cfg.rms_norm_eps,
                     out_stride: d,
                     act_quant: act_q,
-                    eps: cfg.rms_norm_eps,
-                    ..Default::default()
                 },
             )?;
             cmd.memory_barrier_buffers();
 
+            // 6. Fused Gate & Up projection
             Self::dispatch_mats(
                 &self.q4q,
                 &self.ink2q,
@@ -1070,20 +1144,41 @@ impl MetalGlimmerEngine {
             )?;
             cmd.memory_barrier_buffers();
 
-            self.ops.post_norm_res(
-                &cmd,
-                &x_v,
-                &y_o_v,
-                &layer.post_ffw_norm,
-                GlmPostNormResParams {
-                    n_tok: n_u32,
-                    d,
-                    x_stride: d,
-                    y_stride: d,
-                    eps: GLIMMER_POST_NORM_EPS,
-                    ..Default::default()
-                },
-            )?;
+            if il + 1 < cfg.n_layers {
+                self.ops.post_norm_res_pre_norm(
+                    &cmd,
+                    &x_v,
+                    &y_o_v,
+                    &layer.post_ffw_norm,
+                    &self.weights.layers[il + 1].attn_norm,
+                    &h_v,
+                    GlmPostNormResParams {
+                        n_tok: n_u32,
+                        d,
+                        x_stride: d,
+                        y_stride: d,
+                        eps: GLIMMER_POST_NORM_EPS,
+                        pre_eps: cfg.rms_norm_eps,
+                        out_stride: d,
+                        act_quant: act_q,
+                    },
+                )?;
+            } else {
+                self.ops.post_norm_res(
+                    &cmd,
+                    &x_v,
+                    &y_o_v,
+                    &layer.post_ffw_norm,
+                    GlmPostNormResParams {
+                        n_tok: n_u32,
+                        d,
+                        x_stride: d,
+                        y_stride: d,
+                        eps: GLIMMER_POST_NORM_EPS,
+                        ..Default::default()
+                    },
+                )?;
+            }
             cmd.memory_barrier_buffers();
         }
 
@@ -1142,38 +1237,61 @@ impl MetalGlimmerEngine {
             )?;
             cmd.memory_barrier_buffers();
 
-            let logits_v = full_view(&self.scratch.logits);
-            Self::dispatch_mats(
-                &self.q4q,
-                &self.ink2q,
-                &cmd,
-                &[(&self.weights.output, logits_v.clone(), vocab)],
-                &h_v,
-                Some(&xh_v),
-                d,
-                hn as u32,
-                &self.mat_mode,
-                self.mma_nsg,
-            )?;
-            cmd.memory_barrier_buffers();
+            if let (false, Some(h1b)) = (force_full_logits, &self.weights.output_1b) {
+                let w_exact = self.weights.output.to_q4_mat(full_view(&self.scratch.logits), vocab);
+                self.q4q.head_2stage_1b(
+                    &cmd,
+                    &w_exact,
+                    &h1b.w_bits,
+                    &h1b.rnorm,
+                    &h_v,
+                    &xh_v,
+                    &full_view(&self.scratch.cand_ids),
+                    &full_view(&self.scratch.cand_logits),
+                    &full_view(&self.scratch.out_tok),
+                    &full_view(&self.scratch.out_val),
+                    hn as u32,
+                    d,
+                    h1b.n_tg,
+                    h1b.k_tg,
+                    1,
+                    cfg.logit_scale,
+                    cfg.final_logit_softcap,
+                )?;
+            } else {
+                let logits_v = full_view(&self.scratch.logits);
+                Self::dispatch_mats(
+                    &self.q4q,
+                    &self.ink2q,
+                    &cmd,
+                    &[(&self.weights.output, logits_v.clone(), vocab)],
+                    &h_v,
+                    Some(&xh_v),
+                    d,
+                    hn as u32,
+                    &self.mat_mode,
+                    self.mma_nsg,
+                )?;
+                cmd.memory_barrier_buffers();
 
-            self.ops.argmax(
-                &cmd,
-                &logits_v,
-                &full_view(&self.scratch.part_tok),
-                &full_view(&self.scratch.part_val),
-                &full_view(&self.scratch.out_tok),
-                &full_view(&self.scratch.out_val),
-                GlmArgmaxParams {
-                    n_tok: hn as u32,
-                    vocab,
-                    stride: vocab,
-                    n_tg: GLM_METAL_ARGMAX_TGS,
-                    logit_scale: cfg.logit_scale,
-                    softcap: cfg.final_logit_softcap,
-                    ..Default::default()
-                },
-            )?;
+                self.ops.argmax(
+                    &cmd,
+                    &logits_v,
+                    &full_view(&self.scratch.part_tok),
+                    &full_view(&self.scratch.part_val),
+                    &full_view(&self.scratch.out_tok),
+                    &full_view(&self.scratch.out_val),
+                    GlmArgmaxParams {
+                        n_tok: hn as u32,
+                        vocab,
+                        stride: vocab,
+                        n_tg: GLM_METAL_ARGMAX_TGS,
+                        logit_scale: cfg.logit_scale,
+                        softcap: cfg.final_logit_softcap,
+                        ..Default::default()
+                    },
+                )?;
+            }
         }
 
         cmd.commit_and_wait()?;
@@ -1267,21 +1385,13 @@ impl MetalGlimmerEngine {
         Ok(res)
     }
 
-    /// Commits the accepted tree path (`keep` node indices, root first) into slot 0 KV cache.
-    pub fn tree_commit(&mut self, keep: &[u32], accepted_tokens: &[u32]) -> Result<()> {
-        if self.tree_pending_n == 0 || keep.is_empty() || keep.len() != accepted_tokens.len() {
-            return Err(EngineError::InvalidArgument("tree_commit: invalid keep slice".into()));
-        }
-        let n_keep = keep.len();
-        let pos0 = self.slot_seq_len[0] as u32;
+    /// Encodes `tree_commit` KV copies into an active `CommandBatch` (`scratch.keep` already written).
+    fn encode_tree_commit(&self, cmd: &CommandBatch<'_>, n_keep: usize, pos0: u32) -> Result<()> {
         let kv_dim = self.weights.config().kv_dim() as u32;
-        self.scratch.keep.write_slice(0, keep);
-
-        let cmd = CommandBatch::begin(self.weights.device(), self.weights.residency(), Some("glm_tree_commit"))?;
         let keep_v = full_view(&self.scratch.keep);
         for il in 0..self.weights.config().n_layers {
             self.ops.tree_commit(
-                &cmd,
+                cmd,
                 &full_view(&self.scratch.node_k[il]),
                 &full_view(&self.scratch.node_v[il]),
                 &full_view(&self.scratch.kv_k[il]),
@@ -1295,15 +1405,33 @@ impl MetalGlimmerEngine {
                 },
             )?;
         }
+        Ok(())
+    }
+
+    /// Commits the accepted tree path (`keep` node indices, root first) into slot 0 KV cache.
+    pub fn tree_commit(&mut self, keep: &[u32], accepted_tokens: &[u32]) -> Result<()> {
+        if self.tree_pending_n == 0 || keep.is_empty() || keep.len() != accepted_tokens.len() {
+            return Err(EngineError::InvalidArgument("tree_commit: invalid keep slice".into()));
+        }
+        let n_keep = keep.len();
+        let pos0 = self.slot_seq_len[0];
+        self.scratch.keep.write_slice(0, keep);
+
+        let cmd = CommandBatch::begin(self.weights.device(), self.weights.residency(), Some("glm_tree_commit"))?;
+        self.encode_tree_commit(&cmd, n_keep, pos0 as u32)?;
+        if self.drafter.is_some() {
+            cmd.memory_barrier_buffers();
+            self.encode_inject_drafter_selected(&cmd, keep, pos0)?;
+        }
         cmd.commit_and_wait()?;
 
         self.slot_seq_len[0] += n_keep;
         self.history.extend_from_slice(accepted_tokens);
         self.tree_pending_n = 0;
-
-        // Also inject accepted taps into DFlash-2 drafter if attached!
-        if self.drafter.is_some() {
-            self.inject_drafter_selected(keep, pos0 as usize)?;
+        if let Some(dfl) = self.drafter.as_mut() {
+            if pos0 + n_keep <= dfl.ctx_cap {
+                dfl.n_ctx = pos0 + n_keep;
+            }
         }
         Ok(())
     }
@@ -1388,183 +1516,200 @@ impl MetalGlimmerEngine {
         self.prefill_slot(0, prompt)
     }
 
-    /// Injects `n` contiguous tap vectors from `self.scratch.taps[0..n]` into the DFlash-2 KV cache at `pos0`.
-    fn inject_drafter_contiguous(&mut self, n: usize, pos0: usize) -> Result<()> {
-        let Some(dfl) = self.drafter.as_mut() else {
+    /// Encodes DFlash-2 tap injection from `taps_src` (`[n][fc_in]`) into `ctx_k/v[pos0..pos0+n]`.
+    fn encode_inject_drafter_from(
+        &self,
+        cmd: &CommandBatch<'_>,
+        taps_src: &BufferView,
+        n: usize,
+        pos0: usize,
+    ) -> Result<()> {
+        let Some(dfl) = self.drafter.as_ref() else {
             return Ok(());
         };
         if n == 0 || pos0 + n > dfl.ctx_cap {
             return Ok(());
         }
-        let dcfg = dfl.weights.config().clone();
+        let dcfg = dfl.weights.config();
         let d = dcfg.hidden_size as u32;
         let fc_in = dcfg.fc_in() as u32;
         let kv_dim = dcfg.kv_dim() as u32;
-        let n_u32 = n as u32;
         let act_q = act_code(self.opts.drafter_act);
 
-        let cmd = CommandBatch::begin(self.weights.device(), self.weights.residency(), Some("dfl_inject"))?;
-        let taps_v = full_view(&self.scratch.taps);
+        let dfl_xh_v = full_view(&dfl.xh);
         let fused_v = full_view(&dfl.fused);
         let h_v = full_view(&self.scratch.h);
         let k_v = full_view(&dfl.inj_k);
         let v_v = full_view(&dfl.inj_v);
         let rope_v = full_view(&dfl.rope_freq);
 
-        // fc: [n][fc_in] -> [n][d]
-        Self::dispatch_mats(
-            &self.q4q,
-            &self.ink2q,
-            &cmd,
-            &[(&dfl.weights.fc, h_v.clone(), d)],
-            &taps_v,
-            None,
-            fc_in,
-            n_u32,
-            &self.mat_mode,
-            self.mma_nsg,
-        )?;
-        cmd.memory_barrier_buffers();
+        // Process in chunks of <= 64 tokens so `dfl.xh` (4.2 MiB) enables fast `mmh` for fc & wk/wv!
+        let mut off = 0usize;
+        while off < n {
+            let cnt = (n - off).min(64);
+            let cnt_u32 = cnt as u32;
+            let src_chunk = BufferView {
+                buffer: taps_src.buffer.clone(),
+                offset: taps_src.offset + off * (fc_in as usize) * 4,
+                len: cnt * (fc_in as usize) * 4,
+            };
 
-        // enc_norm: [n][d] -> fused[n][d]
-        self.ops.rms_norm(
-            &cmd,
-            &h_v,
-            &dfl.weights.enc_norm,
-            &fused_v,
-            GlmRmsParams {
-                n_tok: n_u32,
-                d,
-                x_stride: d,
-                out_stride: d,
-                act_quant: act_q,
-                eps: dcfg.rms_norm_eps,
-                ..Default::default()
-            },
-        )?;
-        cmd.memory_barrier_buffers();
-
-        for il in 0..dcfg.n_layers {
-            let dl = &dfl.weights.layers[il];
             Self::dispatch_mats(
                 &self.q4q,
                 &self.ink2q,
-                &cmd,
-                &[(&dl.wk, k_v.clone(), kv_dim), (&dl.wv, v_v.clone(), kv_dim)],
-                &fused_v,
-                None,
-                d,
-                n_u32,
+                cmd,
+                &[(&dfl.weights.fc, h_v.clone(), d)],
+                &src_chunk,
+                Some(&dfl_xh_v),
+                fc_in,
+                cnt_u32,
                 &self.mat_mode,
                 self.mma_nsg,
             )?;
             cmd.memory_barrier_buffers();
 
-            dfl.dfl_ops.qk_norm_rope_neox(
-                &cmd,
-                &k_v,
-                &k_v,
-                &v_v,
-                &dl.k_norm,
-                &dl.k_norm,
-                &rope_v,
-                &full_view(&dfl.ctx_k[il]),
-                &full_view(&dfl.ctx_v[il]),
-                DflQkRopeParams {
-                    n_tok: n_u32,
-                    n_heads: dcfg.n_heads as u32,
-                    n_kv_heads: dcfg.n_kv_heads as u32,
-                    hd: dcfg.head_dim as u32,
-                    rope_dim: dcfg.rope_dim as u32,
-                    pos0: pos0 as u32,
-                    kv_dim,
-                    inject_mode: 1,
+            self.ops.rms_norm(
+                cmd,
+                &h_v,
+                &dfl.weights.enc_norm,
+                &fused_v,
+                GlmRmsParams {
+                    n_tok: cnt_u32,
+                    d,
+                    x_stride: d,
+                    out_stride: d,
+                    act_quant: act_q,
                     eps: dcfg.rms_norm_eps,
                     ..Default::default()
                 },
             )?;
             cmd.memory_barrier_buffers();
-        }
 
-        cmd.commit_and_wait()?;
-        dfl.n_ctx = pos0 + n;
+            for il in 0..dcfg.n_layers {
+                let dl = &dfl.weights.layers[il];
+                Self::dispatch_mats(
+                    &self.q4q,
+                    &self.ink2q,
+                    cmd,
+                    &[(&dl.wk, k_v.clone(), kv_dim), (&dl.wv, v_v.clone(), kv_dim)],
+                    &fused_v,
+                    Some(&dfl_xh_v),
+                    d,
+                    cnt_u32,
+                    &self.mat_mode,
+                    self.mma_nsg,
+                )?;
+                cmd.memory_barrier_buffers();
+
+                dfl.dfl_ops.qk_norm_rope_neox(
+                    cmd,
+                    &k_v,
+                    &k_v,
+                    &v_v,
+                    &dl.k_norm,
+                    &dl.k_norm,
+                    &rope_v,
+                    &full_view(&dfl.ctx_k[il]),
+                    &full_view(&dfl.ctx_v[il]),
+                    DflQkRopeParams {
+                        n_tok: cnt_u32,
+                        n_heads: dcfg.n_heads as u32,
+                        n_kv_heads: dcfg.n_kv_heads as u32,
+                        hd: dcfg.head_dim as u32,
+                        rope_dim: dcfg.rope_dim as u32,
+                        pos0: (pos0 + off) as u32,
+                        kv_dim,
+                        inject_mode: 1,
+                        eps: dcfg.rms_norm_eps,
+                        ..Default::default()
+                    },
+                )?;
+                cmd.memory_barrier_buffers();
+            }
+            off += cnt;
+        }
         Ok(())
     }
 
-    /// Gathers accepted tree node taps into contiguous rows 0..keep.len() and injects into drafter.
-    fn inject_drafter_selected(&mut self, keep: &[u32], pos0: usize) -> Result<()> {
-        let Some(dfl) = self.drafter.as_mut() else {
+    /// Encodes tap gather (when `keep` is non-contiguous) + drafter KV injection into `cmd`.
+    fn encode_inject_drafter_selected(
+        &self,
+        cmd: &CommandBatch<'_>,
+        keep: &[u32],
+        pos0: usize,
+    ) -> Result<()> {
+        let Some(dfl) = self.drafter.as_ref() else {
             return Ok(());
         };
         let n_keep = keep.len();
         if n_keep == 0 || pos0 + n_keep > dfl.ctx_cap {
             return Ok(());
         }
-        // If keep is already [0, 1, ..., n_keep-1], no gather needed!
         let contiguous = keep.iter().enumerate().all(|(i, &k)| k as usize == i);
         if contiguous {
-            return self.inject_drafter_contiguous(n_keep, pos0);
+            return self.encode_inject_drafter_from(cmd, &full_view(&self.scratch.taps), n_keep, pos0);
         }
-        // Gather selected tap rows via blit into a temporary contiguous region (or host copy).
-        // `self.scratch.taps` is private; blit row by row into `dfl.fused`? No, fc_in = n_taps * d.
-        // Allocate a tiny transient shared or blit into a scratch slice of `taps` after `tree_pending_n`!
-        let row_bytes = dfl.weights.config().fc_in() * 4;
-        let tmp = self.weights.device().alloc_private(n_keep * row_bytes, Some("dfl_tap_gather"))?;
-        {
-            let cmd = CommandBatch::begin(self.weights.device(), self.weights.residency(), Some("dfl_tap_gather"))?;
-            // Wait: CommandBatch wraps a compute encoder; copy via `glm_copy_tap` or blit?
-            // Use `glm_copy_tap` per node (n_keep <= 16, each row is ~80 KB -> ~2 µs total!).
-            let d = self.weights.config().hidden_size as u32;
-            let n_taps = self.tap_layers.len() as u32;
-            let fc_in_bytes = (n_taps as usize) * (d as usize) * 4;
-            for (dst_i, &src_node) in keep.iter().enumerate() {
-                for ti in 0..n_taps {
-                    let src_v = sub_view(
-                        &self.scratch.taps,
-                        (src_node as usize) * fc_in_bytes + (ti as usize) * (d as usize) * 4,
-                        (d as usize) * 4,
-                    );
-                    let dst_v = sub_view(&tmp, dst_i * fc_in_bytes, fc_in_bytes);
-                    self.ops.copy_tap(
-                        &cmd,
-                        &src_v,
-                        &dst_v,
-                        GlmCopyTapParams {
-                            n_tok: 1,
-                            d,
-                            src_stride: d,
-                            tap_idx: ti,
-                            n_taps,
-                            ..Default::default()
-                        },
-                    )?;
-                }
+        let d = self.weights.config().hidden_size as u32;
+        let n_taps = self.tap_layers.len() as u32;
+        let fc_in_bytes = (n_taps as usize) * (d as usize) * 4;
+        for (dst_i, &src_node) in keep.iter().enumerate() {
+            for ti in 0..n_taps {
+                let src_v = sub_view(
+                    &self.scratch.taps,
+                    (src_node as usize) * fc_in_bytes + (ti as usize) * (d as usize) * 4,
+                    (d as usize) * 4,
+                );
+                let dst_v = sub_view(&dfl.tap_gather, dst_i * fc_in_bytes, fc_in_bytes);
+                self.ops.copy_tap(
+                    cmd,
+                    &src_v,
+                    &dst_v,
+                    GlmCopyTapParams {
+                        n_tok: 1,
+                        d,
+                        src_stride: d,
+                        tap_idx: ti,
+                        n_taps,
+                        ..Default::default()
+                    },
+                )?;
             }
-            cmd.commit_and_wait()?;
         }
-        // Temporarily swap taps buffer, inject, swap back.
-        let orig = std::mem::replace(&mut self.scratch.taps, tmp);
-        let res = self.inject_drafter_contiguous(n_keep, pos0);
-        self.scratch.taps = orig;
-        res
+        cmd.memory_barrier_buffers();
+        self.encode_inject_drafter_from(cmd, &full_view(&dfl.tap_gather), n_keep, pos0)
     }
 
-    /// Runs one DFlash-2 draft block pass (`[anchor, <mask> * (n_block - 1)]`), returning
-    /// `(candidates, unary, scores)` matching `CpuDFlash2Drafter::block` layout:
-    /// - `candidates`: `[n_slots * top_k]` (for slots `1..n_block`)
-    /// - `unary`: `[n_slots * top_k]`
-    /// - `scores`: `[n_slots * top_k * top_k]` (`scores[slot * k * k + ci + k * j]`)
-    pub fn draft_lattice(
-        &mut self,
-        anchor: u32,
+    /// Injects `n` contiguous tap vectors from `self.scratch.taps[0..n]` into the DFlash-2 KV cache at `pos0`.
+    fn inject_drafter_contiguous(&mut self, n: usize, pos0: usize) -> Result<()> {
+        let Some(ctx_cap) = self.drafter.as_ref().map(|d| d.ctx_cap) else {
+            return Ok(());
+        };
+        if n == 0 || pos0 + n > ctx_cap {
+            return Ok(());
+        }
+        let cmd = CommandBatch::begin(self.weights.device(), self.weights.residency(), Some("dfl_inject"))?;
+        self.encode_inject_drafter_from(&cmd, &full_view(&self.scratch.taps), n, pos0)?;
+        cmd.commit_and_wait()?;
+        if let Some(dfl) = self.drafter.as_mut() {
+            dfl.n_ctx = pos0 + n;
+        }
+        Ok(())
+    }
+
+    /// Writes `[anchor, <mask> * (n_block - 1)]` into `dfl.x` and encodes one DFlash-2 draft block pass
+    /// into `cmd`, using `n_ctx_eff` context tokens and RoPE position `rope_pos0`.
+    fn encode_draft_lattice(
+        &self,
+        cmd: &CommandBatch<'_>,
         n_block: usize,
-    ) -> Result<(Vec<u32>, Vec<f32>, Vec<f32>, usize)> {
+        n_ctx_eff: u32,
+        rope_pos0: u32,
+    ) -> Result<()> {
         let dfl = self
             .drafter
             .as_ref()
             .ok_or_else(|| EngineError::Unsupported("no DFlash-2 drafter loaded".into()))?;
-        let dcfg = dfl.weights.config().clone();
-        let n_block = n_block.clamp(2, dcfg.block_size);
+        let dcfg = dfl.weights.config();
         let n_slots = n_block - 1;
         let top_k = dcfg.selector_top_k;
         let rank = dcfg.selector_rank;
@@ -1576,22 +1721,6 @@ impl MetalGlimmerEngine {
         let nb_u32 = n_block as u32;
         let act_q = act_code(self.opts.drafter_act);
 
-        // Write [anchor, mask, mask, ...] embeddings into shared dfl.x
-        {
-            let du = d as usize;
-            let mut anchor_row = vec![0.0f32; du];
-            self.weights.token_embd.dequant_row_host(
-                self.weights.gguf(),
-                anchor as usize,
-                &mut anchor_row,
-            )?;
-            dfl.x.write_slice(0, &anchor_row);
-            for s in 1..n_block {
-                dfl.x.write_slice(s * du * 4, &dfl.mask_embd);
-            }
-        }
-
-        let cmd = CommandBatch::begin(self.weights.device(), self.weights.residency(), Some("dfl_draft"))?;
         let x_v = full_view(&dfl.x);
         let h_v = full_view(&dfl.h);
         let dyn_v = full_view(&dfl.dyn_w);
@@ -1607,10 +1736,9 @@ impl MetalGlimmerEngine {
         let ff_mid_v = full_view(&dfl.ff_mid);
         let rope_v = full_view(&dfl.rope_freq);
         let hidden_v = full_view(&dfl.hidden);
-        let xh_v = full_view(&self.scratch.xh);
+        let xh_v = full_view(&dfl.xh);
 
-        let n_ctx = dfl.n_ctx as u32;
-        let total_keys = n_ctx + nb_u32;
+        let total_keys = n_ctx_eff + nb_u32;
         let n_splits = GlimmerOps::choose_splits(total_keys.max(1), nb_u32, dcfg.n_heads as u32)
             .min(DFL_METAL_MAX_SPLITS);
         let attn_scale = 1.0f32 / (dcfg.head_dim as f32).sqrt();
@@ -1623,7 +1751,7 @@ impl MetalGlimmerEngine {
 
             // 1. Attn RMSNorm + dyn conv proj + conv side 0
             self.ops.rms_norm(
-                &cmd,
+                cmd,
                 &x_v,
                 &dl.attn_norm,
                 &h_v,
@@ -1642,10 +1770,10 @@ impl MetalGlimmerEngine {
             Self::dispatch_mats(
                 &self.q4q,
                 &self.ink2q,
-                &cmd,
+                cmd,
                 &[(&dl.attn_conv_proj, dyn_v.clone(), conv_proj_dim)],
                 &h_v,
-                None,
+                Some(&xh_v),
                 d,
                 nb_u32,
                 &self.mat_mode,
@@ -1654,7 +1782,7 @@ impl MetalGlimmerEngine {
             cmd.memory_barrier_buffers();
 
             dfl.dfl_ops.conv_side(
-                &cmd,
+                cmd,
                 &h_v,
                 &dyn_v,
                 &dl.attn_conv_base,
@@ -1674,7 +1802,7 @@ impl MetalGlimmerEngine {
             if act_q != 0 {
                 cmd.memory_barrier_buffers();
                 self.ops.fake_quant(
-                    &cmd,
+                    cmd,
                     &conv_in_v,
                     GlmRmsParams {
                         n_tok: nb_u32,
@@ -1692,7 +1820,7 @@ impl MetalGlimmerEngine {
             Self::dispatch_mats(
                 &self.q4q,
                 &self.ink2q,
-                &cmd,
+                cmd,
                 &[
                     (&dl.wq, q_v.clone(), q_dim),
                     (&dl.wk, k_v.clone(), kv_dim),
@@ -1708,7 +1836,7 @@ impl MetalGlimmerEngine {
             cmd.memory_barrier_buffers();
 
             dfl.dfl_ops.qk_norm_rope_neox(
-                &cmd,
+                cmd,
                 &q_v,
                 &k_v,
                 &v_v,
@@ -1723,7 +1851,7 @@ impl MetalGlimmerEngine {
                     n_kv_heads: dcfg.n_kv_heads as u32,
                     hd: dcfg.head_dim as u32,
                     rope_dim: dcfg.rope_dim as u32,
-                    pos0: n_ctx,
+                    pos0: rope_pos0,
                     kv_dim,
                     inject_mode: 0,
                     eps: dcfg.rms_norm_eps,
@@ -1734,7 +1862,7 @@ impl MetalGlimmerEngine {
 
             // 3. Non-causal block attention over [ctx_k/v || blk_k/v]
             dfl.dfl_ops.block_attn(
-                &cmd,
+                cmd,
                 &q_v,
                 &full_view(&dfl.ctx_k[il]),
                 &full_view(&dfl.ctx_v[il]),
@@ -1743,7 +1871,7 @@ impl MetalGlimmerEngine {
                 &attn_part_v,
                 &attn_out_v,
                 DflBlockAttnParams {
-                    n_ctx,
+                    n_ctx: n_ctx_eff,
                     n_block: nb_u32,
                     n_heads: dcfg.n_heads as u32,
                     n_kv_heads: dcfg.n_kv_heads as u32,
@@ -1759,7 +1887,7 @@ impl MetalGlimmerEngine {
             if act_q != 0 {
                 cmd.memory_barrier_buffers();
                 self.ops.fake_quant(
-                    &cmd,
+                    cmd,
                     &attn_out_v,
                     GlmRmsParams {
                         n_tok: nb_u32,
@@ -1773,11 +1901,11 @@ impl MetalGlimmerEngine {
             }
             cmd.memory_barrier_buffers();
 
-            // 4. Attn output proj + conv side 1 + residual add (writes into x_v via y_o -> conv_in -> swap? Write into h_v then copy or add_res into x_v!)
+            // 4. Attn output proj + conv side 1 + residual add
             Self::dispatch_mats(
                 &self.q4q,
                 &self.ink2q,
-                &cmd,
+                cmd,
                 &[(&dl.wo, y_o_v.clone(), d)],
                 &attn_out_v,
                 Some(&xh_v),
@@ -1788,9 +1916,8 @@ impl MetalGlimmerEngine {
             )?;
             cmd.memory_barrier_buffers();
 
-            // Write f = x + conv_side1(y_o) into `conv_in_v` (distinct from `x_v` and `y_o_v`)!
             dfl.dfl_ops.conv_side(
-                &cmd,
+                cmd,
                 &y_o_v,
                 &dyn_v,
                 &dl.attn_conv_base,
@@ -1809,9 +1936,9 @@ impl MetalGlimmerEngine {
             )?;
             cmd.memory_barrier_buffers();
 
-            // 5. FFN RMSNorm on `conv_in_v` (= f) + dyn conv proj + conv side 0 (writes into `y_o_v`)
+            // 5. FFN RMSNorm + dyn conv proj + conv side 0
             self.ops.rms_norm(
-                &cmd,
+                cmd,
                 &conv_in_v,
                 &dl.ffn_norm,
                 &h_v,
@@ -1830,10 +1957,10 @@ impl MetalGlimmerEngine {
             Self::dispatch_mats(
                 &self.q4q,
                 &self.ink2q,
-                &cmd,
+                cmd,
                 &[(&dl.ffn_conv_proj, dyn_v.clone(), conv_proj_dim)],
                 &h_v,
-                None,
+                Some(&xh_v),
                 d,
                 nb_u32,
                 &self.mat_mode,
@@ -1842,7 +1969,7 @@ impl MetalGlimmerEngine {
             cmd.memory_barrier_buffers();
 
             dfl.dfl_ops.conv_side(
-                &cmd,
+                cmd,
                 &h_v,
                 &dyn_v,
                 &dl.ffn_conv_base,
@@ -1862,7 +1989,7 @@ impl MetalGlimmerEngine {
             if act_q != 0 {
                 cmd.memory_barrier_buffers();
                 self.ops.fake_quant(
-                    &cmd,
+                    cmd,
                     &y_o_v,
                     GlmRmsParams {
                         n_tok: nb_u32,
@@ -1880,7 +2007,7 @@ impl MetalGlimmerEngine {
             Self::dispatch_mats(
                 &self.q4q,
                 &self.ink2q,
-                &cmd,
+                cmd,
                 &[
                     (&dl.gate, ff_gate_v.clone(), ff),
                     (&dl.up, ff_up_v.clone(), ff),
@@ -1895,7 +2022,7 @@ impl MetalGlimmerEngine {
             cmd.memory_barrier_buffers();
 
             self.ops.swiglu(
-                &cmd,
+                cmd,
                 &ff_gate_v,
                 &ff_up_v,
                 &ff_mid_v,
@@ -1914,7 +2041,7 @@ impl MetalGlimmerEngine {
             Self::dispatch_mats(
                 &self.q4q,
                 &self.ink2q,
-                &cmd,
+                cmd,
                 &[(&dl.down, h_v.clone(), d)],
                 &ff_mid_v,
                 Some(&xh_v),
@@ -1927,7 +2054,7 @@ impl MetalGlimmerEngine {
 
             // 7. FFN conv side 1 + residual `conv_in_v` -> writes back into `x_v`!
             dfl.dfl_ops.conv_side(
-                &cmd,
+                cmd,
                 &h_v,
                 &dyn_v,
                 &dl.ffn_conv_base,
@@ -1950,7 +2077,7 @@ impl MetalGlimmerEngine {
         // Final output norm on slots 1..n_block (skipping slot 0!)
         let x_slots = sub_view(&dfl.x, (d as usize) * 4, n_slots * (d as usize) * 4);
         self.ops.rms_norm(
-            &cmd,
+            cmd,
             &x_slots,
             &dfl.weights.output_norm,
             &hidden_v,
@@ -1970,20 +2097,19 @@ impl MetalGlimmerEngine {
         Self::dispatch_mats(
             &self.q4q,
             &self.ink2q,
-            &cmd,
+            cmd,
             &[(&dfl.weights.selector_hidden, full_view(&dfl.sel_gate), rank as u32)],
             &hidden_v,
-            None,
+            Some(&xh_v),
             d,
             n_slots as u32,
             &self.mat_mode,
             self.mma_nsg,
         )?;
 
-        // Optional fake-quant on hidden before shared target LM head
         let head_in = if act_q != 0 {
             self.ops.rms_norm(
-                &cmd,
+                cmd,
                 &x_slots,
                 &dfl.weights.output_norm,
                 &h_v,
@@ -2003,49 +2129,85 @@ impl MetalGlimmerEngine {
             &hidden_v
         };
 
-        // Shared target LM head over n_slots
-        let logits_v = full_view(&dfl.logits);
-        Self::dispatch_mats(
-            &self.q4q,
-            &self.ink2q,
-            &cmd,
-            &[(&self.weights.output, logits_v.clone(), vocab)],
-            head_in,
-            Some(&xh_v),
-            d,
-            n_slots as u32,
-            &self.mat_mode,
-            self.mma_nsg,
-        )?;
-        cmd.memory_barrier_buffers();
-
-        // Exact GPU Top-K over 200K logits
         let softcap_pre = if dcfg.final_logit_softcap > 0.0 && !dcfg.softcap_after_correction {
             dcfg.final_logit_softcap
         } else {
             0.0
         };
-        dfl.dfl_ops.topk(
-            &cmd,
-            &logits_v,
-            &full_view(&dfl.part_tok),
-            &full_view(&dfl.part_val),
-            &full_view(&dfl.out_cand),
-            &full_view(&dfl.out_unary),
-            DflTopkParams {
-                n_slots: n_slots as u32,
-                vocab,
-                top_k: top_k as u32,
-                n_tg: DFL_METAL_TOPK_TGS,
-                logit_scale: dcfg.logit_scale,
-                softcap: softcap_pre,
-                ..Default::default()
-            },
-        )?;
 
-        cmd.commit_and_wait()?;
+        if let Some(ref h1b) = self.weights.output_1b {
+            let w_exact = self.weights.output.to_q4_mat(full_view(&dfl.logits), vocab);
+            self.q4q.head_2stage_1b(
+                cmd,
+                &w_exact,
+                &h1b.w_bits,
+                &h1b.rnorm,
+                head_in,
+                &xh_v,
+                &full_view(&dfl.cand_ids),
+                &full_view(&dfl.cand_logits),
+                &full_view(&dfl.out_cand),
+                &full_view(&dfl.out_unary),
+                n_slots as u32,
+                d,
+                h1b.n_tg,
+                h1b.k_tg,
+                top_k as u32,
+                dcfg.logit_scale,
+                softcap_pre,
+            )?;
+        } else {
+            let logits_v = full_view(&dfl.logits);
+            Self::dispatch_mats(
+                &self.q4q,
+                &self.ink2q,
+                cmd,
+                &[(&self.weights.output, logits_v.clone(), vocab)],
+                head_in,
+                Some(&xh_v),
+                d,
+                n_slots as u32,
+                &self.mat_mode,
+                self.mma_nsg,
+            )?;
+            cmd.memory_barrier_buffers();
 
-        // Read back tiny (~5.7 KB) top-k candidates, unary logits, and selector gates; compute exact pairwise scores on CPU!
+            dfl.dfl_ops.topk(
+                cmd,
+                &logits_v,
+                &full_view(&dfl.part_tok),
+                &full_view(&dfl.part_val),
+                &full_view(&dfl.out_cand),
+                &full_view(&dfl.out_unary),
+                DflTopkParams {
+                    n_slots: n_slots as u32,
+                    vocab,
+                    top_k: top_k as u32,
+                    n_tg: DFL_METAL_TOPK_TGS,
+                    logit_scale: dcfg.logit_scale,
+                    softcap: softcap_pre,
+                    ..Default::default()
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Reads back `(cand, unary, gates)` after a drafter CB completes and builds pairwise scores.
+    fn finish_draft_lattice(
+        &self,
+        anchor: u32,
+        n_block: usize,
+    ) -> Result<(Vec<u32>, Vec<f32>, Vec<f32>, usize)> {
+        let dfl = self
+            .drafter
+            .as_ref()
+            .ok_or_else(|| EngineError::Unsupported("no DFlash-2 drafter loaded".into()))?;
+        let dcfg = dfl.weights.config();
+        let n_slots = n_block - 1;
+        let top_k = dcfg.selector_top_k;
+        let rank = dcfg.selector_rank;
+
         let cand = dfl.out_cand.read_vec::<u32>(n_slots * top_k);
         let unary = dfl.out_unary.read_vec::<f32>(n_slots * top_k);
         let gates = dfl.sel_gate.read_vec::<f32>(n_slots * rank);
@@ -2093,8 +2255,128 @@ impl MetalGlimmerEngine {
                 }
             }
         }
-
         Ok((cand, unary, scores, top_k))
+    }
+
+    fn write_drafter_anchor(&self, anchor: u32, n_block: usize) -> Result<()> {
+        let dfl = self
+            .drafter
+            .as_ref()
+            .ok_or_else(|| EngineError::Unsupported("no DFlash-2 drafter loaded".into()))?;
+        let du = dfl.weights.config().hidden_size;
+        let mut anchor_row = vec![0.0f32; du];
+        self.weights.token_embd.dequant_row_host(
+            self.weights.gguf(),
+            anchor as usize,
+            &mut anchor_row,
+        )?;
+        dfl.x.write_slice(0, &anchor_row);
+        for s in 1..n_block {
+            dfl.x.write_slice(s * du * 4, &dfl.mask_embd);
+        }
+        Ok(())
+    }
+
+    /// Runs one DFlash-2 draft block pass (`[anchor, <mask> * (n_block - 1)]`).
+    pub fn draft_lattice(
+        &mut self,
+        anchor: u32,
+        n_block: usize,
+    ) -> Result<(Vec<u32>, Vec<f32>, Vec<f32>, usize)> {
+        let (n_block, n_ctx) = {
+            let dfl = self
+                .drafter
+                .as_ref()
+                .ok_or_else(|| EngineError::Unsupported("no DFlash-2 drafter loaded".into()))?;
+            (n_block.clamp(2, dfl.weights.config().block_size), dfl.n_ctx as u32)
+        };
+        self.write_drafter_anchor(anchor, n_block)?;
+        let cmd = CommandBatch::begin(self.weights.device(), self.weights.residency(), Some("dfl_draft"))?;
+        self.encode_draft_lattice(&cmd, n_block, n_ctx, n_ctx)?;
+        cmd.commit_and_wait()?;
+        self.finish_draft_lattice(anchor, n_block)
+    }
+
+    /// Runs a secondary Block-2 DFlash-2 draft pass anchored at `spine_leaf` (`pos0 = n_ctx + pos_offset`)
+    /// without mutating `dfl.n_ctx` (used for 2-block speculative chaining).
+    fn draft_lattice_chain(
+        &mut self,
+        spine_leaf: u32,
+        n_block: usize,
+        pos_offset: usize,
+    ) -> Result<(Vec<u32>, Vec<f32>, Vec<f32>, usize)> {
+        let (n_block, n_ctx) = {
+            let dfl = self
+                .drafter
+                .as_ref()
+                .ok_or_else(|| EngineError::Unsupported("no DFlash-2 drafter loaded".into()))?;
+            (n_block.clamp(2, dfl.weights.config().block_size), dfl.n_ctx as u32)
+        };
+        self.write_drafter_anchor(spine_leaf, n_block)?;
+        let cmd = CommandBatch::begin(self.weights.device(), self.weights.residency(), Some("dfl_chain"))?;
+        self.encode_draft_lattice(&cmd, n_block, n_ctx, n_ctx + pos_offset as u32)?;
+        cmd.commit_and_wait()?;
+        self.finish_draft_lattice(spine_leaf, n_block)
+    }
+
+    /// Fused single-command-buffer commit + tap gather + drafter KV inject + next DFlash-2 draft pass!
+    /// Eliminates 3 intermediate GPU-CPU synchronization round-trips per speculative step.
+    fn commit_inject_and_draft(
+        &mut self,
+        keep_tree: Option<&[u32]>,
+        accepted_tokens: &[u32],
+        pos0: usize,
+        next_anchor: u32,
+        next_n_block: Option<usize>,
+    ) -> Result<Option<(Vec<u32>, Vec<f32>, Vec<f32>, usize)>> {
+        let n_keep = accepted_tokens.len();
+        if let Some(keep) = keep_tree {
+            self.scratch.keep.write_slice(0, keep);
+        }
+        let next_nb = next_n_block.and_then(|nb| {
+            self.drafter
+                .as_ref()
+                .map(|d| nb.clamp(2, d.weights.config().block_size))
+        });
+        if let Some(nb) = next_nb {
+            self.write_drafter_anchor(next_anchor, nb)?;
+        }
+
+        let cmd = CommandBatch::begin(
+            self.weights.device(),
+            self.weights.residency(),
+            Some("glm_commit_inject_draft"),
+        )?;
+        if keep_tree.is_some() {
+            self.encode_tree_commit(&cmd, n_keep, pos0 as u32)?;
+            cmd.memory_barrier_buffers();
+        }
+        if let Some(keep) = keep_tree {
+            self.encode_inject_drafter_selected(&cmd, keep, pos0)?;
+        } else {
+            self.encode_inject_drafter_from(&cmd, &full_view(&self.scratch.taps), n_keep, pos0)?;
+        }
+        let new_n_ctx = (pos0 + n_keep) as u32;
+        if let Some(nb) = next_nb {
+            cmd.memory_barrier_buffers();
+            self.encode_draft_lattice(&cmd, nb, new_n_ctx, new_n_ctx)?;
+        }
+        cmd.commit_and_wait()?;
+
+        if keep_tree.is_some() {
+            self.slot_seq_len[0] += n_keep;
+            self.history.extend_from_slice(accepted_tokens);
+            self.tree_pending_n = 0;
+        }
+        if let Some(dfl) = self.drafter.as_mut() {
+            if pos0 + n_keep <= dfl.ctx_cap {
+                dfl.n_ctx = pos0 + n_keep;
+            }
+        }
+        match next_nb {
+            Some(nb) => Ok(Some(self.finish_draft_lattice(next_anchor, nb)?)),
+            None => Ok(None),
+        }
     }
 
     /// Greedy walk over the DFlash-2 selector lattice, returning drafted tokens.
@@ -2259,16 +2541,69 @@ impl MetalGlimmerEngine {
             return Ok((out, stats));
         }
 
-        // Speculative DFlash-2 + adaptive trees + SAM copy-lookup loop (exact greedy parity!).
+        // Wave 5.6 Speculative DFlash-2 + depth-32 adaptive trees + 2-block chaining + SAM copy-lookup
+        // with fused single-CB `commit_inject_and_draft` (exact greedy parity!).
         let mut sam = SamLookup::new();
         sam.update(&self.history);
-        let mut lookup_level = 0usize;
+        let lookup_max = self.opts.lookup.min(self.opts.max_tok.saturating_sub(1));
         let max_lookup_level = LOOKUP_STEPS
             .iter()
-            .rposition(|&s| s <= self.opts.lookup)
+            .rposition(|&s| s <= lookup_max)
             .unwrap_or(0);
+        let strong_level = self.opts.lookup_strong_level.min(max_lookup_level);
+        let skip_min_env = std::env::var("LOOPY_GLIMMER_SKIP_DRAFT_MIN_MATCH")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok());
+        let skip_min_explicit = skip_min_env.is_some();
+        let skip_min = skip_min_env.unwrap_or(self.opts.lookup_strong_match);
+        let cold_skip_cap = tuning("LOOPY_GLIMMER_LOOKUP_COLD_SKIP_CAP", 47.) as usize;
+        let skip_warm_ema = tuning("LOOPY_GLIMMER_SKIP_WARM_EMA", 0.0).clamp(0.0, 1.0);
+        let adaptive_tree = env_flag("LOOPY_GLIMMER_ADAPTIVE_TREE", true);
+        // Calibrated for Apple M6 Metal (`mma_h4x4` q4q_mma_hq_body at T<=8, `mma_h4x4` at T<=16,
+        // `mmh141` at T>=17, M4R 2-stage 1-bit head, GQA-16 + DFlash-2 GQA-4 FlashAttention-2).
+        let adaptive_draft_ms = tuning("LOOPY_GLIMMER_ADAPTIVE_DRAFT_MS", 19.0);
+        let tree_min_k = (tuning("LOOPY_GLIMMER_TREE_MIN_K", 7.) as usize).clamp(7, GLM_MAX_TREE - 1);
+        let tree_max = (tuning("LOOPY_GLIMMER_TREE_MAX", 31.) as usize).min(GLM_MAX_TREE - 1);
+        let cut_tail_scale = tuning("LOOPY_GLIMMER_CUT_TAIL_SCALE", 1.0).clamp(0.05, 2.0);
+        let cut_corr_decay = tuning("LOOPY_GLIMMER_CUT_CORR_DECAY", 0.0).clamp(0.0, 1.0);
+        let tree_lat = if std::env::var("LOOPY_GLIMMER_TREE_LAT_MS").is_ok() {
+            TreeLatencyCurve::from_env()
+        } else {
+            // Measured Apple M6 curve: T8=113ms, T16=196ms, T24/32=355ms, T48=520ms, T64=680ms.
+            TreeLatencyCurve { ms_t8: 113.0, ms: [196.0, 355.0, 355.0, 520.0, 680.0, 1000.0, 1320.0] }
+        };
+        let mut tree_cal = TreeCalibration::from_env();
+        let mut graft_cfg = UnifiedGraftConfig::from_env(lookup_max > 0);
+        if tree_min_k <= 7 {
+            // On M6 where adaptive_tree_cut frequently picks T=8 (k=7), the 5090 wide-tree defaults
+            // (shallow_temp=1.35, shape_decay=0.15) over-widen depth 1-2 and starve depths 4-7,
+            // and weak m=2..4 SAM grafts displace higher-probability draft nodes.
+            if std::env::var("LOOPY_GLIMMER_TREE_SHALLOW_TEMP").is_err() {
+                tree_cal.shallow_temp = 0.0;
+            }
+            if std::env::var("LOOPY_GLIMMER_TREE_SHAPE_DECAY").is_err() {
+                tree_cal.shape_decay = 0.0;
+            }
+            if std::env::var("LOOPY_GLIMMER_GRAFT_MIN_M").is_err() {
+                graft_cfg.min_match = graft_cfg.min_match.max(5);
+            }
+            if std::env::var("LOOPY_GLIMMER_GRAFT_BIGRAM").is_err() {
+                graft_cfg.allow_bigram_topk = false;
+            }
+        }
+        let dyn_block = env_flag("LOOPY_GLIMMER_DYN_BLOCK", true);
+        let chain_tree_p = tuning("LOOPY_GLIMMER_CHAIN_TREE_P", 0.65);
+        let chain_tree_bias = tuning("LOOPY_GLIMMER_CHAIN_TREE_BIAS", -0.35).min(0.0);
+
+        let mut lookup_level = 0usize;
+        let mut ema = 0.35f32;
+        let mut cooldown = false;
         let hist_cap = max_d + 2;
         stats.spec.hist = vec![0; hist_cap];
+
+        // Prefetched DFlash-2 lattice from the previous step's fused `commit_inject_and_draft` CB.
+        let mut pending_lattice: Option<(u32, usize, Vec<u32>, Vec<f32>, Vec<f32>, usize)> = None;
+        let mut window_buf: Vec<u32> = Vec::with_capacity(max_d + 2);
 
         while out.len() < max_tokens && self.seq_len() + 1 <= self.opts.ctx_len {
             let room = (max_tokens - out.len()).min(self.opts.ctx_len - self.seq_len() - 1);
@@ -2283,24 +2618,47 @@ impl MetalGlimmerEngine {
             }
 
             // Check SAM copy continuation from earlier context ending with `anchor`.
-            let (copy_toks, copy_m) = if self.opts.lookup > 0 {
-                let want = LOOKUP_STEPS[lookup_level.max(self.opts.lookup_strong_level)]
-                    .min(self.opts.lookup)
-                    .min(room)
-                    .min(self.opts.max_tok.saturating_sub(1));
-                sam.query(&self.history, &[anchor], self.opts.lookup_min_match, want)
+            let (copy_toks, copy_m) = if lookup_max > 0 {
+                sam.query(
+                    &self.history,
+                    &[anchor],
+                    self.opts.lookup_min_match.max(4),
+                    room.min(max_d + lookup_max),
+                )
             } else {
                 (Vec::new(), 0)
             };
 
-            // Fast copy-only skip pass when we have a strong verbatim match!
-            let use_copy_skip = self.opts.lookup > 0
-                && !copy_toks.is_empty()
-                && copy_m >= self.opts.lookup_strong_match
-                && self.opts.lookup_strong_match > 0;
+            let eff_skip_min = effective_skip_min(
+                skip_min,
+                skip_min_explicit,
+                graft_cfg.hybrid_copy_tree,
+                self.opts.tree_nodes > 0,
+                lookup_level,
+                ema,
+                skip_warm_ema,
+            );
+            let skip_cap = if lookup_max > 0 {
+                skip_draft_limit_with_min_len(
+                    copy_m,
+                    copy_toks.len(),
+                    lookup_level,
+                    strong_level,
+                    max_lookup_level,
+                    eff_skip_min,
+                    cold_skip_cap,
+                    max_d,
+                    max_d,
+                    cooldown,
+                )
+            } else {
+                None
+            };
 
-            if use_copy_skip {
-                let cap_len = LOOKUP_STEPS[lookup_level.max(self.opts.lookup_strong_level)]
+            if let Some(cap) = skip_cap {
+                // Discard any prefetched lattice since we are skipping drafting on this copy streak.
+                pending_lattice = None;
+                let cap_len = cap
                     .min(copy_toks.len())
                     .min(room)
                     .min(self.scratch.max_head_tok.saturating_sub(1));
@@ -2322,23 +2680,27 @@ impl MetalGlimmerEngine {
                     matched += 1;
                 }
                 let next_anchor = preds[matched];
-                let accept_total = matched + 1; // anchor + matched copies were committed; roll back rejected copies
+                let accept_total = matched + 1;
                 let keep_pos = pos_before + accept_total;
                 if keep_pos < self.seq_len() {
                     self.truncate(keep_pos)?;
                 }
-                self.inject_drafter_contiguous(accept_total, pos_before)?;
-                sam.update(&self.history);
 
                 stats.spec.accepted += matched;
                 stats.lookup_accepted += matched;
                 let hb = matched.min(hist_cap - 1);
                 stats.spec.hist[hb] += 1;
+                let used_lvl = LOOKUP_STEPS
+                    .iter()
+                    .position(|&s| s >= cap_len)
+                    .unwrap_or(max_lookup_level);
                 lookup_level = if matched == cap_len {
-                    (lookup_level + self.opts.lookup_ramp).min(max_lookup_level)
+                    promote_lookup_level(used_lvl, lookup_level, self.opts.lookup_ramp, max_lookup_level)
                 } else {
                     0
                 };
+                cooldown = matched < 3;
+                ema = 0.7 * ema + 0.3 * (matched as f32 / cap_len.max(1) as f32);
 
                 let mut stopped = false;
                 for &t in &copy_toks[..matched] {
@@ -2356,40 +2718,178 @@ impl MetalGlimmerEngine {
                 if !on_token(anchor) || stop.contains(&anchor) || out.len() >= max_tokens {
                     break;
                 }
+                sam.update(&self.history);
+                // Inject accepted taps; skip prefetching draft if we're in a hot verbatim streak!
+                let t_dr = Instant::now();
+                let rem_room = (max_tokens - out.len()).min(self.opts.ctx_len.saturating_sub(self.seq_len() + 1));
+                let next_has_skip = lookup_max > 0 && {
+                    let (_, nm) = sam.query(&self.history, &[anchor], self.opts.lookup_min_match.max(4), 1);
+                    nm >= eff_skip_min
+                };
+                let want_prefetch = lookup_level == 0 && !next_has_skip && rem_room >= 2;
+                let pref_d = if dyn_block && adaptive_tree && tree_min_k <= 7 && ema < 0.45 && lookup_level == 0 {
+                    7usize.min(max_d)
+                } else {
+                    max_d
+                };
+                let next_nb = if want_prefetch {
+                    Some((pref_d + 1).min(rem_room + 1))
+                } else {
+                    None
+                };
+                if let Some((c, u, sc, tk)) =
+                    self.commit_inject_and_draft(None, &pass[..accept_total], pos_before, anchor, next_nb)?
+                {
+                    pending_lattice = Some((anchor, next_nb.unwrap(), c, u, sc, tk));
+                }
+                stats.draft_secs += t_dr.elapsed().as_secs_f64();
                 continue;
             }
 
-            // Standard DFlash-2 draft pass + optional tree verification!
-            let n_block = (max_d + 1).min(room + 1);
-            let t_dr = Instant::now();
-            let (cand, _unary, scores, top_k) = self.draft_lattice(anchor, n_block)?;
-            stats.draft_secs += t_dr.elapsed().as_secs_f64();
+            // Dynamic draft block size on M6: draft 8 tokens (mma_f32 + T8 head = ~8ms) when EMA
+            // is low and adaptive_tree_cut targets T=8; expand to 16 tokens when confident.
+            let step_d = if dyn_block && self.opts.tree_nodes > 0 && adaptive_tree && tree_min_k <= 7 && ema < 0.45 && lookup_level == 0 {
+                7usize.min(max_d)
+            } else {
+                max_d
+            };
+            let n_block = (step_d + 1).min(room + 1);
+            let (cand, _unary, scores, top_k) = match pending_lattice.take() {
+                Some((pa, pnb, c, u, sc, tk)) if pa == anchor && pnb == n_block => (c, u, sc, tk),
+                _ => {
+                    let t_dr = Instant::now();
+                    let lat = self.draft_lattice(anchor, n_block)?;
+                    stats.draft_secs += t_dr.elapsed().as_secs_f64();
+                    lat
+                }
+            };
             let n_slots = n_block - 1;
+
+            // Walk Block 1's greedy spine + confidence product for 2-block chaining decision.
+            let mut spine_tokens = [0u32; GLM_MAX_BLOCK];
+            let mut spine_len = 0usize;
+            let mut path_p = 1.0f32;
+            {
+                let mut pred = 0usize;
+                for s in 0..n_slots.min(GLM_MAX_BLOCK) {
+                    let col = &scores[s * top_k * top_k + pred * top_k..s * top_k * top_k + (pred + 1) * top_k];
+                    let mut best = 0usize;
+                    for k in 1..top_k {
+                        if col[k] > col[best] {
+                            best = k;
+                        }
+                    }
+                    let sum: f32 = col.iter().map(|&v| (v - col[best]).exp()).sum();
+                    let p = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+                    if p_min > 0.0 && p < p_min {
+                        break;
+                    }
+                    path_p *= p;
+                    pred = best;
+                    spine_tokens[s] = cand[s * top_k + best];
+                    spine_len = s + 1;
+                }
+            }
 
             let use_tree = self.opts.tree_nodes > 0 && room >= 2 && p_min == 0.0;
             if use_tree {
-                let budget = self
-                    .opts
-                    .tree_nodes
-                    .min(GLM_MAX_TREE - 1)
-                    .min(self.scratch.max_head_tok - 1);
-                let (mut tree_toks, mut tree_parents) =
-                    draft_tree(&cand, &scores, top_k, n_slots, budget);
+                let max_depth = (GLM_TREE_DEPTH - 1).min(room);
+                let max_budget = if adaptive_tree {
+                    self.opts.tree_nodes.max(tree_max)
+                } else {
+                    self.opts.tree_nodes
+                }
+                .min(room)
+                .min(GLM_MAX_TREE - 1)
+                .min(self.scratch.max_head_tok - 1);
 
-                // Graft copy tokens onto the tree if a match exists (clamped to GLM_TREE_DEPTH - 1).
-                let mut grafted = 0usize;
-                if !copy_toks.is_empty() && copy_m >= self.opts.lookup_min_match {
-                    let graft_budget = budget;
-                    let copy_slice = &copy_toks[..copy_toks.len().min(GLM_TREE_DEPTH - 1)];
-                    let first_new = graft_with_budget(
-                        &mut tree_toks,
-                        &mut tree_parents,
-                        copy_slice,
-                        graft_budget,
+                // Optional tree-preserving 2-block speculative chaining when Block 1 is confident!
+                let can_chain = can_chain_tree_step(
+                    chain_tree_p,
+                    path_p,
+                    n_slots,
+                    spine_len,
+                    max_d,
+                    max_depth,
+                    max_budget,
+                    self.seq_len(),
+                    self.opts.ctx_len,
+                );
+                let sam_leaf_matched = if can_chain && lookup_max > 0 {
+                    window_buf.clear();
+                    window_buf.push(anchor);
+                    window_buf.extend_from_slice(&spine_tokens[..spine_len]);
+                    sam.query(&self.history, &window_buf, 4, 1).1 >= 4
+                } else {
+                    false
+                };
+                let sec_lat_owned = if can_chain && !sam_leaf_matched {
+                    let td2 = Instant::now();
+                    let (c2, _u2, sc2, tk2) =
+                        self.draft_lattice_chain(spine_tokens[spine_len - 1], n_block, spine_len)?;
+                    stats.draft_secs += td2.elapsed().as_secs_f64();
+                    stats.chained_steps += 1;
+                    Some((c2, sc2, tk2))
+                } else {
+                    None
+                };
+                let sec_ref = sec_lat_owned.as_ref().map(|(c2, sc2, tk2)| SecondaryLattice {
+                    attach: SecondaryAttach::DepthEndLeaf {
+                        spine_tokens,
+                        spine_len,
+                        attach_logp_bias: chain_tree_bias,
+                    },
+                    cand: c2.as_slice(),
+                    scores: sc2.as_slice(),
+                    top_k: *tk2,
+                    n_slots,
+                    lse_top_m: None,
+                });
+
+                let (mut tree_toks, mut tree_parents, tree_logps, mut tree_is_lookup) =
+                    build_hybrid_tree_with_secondary(
+                        &cand,
+                        &scores,
+                        top_k,
+                        n_slots,
+                        max_budget,
+                        max_depth,
+                        tree_cal,
+                        None,
+                        sec_ref.as_ref(),
+                        if lookup_max > 0 || tree_cal.context_prior > 0.0 {
+                            Some(&sam)
+                        } else {
+                            None
+                        },
+                        &self.history,
+                        anchor,
+                        graft_cfg,
+                        ema,
                     );
-                    grafted = tree_toks.len().saturating_sub(first_new.saturating_sub(1));
+
+                if adaptive_tree && tree_toks.len() > tree_min_k {
+                    let step_draft_ms = if sec_ref.is_some() {
+                        2.0 * adaptive_draft_ms
+                    } else {
+                        adaptive_draft_ms
+                    };
+                    let cut = adaptive_tree_cut_damped(
+                        &tree_logps,
+                        Some(&tree_parents),
+                        room,
+                        step_draft_ms,
+                        tree_lat,
+                        tree_min_k.min(max_budget),
+                        cut_tail_scale,
+                        cut_corr_decay,
+                    );
+                    tree_toks.truncate(cut);
+                    tree_parents.truncate(cut);
+                    tree_is_lookup.truncate(cut);
                 }
 
+                let grafted = tree_is_lookup.iter().filter(|&&b| b).count();
                 let mut pass_toks = Vec::with_capacity(1 + tree_toks.len());
                 pass_toks.push(anchor);
                 pass_toks.extend_from_slice(&tree_toks);
@@ -2397,6 +2897,7 @@ impl MetalGlimmerEngine {
                 pass_parents.push(0u8);
                 pass_parents.extend_from_slice(&tree_parents);
 
+                let pos_before = self.seq_len();
                 let tt = Instant::now();
                 let (preds, _) = self.forward_tree(&pass_toks, &pass_parents)?;
                 stats.target_secs += tt.elapsed().as_secs_f64();
@@ -2410,6 +2911,7 @@ impl MetalGlimmerEngine {
                 let mut accepted_pass = vec![anchor];
                 let mut cur = 0usize;
                 let mut accepted_drafts = Vec::new();
+                let mut lk_acc = 0usize;
                 while accepted_drafts.len() < room {
                     let want = preds[cur];
                     let child = (cur + 1..pass_toks.len())
@@ -2419,17 +2921,18 @@ impl MetalGlimmerEngine {
                             keep.push(ch as u32);
                             accepted_pass.push(want);
                             accepted_drafts.push(want);
+                            if tree_is_lookup[ch - 1] {
+                                lk_acc += 1;
+                            }
                             cur = ch;
                         }
                         None => break,
                     }
                 }
                 let next_anchor = preds[cur];
-                self.tree_commit(&keep, &accepted_pass)?;
-                sam.update(&self.history);
-
                 let matched = accepted_drafts.len();
                 stats.spec.accepted += matched;
+                stats.lookup_accepted += lk_acc;
                 let hb = matched.min(hist_cap - 1);
                 stats.spec.hist[hb] += 1;
                 if matched >= n_slots {
@@ -2437,6 +2940,8 @@ impl MetalGlimmerEngine {
                 } else {
                     lookup_level = 0;
                 }
+                cooldown = false;
+                ema = 0.7 * ema + 0.3 * (matched as f32 / n_slots.max(1) as f32);
 
                 let mut stopped = false;
                 for &t in &accepted_drafts {
@@ -2446,36 +2951,52 @@ impl MetalGlimmerEngine {
                         break;
                     }
                 }
-                if stopped {
+                let will_stop = stopped || {
+                    out.push(next_anchor);
+                    !on_token(next_anchor) || stop.contains(&next_anchor) || out.len() >= max_tokens
+                };
+
+                // Fused single-CB tree_commit + tap_gather + dfl_inject + next draft_lattice!
+                let t_dr = Instant::now();
+                let next_pos = pos_before + keep.len();
+                let next_room = (max_tokens.saturating_sub(out.len()))
+                    .min(self.opts.ctx_len.saturating_sub(next_pos + 1));
+                let next_has_skip = lookup_max > 0 && !cooldown && {
+                    let mut tail = Vec::with_capacity(accepted_pass.len() + 1);
+                    tail.extend_from_slice(&accepted_pass);
+                    tail.push(next_anchor);
+                    let (_, nm) = sam.query(&self.history, &tail, self.opts.lookup_min_match.max(4), 1);
+                    nm >= eff_skip_min
+                };
+                let pref_d = if dyn_block && adaptive_tree && tree_min_k <= 7 && ema < 0.45 && lookup_level == 0 {
+                    7usize.min(max_d)
+                } else {
+                    max_d
+                };
+                let next_nb = if !will_stop && !next_has_skip && next_room >= 2 {
+                    Some((pref_d + 1).min(next_room + 1))
+                } else {
+                    None
+                };
+                if let Some((c, u, sc, tk)) = self.commit_inject_and_draft(
+                    Some(&keep),
+                    &accepted_pass,
+                    pos_before,
+                    next_anchor,
+                    next_nb,
+                )? {
+                    pending_lattice = Some((next_anchor, next_nb.unwrap(), c, u, sc, tk));
+                }
+                stats.draft_secs += t_dr.elapsed().as_secs_f64();
+                sam.update(&self.history);
+
+                if will_stop {
                     break;
                 }
                 anchor = next_anchor;
-                out.push(anchor);
-                if !on_token(anchor) || stop.contains(&anchor) || out.len() >= max_tokens {
-                    break;
-                }
             } else {
                 // Linear chain walk
-                let mut draft = Vec::with_capacity(n_slots);
-                let mut pred = 0usize;
-                for s in 0..n_slots {
-                    let col = &scores[s * top_k * top_k + pred * top_k..s * top_k * top_k + (pred + 1) * top_k];
-                    let mut best = 0usize;
-                    for k in 1..top_k {
-                        if col[k] > col[best] {
-                            best = k;
-                        }
-                    }
-                    if p_min > 0.0 {
-                        let sum: f32 = col.iter().map(|&v| (v - col[best]).exp()).sum();
-                        if 1.0 / sum < p_min {
-                            break;
-                        }
-                    }
-                    pred = best;
-                    draft.push(cand[s * top_k + best]);
-                }
-
+                let draft = spine_tokens[..spine_len].to_vec();
                 let mut pass = Vec::with_capacity(1 + draft.len());
                 pass.push(anchor);
                 pass.extend_from_slice(&draft);
@@ -2497,8 +3018,6 @@ impl MetalGlimmerEngine {
                 if keep_pos < self.seq_len() {
                     self.truncate(keep_pos)?;
                 }
-                self.inject_drafter_contiguous(accept_total, pos_before)?;
-                sam.update(&self.history);
 
                 stats.spec.accepted += matched;
                 let hb = matched.min(hist_cap - 1);
@@ -2512,14 +3031,35 @@ impl MetalGlimmerEngine {
                         break;
                     }
                 }
-                if stopped {
+                let will_stop = stopped || {
+                    out.push(next_anchor);
+                    !on_token(next_anchor) || stop.contains(&next_anchor) || out.len() >= max_tokens
+                };
+
+                let t_dr = Instant::now();
+                let next_room = (max_tokens.saturating_sub(out.len()))
+                    .min(self.opts.ctx_len.saturating_sub(self.seq_len() + 1));
+                let next_nb = if !will_stop && next_room >= 2 {
+                    Some((max_d + 1).min(next_room + 1))
+                } else {
+                    None
+                };
+                if let Some((c, u, sc, tk)) = self.commit_inject_and_draft(
+                    None,
+                    &pass[..accept_total],
+                    pos_before,
+                    next_anchor,
+                    next_nb,
+                )? {
+                    pending_lattice = Some((next_anchor, next_nb.unwrap(), c, u, sc, tk));
+                }
+                stats.draft_secs += t_dr.elapsed().as_secs_f64();
+                sam.update(&self.history);
+
+                if will_stop {
                     break;
                 }
                 anchor = next_anchor;
-                out.push(anchor);
-                if !on_token(anchor) || stop.contains(&anchor) || out.len() >= max_tokens {
-                    break;
-                }
             }
         }
 

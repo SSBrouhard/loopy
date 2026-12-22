@@ -200,27 +200,29 @@ Result files are [glimmer_loopy_5090_eval.json](bench/results/glimmer_loopy_5090
 
 ![Muse Glimmer 1.5 30B UD-IQ2_XS on Apple M6 Mac mini (16 GB, Metal)](bench/results/loopy_glimmer_m6.png)
 
-On December 20, 2026, we brought native Metal support for Muse Glimmer 1.5 30B (target + DFlash-2 drafter + adaptive trees + SAM lookup + multi-user continuous batching in `loopy run`, `loopy bench --batch`, and `loopy serve --parallel`) to an Apple M6 Mac mini VM (`16 GB` unified memory, `14 GiB` Metal working set). Running `Muse-Glimmer-1.5-30B-UD-IQ2_XS.gguf` (`10.72 GiB`, from `unsloth/Muse-Glimmer-1.5-30B-GGUF`) alongside `dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf` (`1.47 GiB`, from `ggml-org/dflash-Muse-Glimmer-1.5-30B-GGUF`) fits both models and KV caches in **`12.92 GiB`** device memory with zero swap (`11.90 GiB` target-only for `B=1..8` multi-user serving).
+On December 20, 2026, we brought native Metal support for Muse Glimmer 1.5 30B to an Apple M6 Mac mini VM (`16 GB` unified memory, `14 GiB` Metal working set), and on December 22, 2026 shipped a second optimization pass (**v4**: `Q4qIlv4` 4-row interleaved packing for `77.6%` of weights, GQA-16 + DFlash-2 GQA-4 `simdgroup_half8x8` FlashAttention-2, Method-of-Four-Russians 2-stage 1-bit coarse → exact `IQ3_S` LM head, deferred-scale integer-half MMA, `Q4_K` `mmh`, 103 fused norm barriers, single-CB drafter commit/inject/draft, and M6-calibrated `T=8`/`T=16` adaptive trees). Running `Muse-Glimmer-1.5-30B-UD-IQ2_XS.gguf` (`10.72 GiB`, from `unsloth/Muse-Glimmer-1.5-30B-GGUF`) alongside `dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf` (`1.47 GiB`, from `ggml-org/dflash-Muse-Glimmer-1.5-30B-GGUF`) fits both models and KV caches in **`12.60 GiB`** device memory with zero swap (`11.64 GiB` target-only for `B=1..16` multi-user serving, `0.9–3.3 s` warm load).
 
-| Metric | `loopy` (Metal) | `llama.cpp` (`56354d960`) | Speedup |
-| --- | ---: | ---: | ---: |
-| Synthetic `pp128` prefill | **`80.3 tok/s`** | `17.3 tok/s` | **`4.64x`** |
-| Synthetic `pp512` prefill | **`75.1 tok/s`** | `26.7 tok/s` | **`2.81x`** |
-| Synthetic `pp2048` prefill | **`65.6 tok/s`** | `25.7 tok/s` | **`2.55x`** |
-| Synthetic `tg128` plain decode | **`9.96 tok/s`** | `2.69 tok/s` | **`3.70x`** |
-| DFlash-2 4-prompt mean (`dl=7`, `tree=7`) | **`24.26 tok/s`** (`2.51x` plain) | — | — |
-| `short_qa` (166p / 128g, `3.37 tok/step`) | **`20.46 tok/s`** (`9.78` plain) | `0.78 tok/s` DFlash-2 (`2.66` plain) | **`26.2x`** (`7.7x` vs plain) |
-| `code_refactor` (669p / 128g, `4.13 tok/step`) | **`17.82 tok/s`** (`9.64` plain) | `2.3 tok/s` plain | **`7.7x`** vs plain |
-| `story_gen` (178p / 128g, `3.85 tok/step`) | **`21.40 tok/s`** (`9.77` plain) | — | — |
-| `long_context` (2,870p / 128g, `25.6 tok/step`) | **`37.38 tok/s`** (`9.43` plain) | — | — |
-| Multi-user `B=1` / `B=2` (`ctx=2048`/slot) | `9.78` / `11.40 tok/s` | — | `1/1`, `2/2` exact |
-| Multi-user `B=4` (`ctx=2048`/slot) | **`22.71 tok/s`** (`5.68/user`) | — | `4/4` exact (`22.83` live HTTP) |
-| Multi-user `B=8` (`ctx=2048`/slot) | **`44.93 tok/s`** (`5.62/user`) | — | **`4.60x` `B=1`**, `8/8` exact |
+| Metric | `loopy` v4 (Metal) | `loopy` prev (`c600a4b`) | `llama.cpp` (`56354d960`) | Speedup vs `llama.cpp` |
+| --- | ---: | ---: | ---: | ---: |
+| Synthetic `pp128` prefill | **`84.3 tok/s`** | `80.3 tok/s` | `17.3 tok/s` | **`4.88x`** |
+| Synthetic `pp512` prefill (`~99%` M6 FP16 peak) | **`89.7 tok/s`** | `75.1 tok/s` | `26.7 tok/s` | **`3.36x`** |
+| Synthetic `pp2048` prefill (`+28%` vs prev) | **`83.9 tok/s`** | `65.6 tok/s` | `25.7 tok/s` | **`3.26x`** |
+| Synthetic `tg128` plain decode (`84%` M6 DRAM peak) | **`12.04 tok/s`** | `9.96 tok/s` | `2.69 tok/s` | **`4.48x`** |
+| DFlash-2 4-prompt mean (`+45%` vs prev) | **`35.28 tok/s`** (`2.98x` plain) | `24.26 tok/s` | — | **`13.1x`** vs `tg128` |
+| `short_qa` (166p / 128g, `3.20 tok/step`) | **`23.93 tok/s`** (`11.96` plain) | `20.46 tok/s` | `0.78 tok/s` DFlash-2 (`2.66` plain) | **`30.7x`** (`9.0x` vs plain) |
+| `code_refactor` (669p / 128g, `4.13 tok/step`) | **`26.09 tok/s`** (`11.86` plain) | `17.82 tok/s` | `2.3 tok/s` plain | **`11.3x`** vs plain |
+| `story_gen` (178p / 128g, `3.97 tok/step`) | **`26.79 tok/s`** (`11.89` plain) | `21.40 tok/s` | — | — |
+| `long_context` (2,870p / 128g, `32.0 tok/step`) | **`64.32 tok/s`** (`11.66` plain) | `37.38 tok/s` | — | — |
+| Multi-user `B=1` / `B=2` (`ctx=2048`/slot) | **`11.81`** / **`22.01 tok/s`** | `9.78` / `11.40 tok/s` | — | `1/1`, `2/2` exact (`1.93x` prev) |
+| Multi-user `B=4` (`ctx=2048`/slot) | **`36.16 tok/s`** (`9.04/user`) | `22.71 tok/s` | — | `4/4` exact (`1.59x` prev) |
+| Multi-user `B=8` (`ctx=2048`/slot) | **`68.16 tok/s`** (`8.52/user`) | `44.93 tok/s` | — | `8/8` exact (`1.52x` prev) |
+| Multi-user `B=16` (`ctx=1024`/slot) | **`74.66 tok/s`** (`4.67/user`) | — | — | `16/16` exact (**`6.3x` `B=1`**) |
 
-- **Exactness:** DFlash-2 with draft trees and SAM lookup matched plain `loopy` greedy output token-for-token on **4/4** prompts (`512/512` tokens). Batched decode matched `B=1` single-stream greedy output on **15/15** tested slots across `B=1, 2, 4, 8`.
+- **Exactness:** DFlash-2 with adaptive trees, SAM lookup, `Q4qIlv4` packing, FlashAttention-2, and the M4R 2-stage 1-bit LM head matched plain `loopy` (and the previous `c600a4b` baseline) token-for-token on **4/4** prompts (`512/512` tokens). Batched decode matched `B=1` single-stream greedy output on **31/31** tested slots across `B=1, 2, 4, 8, 16`.
+- **Roofline saturation:** On the 12-core Apple M6 (`152 GB/s` DRAM peak, `~4.8 TFLOP/s` FP16 MMA peak), `pp512` (`89.71 tok/s`) sustains **`4.76 TFLOP/s` (~99% of FP16 tensor peak)** and `tg128` (`12.04 tok/s`) sustains **`128 GB/s` (~84% of DRAM peak)**.
 - **Virtualization caveat:** This VM exposes `Apple Paravirtual device` (`MTLGPUFamilyApple5`). Stock `llama.cpp` disables Metal simdgroup reductions and simdgroup matrix multiplication on `Apple5` virtualized GPUs (which explains its `2.69 tok/s` plain and `0.78 tok/s` DFlash-2 rates), whereas `loopy` executes `simd_sum` and `simdgroup_half8x8 -> simdgroup_float8x8` natively on the M6 GPU.
-- **Implementation notes:** Zero-copy multi-span `mmap` keeps each Metal buffer under the `8 GiB` `maxBufferLength` limit without needing `MTLResidencySet`; all Glimmer target and DFlash-2 ops use pure Metal 2.4 shaders (`glimmer_ops.metal`, `glimmer_dflash2.metal`) reusing `loopy`'s `IQ2_XS` / `Q4_0` / `Q4_K` / `Q6_K` / `Q8_0` / `NVFP4` GEMV and `simdgroup_matrix` MMA kernels. Default Metal draft/tree length is `7` (`n=8` verify pass) to stay at the base M6 compute sweet spot (`+47%` faster than `dl=15`).
-- **Artifacts:** [glimmer_loopy_m6_main.json](bench/results/glimmer_loopy_m6_main.json), [glimmer_loopy_m6_batch.json](bench/results/glimmer_loopy_m6_batch.json), and [glimmer_llama_m6_baseline.json](bench/results/glimmer_llama_m6_baseline.json).
+- **Implementation notes:** Run `loopy pack <model.gguf>` once to build the `Q4qIlv4` interleaved cache (`253` matrices, `8.44 GiB`); the 2-stage 1-bit LM head (`160.3 MiB`) auto-builds and mmaps on first load. GQA-16 (`glm_attn_gqa16_flash`) and DFlash-2 GQA-4 (`dfl_block_attn_flash`) share `32×128` `K/V` tiles across all GQA heads and token blocks (`64×` / `32×` less KV bandwidth), keeping `pp2048` flat at `83.9 tok/s` and drafter latency flat at `19.1–19.6 ms` across 166–2,870 prompt tokens.
+- **Artifacts:** [glimmer_loopy_m6_v4_main.json](bench/results/glimmer_loopy_m6_v4_main.json), [glimmer_loopy_m6_v4_batch.json](bench/results/glimmer_loopy_m6_v4_batch.json), [glimmer_loopy_m6_v4_batch16.json](bench/results/glimmer_loopy_m6_v4_batch16.json), [glimmer_loopy_m6_main.json](bench/results/glimmer_loopy_m6_main.json) (`c600a4b`), [glimmer_loopy_m6_batch.json](bench/results/glimmer_loopy_m6_batch.json) (`c600a4b`), and [glimmer_llama_m6_baseline.json](bench/results/glimmer_llama_m6_baseline.json).
 
 ### Gemma 4
 

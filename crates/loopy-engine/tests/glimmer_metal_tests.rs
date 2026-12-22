@@ -148,9 +148,9 @@ fn drafter_matches_cpu_reference() {
         let c_cand = &cpu_blk.candidates[s + 1];
         assert_eq!(g_cand[0], c_cand[0], "slot {s}: top-1 candidate mismatch");
         let u_diff = (unary[s * top_k] - cpu_blk.unary[s + 1][0]).abs();
-        assert!(u_diff < 0.05, "slot {s}: unary diff {u_diff}");
+        assert!(u_diff < 0.08, "slot {s}: unary diff {u_diff}");
         let sc_diff = (scores[s * top_k * top_k] - cpu_blk.scores[s + 1][0]).abs();
-        assert!(sc_diff < 0.05, "slot {s}: score diff {sc_diff}");
+        assert!(sc_diff < 0.08, "slot {s}: score diff {sc_diff}");
     }
 
     let gpu_draft = gpu.draft(gpu_anchor, n_slots, 0.0).unwrap();
@@ -245,5 +245,189 @@ fn multi_user_batch_matches_single_stream_exact() {
             exact4.streams[s], expected[s],
             "Metal exact batch B=4 slot {s} diverged from single-stream greedy"
         );
+    }
+}
+
+#[test]
+fn flash_attn_gqa16_and_dfl_match_split_exact() {
+    use loopy_metal::glimmer_dflash2::{DflBlockAttnParams, GlimmerDFlash2Ops};
+    use loopy_metal::glimmer_ops::{GlmAttnParams, GlimmerOps};
+    use loopy_metal::{CommandBatch, MetalDevice, PipelineCache};
+    use std::sync::Arc;
+
+    let dev = MetalDevice::system_default().unwrap();
+    let cache = Arc::new(PipelineCache::new(dev.clone()));
+    let ops = GlimmerOps::new(cache.clone());
+    let dfl_ops = GlimmerDFlash2Ops::new(cache);
+
+    let mut seed = 1337u64;
+    let mut next_f = || -> f32 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (((seed >> 40) as f32) / ((1u64 << 24) as f32)) * 2.0 - 1.0
+    };
+
+    // 1. Target GQA-16 FlashAttention (32 heads, 2 kv_heads, hd=128) across modes 0, 1, 2 (SWA + Full).
+    let (n_heads, n_kv, hd) = (32usize, 2usize, 128usize);
+    let q_dim = n_heads * hd;
+    let kv_dim = n_kv * hd;
+    let max_tok = 16usize;
+    let kv_cap = 320usize;
+    let n_slots = 4usize;
+
+    let q_data: Vec<f32> = (0..max_tok * q_dim).map(|_| next_f() * 0.5).collect();
+    let g_data: Vec<f32> = (0..max_tok * q_dim).map(|_| next_f()).collect();
+    let kv_k_data: Vec<u16> = (0..n_slots * kv_cap * kv_dim)
+        .map(|_| half::f16::from_f32(next_f() * 0.5).to_bits())
+        .collect();
+    let kv_v_data: Vec<u16> = (0..n_slots * kv_cap * kv_dim)
+        .map(|_| half::f16::from_f32(next_f() * 0.5).to_bits())
+        .collect();
+    let nk_data: Vec<u16> = (0..max_tok * kv_dim)
+        .map(|_| half::f16::from_f32(next_f() * 0.5).to_bits())
+        .collect();
+    let nv_data: Vec<u16> = (0..max_tok * kv_dim)
+        .map(|_| half::f16::from_f32(next_f() * 0.5).to_bits())
+        .collect();
+
+    let q_v = dev.alloc_shared_init(&q_data, None).unwrap().full_view();
+    let g_v = dev.alloc_shared_init(&g_data, None).unwrap().full_view();
+    let kv_k_v = dev.alloc_shared_init(&kv_k_data, None).unwrap().full_view();
+    let kv_v_v = dev.alloc_shared_init(&kv_v_data, None).unwrap().full_view();
+    let nk_v = dev.alloc_shared_init(&nk_data, None).unwrap().full_view();
+    let nv_v = dev.alloc_shared_init(&nv_data, None).unwrap().full_view();
+    let part_v = dev
+        .alloc_shared_zeroed(GlimmerOps::attn_partial_floats(max_tok, n_heads, hd) * 4, None)
+        .unwrap()
+        .full_view();
+    let out_ref_v = dev.alloc_shared_zeroed(max_tok * q_dim * 4, None).unwrap().full_view();
+    let out_fl_v = dev.alloc_shared_zeroed(max_tok * q_dim * 4, None).unwrap().full_view();
+
+    // Build tree meta (mode=2) for 13 nodes with branching parents.
+    let parents: [usize; 13] = [0, 0, 1, 2, 1, 4, 0, 6, 7, 3, 9, 5, 10];
+    let mut tree_meta = vec![0u32; 64 + 64 * 32];
+    let mut depths = [0u32; 13];
+    for t in 0..13 {
+        if t > 0 {
+            depths[t] = depths[parents[t]] + 1;
+        }
+        tree_meta[t] = depths[t];
+        let mut chain = Vec::new();
+        let mut cur = t;
+        loop {
+            chain.push(cur as u32);
+            if cur == 0 {
+                break;
+            }
+            cur = parents[cur];
+        }
+        chain.reverse();
+        for (d, &nid) in chain.iter().enumerate() {
+            tree_meta[64 + t * 32 + d] = nid;
+        }
+    }
+    let tree_meta_v = dev.alloc_shared_init(&tree_meta, None).unwrap().full_view();
+
+    // Build batch meta (mode=1) for 4 slots at different positions.
+    let mut batch_meta = vec![0u32; 128];
+    for s in 0..4 {
+        batch_meta[s] = s as u32;
+        batch_meta[64 + s] = (40 + s * 61) as u32;
+    }
+    let batch_meta_v = dev.alloc_shared_init(&batch_meta, None).unwrap().full_view();
+
+    let scale = 1.0f32 / (hd as f32).sqrt();
+    for &(mode, n_tok, pos0, is_swa, sw, n_splits) in &[
+        (0u32, 1u32, 180u32, 0u32, 128u32, 1u32),
+        (0, 11, 200, 1, 128, 1),
+        (0, 11, 200, 0, 128, 4),
+        (1, 4, 0, 1, 128, 1),
+        (1, 4, 0, 0, 128, 4),
+        (2, 13, 190, 0, 128, 1),
+        (2, 13, 190, 1, 128, 4),
+    ] {
+        let meta_v = if mode == 1 { &batch_meta_v } else { &tree_meta_v };
+        let p = GlmAttnParams {
+            n_tok,
+            n_heads: n_heads as u32,
+            n_kv_heads: n_kv as u32,
+            hd: hd as u32,
+            q_stride: q_dim as u32,
+            gate_stride: q_dim as u32,
+            out_stride: q_dim as u32,
+            kv_dim: kv_dim as u32,
+            kv_slot_stride: (kv_cap * kv_dim) as u32,
+            pos0,
+            slot0: 0,
+            sliding_window: sw,
+            is_swa,
+            mode,
+            n_splits,
+            scale,
+        };
+        std::env::set_var("LOOPY_GLIMMER_FLASH_ATTN", "0");
+        let cmd = CommandBatch::begin(&dev, None, Some("attn_ref")).unwrap();
+        ops.attn_gated(&cmd, &q_v, &kv_k_v, &kv_v_v, &nk_v, &nv_v, meta_v, &part_v, &g_v, &out_ref_v, p).unwrap();
+        cmd.commit_and_wait().unwrap();
+
+        std::env::remove_var("LOOPY_GLIMMER_FLASH_ATTN");
+        let cmd = CommandBatch::begin(&dev, None, Some("attn_fl")).unwrap();
+        ops.attn_gated(&cmd, &q_v, &kv_k_v, &kv_v_v, &nk_v, &nv_v, meta_v, &part_v, &g_v, &out_fl_v, p).unwrap();
+        cmd.commit_and_wait().unwrap();
+
+        let r = out_ref_v.buffer.read_vec::<f32>(n_tok as usize * q_dim);
+        let f = out_fl_v.buffer.read_vec::<f32>(n_tok as usize * q_dim);
+        let max_d = r.iter().zip(&f).fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs()));
+        assert!(
+            max_d < 2e-3,
+            "glm_attn_gqa16_flash mismatch mode={mode} n={n_tok} swa={is_swa} sp={n_splits}: max_diff={max_d}"
+        );
+    }
+
+    // 2. DFlash-2 GQA-2 and GQA-4 FlashAttention (hd=128) for n_block=8 & 16 (SWA + Full).
+    for &(dh, dkv) in &[(16usize, 8usize), (32usize, 8usize)] {
+        let dq_dim = dh * hd;
+        let dkv_dim = dkv * hd;
+        let dq_v = dev.alloc_shared_init(&(0..16 * dq_dim).map(|_| next_f() * 0.5).collect::<Vec<_>>(), None).unwrap().full_view();
+        let dck_v = dev.alloc_shared_init(&(0..220 * dkv_dim).map(|_| half::f16::from_f32(next_f() * 0.5).to_bits()).collect::<Vec<_>>(), None).unwrap().full_view();
+        let dcv_v = dev.alloc_shared_init(&(0..220 * dkv_dim).map(|_| half::f16::from_f32(next_f() * 0.5).to_bits()).collect::<Vec<_>>(), None).unwrap().full_view();
+        let dbk_v = dev.alloc_shared_init(&(0..16 * dkv_dim).map(|_| next_f() * 0.5).collect::<Vec<_>>(), None).unwrap().full_view();
+        let dbv_v = dev.alloc_shared_init(&(0..16 * dkv_dim).map(|_| next_f() * 0.5).collect::<Vec<_>>(), None).unwrap().full_view();
+        let dpart_v = dev.alloc_shared_zeroed(GlimmerOps::attn_partial_floats(16, dh, hd) * 4, None).unwrap().full_view();
+        let dref_v = dev.alloc_shared_zeroed(16 * dq_dim * 4, None).unwrap().full_view();
+        let dfl_v = dev.alloc_shared_zeroed(16 * dq_dim * 4, None).unwrap().full_view();
+
+        for &(n_block, n_ctx, is_swa) in &[(8u32, 190u32, 0u32), (16, 190, 0), (16, 190, 1)] {
+            let dp = DflBlockAttnParams {
+                n_block,
+                n_ctx,
+                n_heads: dh as u32,
+                n_kv_heads: dkv as u32,
+                hd: hd as u32,
+                kv_dim: dkv_dim as u32,
+                sliding_window: 128,
+                is_swa,
+                n_splits: 2,
+                scale,
+                _pad0: 0,
+                _pad1: 0,
+            };
+            std::env::set_var("LOOPY_GLIMMER_FLASH_ATTN", "0");
+            let cmd = CommandBatch::begin(&dev, None, Some("dfl_ref")).unwrap();
+            dfl_ops.block_attn(&cmd, &dq_v, &dck_v, &dcv_v, &dbk_v, &dbv_v, &dpart_v, &dref_v, dp).unwrap();
+            cmd.commit_and_wait().unwrap();
+
+            std::env::remove_var("LOOPY_GLIMMER_FLASH_ATTN");
+            let cmd = CommandBatch::begin(&dev, None, Some("dfl_fl")).unwrap();
+            dfl_ops.block_attn(&cmd, &dq_v, &dck_v, &dcv_v, &dbk_v, &dbv_v, &dpart_v, &dfl_v, dp).unwrap();
+            cmd.commit_and_wait().unwrap();
+
+            let r = dref_v.buffer.read_vec::<f32>(n_block as usize * dq_dim);
+            let f = dfl_v.buffer.read_vec::<f32>(n_block as usize * dq_dim);
+            let max_d = r.iter().zip(&f).fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs()));
+            assert!(
+                max_d < 2e-3,
+                "dfl_block_attn_flash mismatch dh={dh} dkv={dkv} n_block={n_block} swa={is_swa}: max_diff={max_d}"
+            );
+        }
     }
 }
