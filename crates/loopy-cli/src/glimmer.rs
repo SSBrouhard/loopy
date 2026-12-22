@@ -301,6 +301,10 @@ pub(crate) mod backend {
 
     pub fn execute_run(args: RunArgs, model: &Path, raw_prompt: Option<String>) -> anyhow::Result<()> {
         anyhow::ensure!(
+            args.lora.is_none(),
+            "--lora is not yet supported for Muse Glimmer"
+        );
+        anyhow::ensure!(
             args.temp <= 0.0,
             "the Muse Glimmer engine decodes greedily; run with --temp 0 (the default)"
         );

@@ -142,6 +142,8 @@ pub enum ShaderSuite {
     GlimmerOps,
     /// Muse Glimmer 1.5 DFlash-2 drafter kernels: `shaders/glimmer_dflash2.metal`, `src/glimmer_dflash2.rs`.
     GlimmerDFlash2,
+    /// Low-rank LoRA adapter kernels: `shaders/lora.metal`, `src/lora.rs`.
+    Lora,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -215,8 +217,9 @@ static SRC_INKLING2_OPS: &str = include_str!("../shaders/inkling2_ops.metal");
 static SRC_INKLING2_DSPARK: &str = include_str!("../shaders/inkling2_dspark.metal");
 static SRC_GLIMMER_OPS: &str = include_str!("../shaders/glimmer_ops.metal");
 static SRC_GLIMMER_DFLASH2: &str = include_str!("../shaders/glimmer_dflash2.metal");
+static SRC_LORA: &str = include_str!("../shaders/lora.metal");
 
-const N_SUITES: usize = 15;
+const N_SUITES: usize = 16;
 
 pub struct PipelineCache {
     device: MetalDevice,
@@ -265,6 +268,7 @@ impl PipelineCache {
             ShaderSuite::Inkling2DSpark => 12,
             ShaderSuite::GlimmerOps => 13,
             ShaderSuite::GlimmerDFlash2 => 14,
+            ShaderSuite::Lora => 15,
         }
     }
 
@@ -285,6 +289,7 @@ impl PipelineCache {
             ShaderSuite::Inkling2DSpark => "inkling2_dspark.metal",
             ShaderSuite::GlimmerOps => "glimmer_ops.metal",
             ShaderSuite::GlimmerDFlash2 => "glimmer_dflash2.metal",
+            ShaderSuite::Lora => "lora.metal",
         }
     }
 
@@ -312,6 +317,7 @@ impl PipelineCache {
             ShaderSuite::Inkling2DSpark => format!("{SRC_COMMON}\n{SRC_INKLING2_DSPARK}"),
             ShaderSuite::GlimmerOps => format!("{SRC_COMMON}\n{SRC_GLIMMER_OPS}"),
             ShaderSuite::GlimmerDFlash2 => format!("{SRC_COMMON}\n{SRC_GLIMMER_DFLASH2}"),
+            ShaderSuite::Lora => SRC_LORA.to_string(),
         }
     }
 
@@ -345,6 +351,9 @@ impl PipelineCache {
                 }
                 _ => (MTLMathMode::Safe, MTLMathFloatingPointFunctions::Precise),
             };
+        }
+        if matches!(suite, ShaderSuite::Lora) {
+            return (MTLMathMode::Safe, MTLMathFloatingPointFunctions::Precise);
         }
         if !matches!(suite, ShaderSuite::Qwen4Quant | ShaderSuite::Qwen4Ops) {
             return (MTLMathMode::Fast, MTLMathFloatingPointFunctions::Fast);

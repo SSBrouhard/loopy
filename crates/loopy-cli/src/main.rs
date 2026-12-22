@@ -197,5 +197,47 @@ mod tests {
 
         let c6 = Cli::try_parse_from(["loopy", "pack", "model.gguf", "--force", "--json"]).unwrap();
         assert!(matches!(c6.command, Commands::Pack(_)));
+
+        let c_lora = Cli::try_parse_from([
+            "loopy",
+            "run",
+            "model.gguf",
+            "--lora",
+            "adapter.gguf",
+            "--lora-scale",
+            "0.75",
+            "-p",
+            "hi",
+        ])
+        .unwrap();
+        match c_lora.command {
+            Commands::Run(args) => {
+                assert_eq!(args.lora.as_deref(), Some(std::path::Path::new("adapter.gguf")));
+                assert_eq!(args.lora_scale, 0.75);
+            }
+            _ => unreachable!(),
+        }
+        assert!(Cli::try_parse_from([
+            "loopy",
+            "run",
+            "model.gguf",
+            "--lora-scale",
+            "0.5",
+            "-p",
+            "hi",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "loopy",
+            "run",
+            "model.gguf",
+            "--lora",
+            "adapter.gguf",
+            "--lora-scale",
+            "-0.5",
+            "-p",
+            "hi",
+        ])
+        .is_ok());
     }
 }

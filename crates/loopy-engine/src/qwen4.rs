@@ -31,10 +31,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use loopy_core::{Qwen4Config, Sampler, SuffixDrafter, SuffixDrafterConfig};
+use loopy_gguf::LoraAdapter;
+use loopy_metal::{encode_lora_apply, MetalLoraPair};
 use loopy_metal::qwen4_ops::{
     q4o_attn_partial_floats, qwen4_rope_inv_freq, GdnBufs, GdnChunkScratch, IndexerBufs,
-    PleFusionBufs, QsaAttnBufs, QsaAttnFusedBufs, QsaPrepBufs, QsaShape, Qwen4OpsKernels,
-    Qwen4PleGather, Q4oRouterParams, Q4O_ATTN_SPLIT_KEYS, Q4O_PLE_HIST,
+    PleFusionBufs, Q4oHcCombineParams, QsaAttnBufs, QsaAttnFusedBufs, QsaPrepBufs, QsaShape,
+    Qwen4OpsKernels, Qwen4PleGather, Q4oRouterParams, Q4O_ATTN_SPLIT_KEYS, Q4O_PLE_HIST,
 };
 use loopy_metal::qwen4_quant::{
     Q4Epilogue, Q4HcShape, Q4Mat, Q4Weight, Qwen4QuantKernels, Q4Q_HC_MAX_POLLS, Q4Q_MOE_SLOTS,
@@ -618,6 +620,52 @@ fn rows(v: &BufferView, t0: usize, n: usize, width: usize) -> BufferView {
     v.slice(t0 * width * 4, n * width * 4)
 }
 
+#[derive(Default)]
+struct Qwen4LayerLora {
+    qkv_gate: Option<MetalLoraPair>,
+    ssm_out: Option<MetalLoraPair>,
+    attn_q: Option<MetalLoraPair>,
+    attn_k: Option<MetalLoraPair>,
+    attn_v: Option<MetalLoraPair>,
+    attn_output: Option<MetalLoraPair>,
+}
+
+struct MetalQwen4Lora {
+    layers: Vec<Qwen4LayerLora>,
+    h: Arc<MetalBuffer>,
+    y: Arc<MetalBuffer>,
+    max_tok: usize,
+}
+
+impl MetalQwen4Lora {
+    fn layer(&self, il: usize) -> Option<&Qwen4LayerLora> {
+        self.layers.get(il)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_inplace(
+        &self,
+        cache: &loopy_metal::PipelineCache,
+        cmd: &CommandBatch<'_>,
+        pair: &MetalLoraPair,
+        x: &BufferView,
+        x_stride: usize,
+        y: &BufferView,
+        y_stride: usize,
+        n: usize,
+    ) -> Result<()> {
+        if n > self.max_tok {
+            return Err(EngineError::InvalidConfig(format!(
+                "LoRA batch size {n} exceeds allocated max_tok {}",
+                self.max_tok
+            )));
+        }
+        encode_lora_apply(cache, cmd, pair, x, x_stride, y, y_stride, &self.h.full_view(), n, false)?;
+        cmd.memory_barrier_buffers();
+        Ok(())
+    }
+}
+
 pub struct MetalQwen4Engine {
     weights: Arc<Qwen4Weights>,
     device: MetalDevice,
@@ -648,6 +696,8 @@ pub struct MetalQwen4Engine {
     mtp_on: bool,
     /// Row of `h_saved` that holds the trunk hidden state of the last committed position.
     h_draft_row: usize,
+    /// True once `h_saved[h_draft_row]` matches the current sequence state and adapter.
+    h_saved_valid: bool,
     mtp_kv_len: usize,
     draft_rows: u32,
     pending: PendingCommit,
@@ -775,6 +825,8 @@ pub struct MetalQwen4Engine {
     /// Pre-encode next MTP `cd` + `ca` while current verify runs on GPU (`LOOPY_QWEN4_MTP_PREENC=1`).
     mtp_preenc: bool,
     pre_mtp: Option<PreEncodedMtp>,
+    lora: Option<MetalQwen4Lora>,
+    lora_max_tok: usize,
 }
 
 impl MetalQwen4Engine {
@@ -912,6 +964,7 @@ impl MetalQwen4Engine {
             decode_gpu_ms: 0.0,
             mtp_on: with_mtp,
             h_draft_row: 0,
+            h_saved_valid: false,
             mtp_kv_len: 0,
             draft_rows,
             pending: PendingCommit::default(),
@@ -975,7 +1028,123 @@ impl MetalQwen4Engine {
             moe_pair: std::env::var("LOOPY_QWEN4_MOE_PAIR").map_or(true, |v| v.trim() != "0"),
             mtp_preenc: std::env::var("LOOPY_QWEN4_MTP_PREENC").is_ok_and(|v| v.trim() == "1"),
             pre_mtp: None,
+            lora: None,
+            lora_max_tok: chunk,
         })
+    }
+
+    /// Attaches a validated GGUF LoRA adapter to this Qwen4 Metal engine.
+    ///
+    /// Supports GDN (`attn_qkv_gate.weight`, `ssm_out.weight`) and QSA (`attn_q.weight`,
+    /// `attn_k.weight`, `attn_v.weight`, `attn_output.weight`) projections on trunk and MTP layers.
+    pub fn set_lora(&mut self, adapter: &LoraAdapter) -> Result<()> {
+        let cfg = self.weights.config();
+        adapter.check_arch(&cfg.arch)?;
+        let total_layers = cfg.n_trunk_layers + usize::from(self.weights.has_mtp());
+        let mut layers: Vec<Qwen4LayerLora> = (0..total_layers)
+            .map(|_| Qwen4LayerLora::default())
+            .collect();
+        let d = cfg.hidden_size;
+        let qkvz_w = cfg.ssm_conv_channels() + cfg.ssm_value_dim();
+        let vd = cfg.ssm_value_dim();
+        let qg_w = 2 * cfg.n_heads * cfg.head_dim;
+        let kv_w = cfg.n_kv_heads * cfg.head_dim;
+        let v_w = cfg.n_kv_heads * cfg.value_dim;
+        let ao_w = cfg.n_heads * cfg.value_dim;
+
+        for pair in &adapter.pairs {
+            let Some(rest) = pair.target.strip_prefix("blk.") else {
+                return Err(EngineError::Unsupported(format!(
+                    "unsupported Qwen4 LoRA target '{}'",
+                    pair.target
+                )));
+            };
+            let Some((il_str, suffix)) = rest.split_once('.') else {
+                return Err(EngineError::Unsupported(format!(
+                    "unsupported Qwen4 LoRA target '{}'",
+                    pair.target
+                )));
+            };
+            let il: usize = il_str.parse().map_err(|_| {
+                EngineError::Unsupported(format!("invalid layer index in LoRA target '{}'", pair.target))
+            })?;
+            if il_str != il.to_string() {
+                return Err(EngineError::Unsupported(format!(
+                    "non-canonical layer index '{il_str}' in LoRA target '{}'",
+                    pair.target
+                )));
+            }
+            if il >= total_layers || il >= cfg.layers.len() {
+                return Err(EngineError::InvalidConfig(format!(
+                    "LoRA target '{}' layer {il} out of range (loaded {total_layers} layers)",
+                    pair.target
+                )));
+            }
+            let is_rec = cfg.layers[il].is_recurrent;
+            let (expected_in, expected_out) = match suffix {
+                "attn_qkv_gate.weight" if is_rec => (d, qkvz_w),
+                "ssm_out.weight" if is_rec => (vd, d),
+                "attn_q.weight" if !is_rec => (d, qg_w),
+                "attn_k.weight" if !is_rec => (d, kv_w),
+                "attn_v.weight" if !is_rec => (d, v_w),
+                "attn_output.weight" if !is_rec => (ao_w, d),
+                _ => {
+                    return Err(EngineError::Unsupported(format!(
+                        "unsupported Qwen4 LoRA target '{}' (layer {il} is_recurrent={is_rec})",
+                        pair.target
+                    )));
+                }
+            };
+            if pair.in_dim != expected_in || pair.out_dim != expected_out {
+                return Err(EngineError::InvalidConfig(format!(
+                    "LoRA target '{}' shape [{}, {}] != expected [{expected_in}, {expected_out}]",
+                    pair.target, pair.in_dim, pair.out_dim
+                )));
+            }
+            let slot = &mut layers[il];
+            let dst = match suffix {
+                "attn_qkv_gate.weight" => &mut slot.qkv_gate,
+                "ssm_out.weight" => &mut slot.ssm_out,
+                "attn_q.weight" => &mut slot.attn_q,
+                "attn_k.weight" => &mut slot.attn_k,
+                "attn_v.weight" => &mut slot.attn_v,
+                "attn_output.weight" => &mut slot.attn_output,
+                _ => unreachable!(),
+            };
+            if dst.is_some() {
+                return Err(EngineError::InvalidConfig(format!(
+                    "duplicate LoRA target '{}' on layer {il}",
+                    pair.target
+                )));
+            }
+            *dst = Some(MetalLoraPair::from_pair(&self.device, pair)?);
+        }
+        let max_tok = self.lora_max_tok;
+        let h_bytes = max_tok
+            .checked_mul(adapter.max_rank())
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| EngineError::InvalidConfig("LoRA scratch h byte size overflow".into()))?
+            .max(16);
+        let y_bytes = max_tok
+            .checked_mul(d)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| EngineError::InvalidConfig("LoRA scratch y byte size overflow".into()))?
+            .max(16);
+        let h = self.device.alloc_shared(h_bytes, Some("q4_lora_h"))?;
+        let y = self.device.alloc_shared(y_bytes, Some("q4_lora_y"))?;
+        for seq in 0..self.seqs.len() {
+            self.reset_seq(seq)?;
+        }
+        self.lora = Some(MetalQwen4Lora { layers, h, y, max_tok });
+        Ok(())
+    }
+
+    pub fn clear_lora(&mut self) -> Result<()> {
+        for seq in 0..self.seqs.len() {
+            self.reset_seq(seq)?;
+        }
+        self.lora = None;
+        Ok(())
     }
 
     pub fn weights(&self) -> &Arc<Qwen4Weights> {
@@ -1031,6 +1200,7 @@ impl MetalQwen4Engine {
         if seq == 0 {
             self.pending = PendingCommit::default();
             self.h_draft_row = 0;
+            self.h_saved_valid = false;
             self.mtp_kv_len = 0;
             self.pre_mtp = None;
             self.draft_ctx_reset();
@@ -1364,14 +1534,26 @@ impl MetalQwen4Engine {
         }
     }
 
-    /// `res_hc += 2 sigmoid(inject) * (W @ x)` (output projection with the HC epilogue).
+    /// `res_hc += 2 sigmoid(inject) * (W @ x + lora(x))` (output projection with the HC epilogue).
     #[allow(clippy::too_many_arguments)]
-    fn enc_out_combine(&self, cmd: &CommandBatch<'_>, w: &Qwen4Tensor, x: &BufferView, x_stride: usize, t0: usize, n: usize, mode: Mode) -> Result<()> {
+    fn enc_out_combine(
+        &self,
+        cmd: &CommandBatch<'_>,
+        w: &Qwen4Tensor,
+        x: &BufferView,
+        x_stride: usize,
+        t0: usize,
+        n: usize,
+        mode: Mode,
+        lora_pair: Option<&MetalLoraPair>,
+    ) -> Result<()> {
         let s = &self.s;
+        let d = self.cfg().hidden_size;
         let hcd = self.cfg().hc_dim();
         let li = self.hc_shape.hc_li_stride as usize;
         let res = rows(&s.res_hc, t0, n, hcd);
-        let epi = Q4Epilogue::HcCombine { hc_li: rows(&s.hc_li, t0, n, li), shape: self.hc_shape };
+        let hc_li = rows(&s.hc_li, t0, n, li);
+        let epi = Q4Epilogue::HcCombine { hc_li: hc_li.clone(), shape: self.hc_shape };
         let m = Self::mat(w, &res, hcd);
         match self.op_mode(mode, "proj") {
             Mode::Seq if self.batch_mma && (5..=QWEN4_METAL_MAX_WINDOW).contains(&n) => {
@@ -1379,6 +1561,45 @@ impl MetalQwen4Engine {
             }
             Mode::Seq => self.q.gemv_multi(cmd, std::slice::from_ref(&m), x, x_stride as u32, n as u32, &epi)?,
             Mode::Prefill => self.q.gemm_prefill(cmd, &m, x, x_stride as u32, n as u32, &epi)?,
+        }
+        if let (Some(lora), Some(pair)) = (&self.lora, lora_pair) {
+            if n > lora.max_tok {
+                return Err(EngineError::InvalidConfig(format!(
+                    "LoRA batch size {n} exceeds allocated max_tok {}",
+                    lora.max_tok
+                )));
+            }
+            cmd.memory_barrier_buffers();
+            let lora_y = lora.y.view(0, n * d * 4);
+            encode_lora_apply(
+                self.weights.pipelines(),
+                cmd,
+                pair,
+                x,
+                x_stride,
+                &lora_y,
+                d,
+                &lora.h.full_view(),
+                n,
+                true,
+            )?;
+            cmd.memory_barrier_buffers();
+            self.o.hc_combine(
+                cmd,
+                &res,
+                &lora_y,
+                &hc_li,
+                Q4oHcCombineParams {
+                    n_tok: n as u32,
+                    d: d as u32,
+                    n_streams: self.hc_shape.n_streams,
+                    res_stride: hcd as u32,
+                    y_stride: d as u32,
+                    li_stride: self.hc_shape.hc_li_stride,
+                    inject_off: self.hc_shape.n_lr,
+                    _pad: 0,
+                },
+            )?;
         }
         Ok(())
     }
@@ -1412,7 +1633,12 @@ impl MetalQwen4Engine {
         let out = rows(&s.gdn_out, 0, n, vd);
         let cur = rows(&s.cur, 0, n, d);
         if !self.skip("proj") && !self.skip("gdn_proj") {
-            let nd = self.enc_proj(cmd, &[Self::mat(&gw.qkvz, &qkvz, qkvz_w), Self::mat(&gw.ba, &ba, ba_w)], &cur, d, n as u32, mode)?;
+            let mut nd = self.enc_proj(cmd, &[Self::mat(&gw.qkvz, &qkvz, qkvz_w), Self::mat(&gw.ba, &ba, ba_w)], &cur, d, n as u32, mode)?;
+            if let (Some(lora), Some(pair)) = (&self.lora, self.lora.as_ref().and_then(|l| l.layer(il)).and_then(|ll| ll.qkv_gate.as_ref())) {
+                cmd.memory_barrier_buffers();
+                lora.apply_inplace(self.weights.pipelines(), cmd, pair, &cur, d, &qkvz, qkvz_w, n)?;
+                nd += 2;
+            }
             self.step(cmd, nd, "gdn_proj")?;
         }
         if !self.skip("gdn") {
@@ -1472,8 +1698,9 @@ impl MetalQwen4Engine {
             self.step(cmd, nd, "gdn")?;
         }
         if !self.skip("out") && !self.skip("gdn_out") {
-            self.enc_out_combine(cmd, &gw.ssm_out, &out, vd, 0, n, mode)?;
-            self.step(cmd, 1, "gdn_out")?;
+            let pair = self.lora.as_ref().and_then(|l| l.layer(il)).and_then(|ll| ll.ssm_out.as_ref());
+            self.enc_out_combine(cmd, &gw.ssm_out, &out, vd, 0, n, mode, pair)?;
+            self.step(cmd, if pair.is_some() { 4 } else { 1 }, "gdn_out")?;
         }
         Ok(())
     }
@@ -1583,8 +1810,29 @@ impl MetalQwen4Engine {
                 mats.push(Self::mat(&ix.q_proj, &idx_q, idx_q_w));
             }
         }
+        let il = match which {
+            AttnLayer::Trunk(i) => i,
+            AttnLayer::Mtp => cfg.n_trunk_layers,
+        };
         if !self.skip("proj") && !self.skip("qsa_proj") {
-            let nd = self.enc_proj(cmd, &mats, &cur, d, n as u32, mode)?;
+            let mut nd = self.enc_proj(cmd, &mats, &cur, d, n as u32, mode)?;
+            if let (Some(lora), Some(ll)) = (&self.lora, self.lora.as_ref().and_then(|l| l.layer(il))) {
+                let mut any = false;
+                for (pair, y, y_stride) in [
+                    (ll.attn_q.as_ref(), &qg, qg_w),
+                    (ll.attn_k.as_ref(), &k, kv_w),
+                    (ll.attn_v.as_ref(), &v, v_w),
+                ] {
+                    if let Some(p) = pair {
+                        if !any {
+                            cmd.memory_barrier_buffers();
+                            any = true;
+                        }
+                        lora.apply_inplace(self.weights.pipelines(), cmd, p, &cur, d, y, y_stride, n)?;
+                        nd += 2;
+                    }
+                }
+            }
             self.step(cmd, nd, "qsa_proj")?;
         }
 
@@ -1741,8 +1989,9 @@ impl MetalQwen4Engine {
             self.step(cmd, nd, "qsa_attn")?;
         }
         if !self.skip("out") && !self.skip("qsa_out") {
-            self.enc_out_combine(cmd, &qw.o, &attn_out, ao_w, 0, n, mode)?;
-            self.step(cmd, 1, "qsa_out")?;
+            let pair = self.lora.as_ref().and_then(|l| l.layer(il)).and_then(|ll| ll.attn_output.as_ref());
+            self.enc_out_combine(cmd, &qw.o, &attn_out, ao_w, 0, n, mode, pair)?;
+            self.step(cmd, if pair.is_some() { 4 } else { 1 }, "qsa_out")?;
         }
         Ok(())
     }
@@ -2404,6 +2653,8 @@ impl MetalQwen4Engine {
         let disp = self.dispatches.get();
         let gpu_ms = self.finish(cmd.commit_async()?)?;
         self.pending = PendingCommit::default();
+        self.h_saved_valid = false;
+        self.mtp_kv_len = self.mtp_kv_len.min(start);
         if n == 1 {
             self.last_token_dispatches = disp;
         }
@@ -2626,12 +2877,12 @@ impl MetalQwen4Engine {
                     }
                     ("out", Qwen4AttnWeights::Gdn(gw)) => {
                         let vd = cfg.ssm_value_dim();
-                        self.enc_out_combine(&cmd, &gw.ssm_out, &s.gdn_out, vd, 0, n, Mode::Seq)?;
+                        self.enc_out_combine(&cmd, &gw.ssm_out, &s.gdn_out, vd, 0, n, Mode::Seq, None)?;
                         bar(&cmd, 1, &mut nd);
                     }
                     ("out", Qwen4AttnWeights::Qsa(qw)) => {
                         let ao_w = cfg.n_heads * cfg.value_dim;
-                        self.enc_out_combine(&cmd, &qw.o, &s.attn_out, ao_w, 0, n, Mode::Seq)?;
+                        self.enc_out_combine(&cmd, &qw.o, &s.attn_out, ao_w, 0, n, Mode::Seq, None)?;
                         bar(&cmd, 1, &mut nd);
                     }
                     _ => {}
@@ -2708,7 +2959,10 @@ impl MetalQwen4Engine {
         }
         if seq == 0 {
             self.pre_mtp = None;
+            self.h_saved_valid = false;
+            self.mtp_kv_len = 0;
         }
+        let initial_seq_len = self.seqs[seq].seq_len;
         let wall = Instant::now();
         let mut gpu_ms = 0.0;
         let total = tokens.len();
@@ -2755,8 +3009,9 @@ impl MetalQwen4Engine {
             sq.parity ^= 1;
             sq.seq_len += n;
         }
-        if do_mtp {
+        if do_mtp && initial_seq_len == 0 {
             self.h_draft_row = 0;
+            self.h_saved_valid = true;
             self.mtp_kv_len = total - 1;
         }
         let wall_ms = wall.elapsed().as_secs_f64() * 1000.0;
@@ -2905,6 +3160,10 @@ impl MetalQwen4Engine {
             );
         }
         for sg in &segs {
+            if sg.seq == 0 {
+                self.h_saved_valid = false;
+                self.mtp_kv_len = self.mtp_kv_len.min(sg.pos);
+            }
             let sq = &mut self.seqs[sg.seq];
             sq.parity ^= 1;
             sq.seq_len += 1;
@@ -2945,6 +3204,8 @@ impl MetalQwen4Engine {
         self.enc_layers(&mut a, 0..split, &seg_at(self.seqs[0].seq_len), 1, Mode::Seq)?;
         let pa = a.commit_async()?;
         self.pending = PendingCommit::default();
+        self.h_saved_valid = false;
+        self.mtp_kv_len = self.mtp_kv_len.min(self.seqs[0].seq_len);
         let mut b = begin_cb(&dev, rs, prof, "qwen4_decode_b")?;
         self.enc_layers(&mut b, split..n_layers, &seg_at(self.seqs[0].seq_len), 1, Mode::Seq)?;
         self.enc_head(&mut b, 0, 1, SamplingMode::Greedy)?;
@@ -3011,8 +3272,13 @@ impl MetalQwen4Engine {
         if !self.mtp_on || draft_len == 0 {
             return Ok(Vec::new());
         }
-        let k = draft_len.min(QWEN4_METAL_MAX_WINDOW - 1);
         let start = self.seqs[0].seq_len.saturating_sub(1);
+        if !self.h_saved_valid || self.seqs[0].seq_len == 0 || self.mtp_kv_len < start {
+            return Err(EngineError::InvalidConfig(
+                "MTP hidden state is not populated (run prefill_with_mtp(..., true) or commit_verify_replay(..., true) on a contiguous MTP KV cache after reset/LoRA change)".into(),
+            ));
+        }
+        let k = draft_len.min(QWEN4_METAL_MAX_WINDOW - 1);
         if start + k > self.seqs[0].kv_cap {
             return Ok(Vec::new());
         }
@@ -3150,10 +3416,12 @@ impl MetalQwen4Engine {
             let saved_parity = self.seqs[0].parity;
             let saved_pending = std::mem::take(&mut self.pending);
             let saved_h_row = self.h_draft_row;
+            let saved_h_valid = self.h_saved_valid;
             let saved_disp = self.dispatches.get();
             self.seqs[0].parity = saved_parity ^ 1;
             self.pending = PendingCommit { replay: None, refresh: next_refresh };
             self.h_draft_row = next_h_row;
+            self.h_saved_valid = true;
             let merge_na = match next_refresh {
                 Some((p, na)) if self.mtp_merge && p + na == next_start && na == next_h_row && na < QWEN4_METAL_MAX_WINDOW => Some(na),
                 _ => None,
@@ -3182,6 +3450,7 @@ impl MetalQwen4Engine {
             self.seqs[0].parity = saved_parity;
             self.pending = saved_pending;
             self.h_draft_row = saved_h_row;
+            self.h_saved_valid = saved_h_valid;
             self.dispatches.set(saved_disp);
         }
         let (ta, _) = pa.wait()?;
@@ -3321,15 +3590,23 @@ impl MetalQwen4Engine {
             sq.seq_len = verify_start_pos + n_keep;
             sq.history.truncate(sq.seq_len);
         }
-        if refresh_mtp && self.mtp_on {
-            let accepted = (n_keep - 1).min(accepted_tokens.len());
-            if accepted > 0 {
+        let need_refresh = n_keep - 1;
+        if refresh_mtp
+            && self.mtp_on
+            && self.mtp_kv_len >= verify_start_pos
+            && accepted_tokens.len() >= need_refresh
+        {
+            if need_refresh > 0 {
                 let ms = self.s.mtp.as_ref().unwrap();
-                Self::write_u32(&ms.tok, 0, &accepted_tokens[..accepted]);
-                pend.refresh = Some((verify_start_pos, accepted));
+                Self::write_u32(&ms.tok, 0, &accepted_tokens[..need_refresh]);
+                pend.refresh = Some((verify_start_pos, need_refresh));
             }
-            self.h_draft_row = n_keep - 1;
-            self.mtp_kv_len = self.seqs[0].seq_len - 1;
+            self.h_draft_row = need_refresh;
+            self.mtp_kv_len = verify_start_pos + need_refresh;
+            self.h_saved_valid = true;
+        } else {
+            self.h_saved_valid = false;
+            self.mtp_kv_len = self.mtp_kv_len.min(verify_start_pos);
         }
         self.pending = pend;
         Ok(())
@@ -3617,4 +3894,198 @@ fn argmax(v: &[f32]) -> u32 {
         }
     }
     best as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loopy_gguf::{build_mini_qwen4_gguf, GgmlType, GgufBuilder, GgufFile, GgufValue, MiniQwen4Spec};
+
+    fn mini_qwen4_for_metal() -> Vec<u8> {
+        let spec = MiniQwen4Spec {
+            n_heads: 8,
+            n_kv_heads: 1,
+            head_dim: 256,
+            rope_dim: 64,
+            ssm_state_size: 128,
+            indexer_head_dim: 128,
+            n_experts: 256,
+            n_experts_used: 8,
+            expert_ff: 256,
+            shared_expert_ff: 256,
+            hc_low_rank: 256,
+            ple_layers: vec![],
+            ..MiniQwen4Spec::default()
+        };
+        let src = GgufFile::from_bytes(build_mini_qwen4_gguf(&spec)).unwrap();
+        let mut b = GgufBuilder::new();
+        let mut meta: Vec<_> = src.metadata().iter().collect();
+        meta.sort_by_key(|(k, _)| k.as_str());
+        for (k, v) in meta {
+            b = match v {
+                GgufValue::String(s) => b.kv_str(k.clone(), s.clone()),
+                GgufValue::U32(x) => b.kv_u32(k.clone(), *x),
+                GgufValue::I32(x) => b.kv_i32(k.clone(), *x),
+                GgufValue::F32(x) => b.kv_f32(k.clone(), *x),
+                GgufValue::Bool(x) => b.kv_bool(k.clone(), *x),
+                GgufValue::Array(a) => b.kv_array(k.clone(), a.clone()),
+                other => panic!("unexpected metadata value for {k}: {other:?}"),
+            };
+        }
+        for t in src.tensors() {
+            let name = &t.name;
+            let req = if name.ends_with("ffn_gate_exps.weight")
+                || name.ends_with("ffn_up_exps.weight")
+                || name.ends_with("ffn_down_exps.weight")
+                || name.ends_with("ffn_gate_shexp.weight")
+                || name.ends_with("ffn_up_shexp.weight")
+                || name.ends_with("ffn_down_shexp.weight")
+                || name == "token_embd.weight"
+                || t.ggml_type == GgmlType::Q8_0
+            {
+                Some(if (t.dims[0] as usize).is_multiple_of(32) {
+                    GgmlType::Q4_0
+                } else {
+                    GgmlType::F32
+                })
+            } else if name.ends_with("ple_conv1d.weight") {
+                Some(GgmlType::BF16)
+            } else {
+                None
+            };
+            if let Some(ty) = req {
+                let vals = src.dequantize_tensor(name).unwrap();
+                b.add_quantized_tensor(name.clone(), &t.dims, ty, &vals);
+            } else {
+                b.add_raw_tensor(name.clone(), &t.dims, t.ggml_type, src.tensor_data(t).to_vec());
+            }
+        }
+        b.build()
+    }
+
+    #[test]
+    fn mtp_h_saved_valid_tracks_commit_and_auto_fallback() {
+        let dev = MetalDevice::system_default().expect("Metal device required");
+        let gguf = Arc::new(GgufFile::from_bytes(mini_qwen4_for_metal()).unwrap());
+        let weights = Arc::new(Qwen4Weights::load_from_gguf_file(dev, gguf).unwrap());
+        let mut engine = MetalQwen4Engine::new(
+            weights,
+            EngineConfig {
+                precompile_shaders: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(engine.mtp_on);
+
+        let prompt = [1u32, 2, 3, 4];
+        assert!(engine.draft_mtp_greedy(1, 1).is_err());
+
+        // reset() after a populated MTP prefill must invalidate both hidden state and MTP KV prefix.
+        let pf0 = engine.prefill_with_mtp(&prompt, SamplingMode::Greedy, true).unwrap();
+        assert!(engine.h_saved_valid);
+        assert_eq!(engine.mtp_kv_len, prompt.len() - 1);
+        assert_eq!(engine.draft_mtp_greedy(pf0.next_token_id, 1).unwrap().len(), 1);
+        engine.reset().unwrap();
+        assert!(!engine.h_saved_valid);
+        assert_eq!(engine.mtp_kv_len, 0);
+        assert!(engine.draft_mtp_greedy(pf0.next_token_id, 1).is_err());
+
+        // Continuously refreshed reference drafts across two n_keep=2 verify steps.
+        let pf_ref = engine.prefill_with_mtp(&prompt, SamplingMode::Greedy, true).unwrap();
+        let d_ref0 = engine.draft_mtp_greedy(pf_ref.next_token_id, 1).unwrap();
+        assert_eq!(engine.mtp_kv_len, prompt.len());
+        let start = engine.seqs[0].seq_len;
+        let win = [pf_ref.next_token_id, d_ref0[0], 2];
+        let v = engine.forward_verify_with_replay(&win, SamplingMode::Greedy).unwrap();
+        // Pre-commit must leave h_saved_valid false until commit_verify_replay chooses a row.
+        assert!(!engine.h_saved_valid);
+        assert!(engine.draft_mtp_greedy(v.token_ids[0], 1).is_err());
+        engine.commit_verify_replay(start, win.len(), 2, &[win[1]], true).unwrap();
+        assert!(engine.h_saved_valid);
+        assert_eq!(engine.h_draft_row, 1);
+        assert_eq!(engine.mtp_kv_len, start + 1);
+        let d_ref1 = engine.draft_mtp_greedy(v.token_ids[1], 1).unwrap();
+        let start2 = engine.seqs[0].seq_len;
+        let win2 = [v.token_ids[1], d_ref1[0], 3];
+        let v2 = engine.forward_verify_with_replay(&win2, SamplingMode::Greedy).unwrap();
+        engine.commit_verify_replay(start2, win2.len(), 2, &[win2[1]], true).unwrap();
+        assert!(engine.h_saved_valid);
+        assert_eq!(engine.h_draft_row, 1);
+        assert_eq!(engine.mtp_kv_len, start2 + 1);
+        let ref_drafts = engine.draft_mtp_greedy(v2.token_ids[1], 4).unwrap();
+        assert_eq!(ref_drafts.len(), 4);
+
+        // Repeat with a non-refresh commit on step 1: step 2's refresh commit must NOT mark the
+        // gapped MTP KV cache valid (reproduces the stale-prefix draft bug from Round 4).
+        let _ = engine.prefill_with_mtp(&prompt, SamplingMode::Greedy, true).unwrap();
+        let _ = engine.draft_mtp_greedy(pf_ref.next_token_id, 1).unwrap();
+        let _ = engine.forward_verify_with_replay(&win, SamplingMode::Greedy).unwrap();
+        engine.commit_verify_replay(start, win.len(), 2, &[win[1]], false).unwrap();
+        assert!(!engine.h_saved_valid);
+        assert_eq!(engine.mtp_kv_len, start);
+        assert!(engine.draft_mtp_greedy(v.token_ids[1], 1).is_err());
+        let _ = engine.forward_verify_with_replay(&win2, SamplingMode::Greedy).unwrap();
+        engine.commit_verify_replay(start2, win2.len(), 2, &[win2[1]], true).unwrap();
+        assert!(!engine.h_saved_valid);
+        assert_eq!(engine.mtp_kv_len, start);
+        assert!(engine.draft_mtp_greedy(v2.token_ids[1], 4).is_err());
+
+        // Short accepted_tokens slice for n_keep=2 must also leave h_saved_valid false.
+        let _ = engine.prefill_with_mtp(&prompt, SamplingMode::Greedy, true).unwrap();
+        let _ = engine.draft_mtp_greedy(pf_ref.next_token_id, 1).unwrap();
+        let _ = engine.forward_verify_with_replay(&win, SamplingMode::Greedy).unwrap();
+        engine.commit_verify_replay(start, win.len(), 2, &[], true).unwrap();
+        assert!(!engine.h_saved_valid);
+        assert_eq!(engine.mtp_kv_len, start);
+        assert!(engine.draft_mtp_greedy(v.token_ids[1], 1).is_err());
+
+        // Identical second continuously refreshed run matches ref_drafts exactly.
+        let _ = engine.prefill_with_mtp(&prompt, SamplingMode::Greedy, true).unwrap();
+        let _ = engine.draft_mtp_greedy(pf_ref.next_token_id, 1).unwrap();
+        let _ = engine.forward_verify_with_replay(&win, SamplingMode::Greedy).unwrap();
+        engine.commit_verify_replay(start, win.len(), 2, &[win[1]], true).unwrap();
+        let _ = engine.draft_mtp_greedy(v.token_ids[1], 1).unwrap();
+        let _ = engine.forward_verify_with_replay(&win2, SamplingMode::Greedy).unwrap();
+        engine.commit_verify_replay(start2, win2.len(), 2, &[win2[1]], true).unwrap();
+        assert_eq!(engine.draft_mtp_greedy(v2.token_ids[1], 4).unwrap(), ref_drafts);
+
+        // forward_window explicitly invalidates MTP hidden state.
+        engine.forward_window(&[v2.token_ids[1]], SamplingMode::Greedy).unwrap();
+        assert!(!engine.h_saved_valid);
+        assert!(engine.draft_mtp_greedy(1, 1).is_err());
+
+        // Auto fallback into decode_greedy_pipelined advances seq_len and must invalidate h_saved_valid.
+        engine.plain_ms_per_tok = 0.0;
+        let gen = engine
+            .generate_with_callback(
+                &prompt,
+                &GenerateConfig {
+                    max_tokens: 32,
+                    spec_mode: SpecMode::Auto,
+                    ..Default::default()
+                },
+                |_| true,
+            )
+            .unwrap();
+        assert_eq!(gen.token_ids.len(), 32);
+        assert!(gen.spec_stats.mtp_steps >= AUTO_MIN_MTP_STEPS);
+        let mtp_emitted = 1 + gen.spec_stats.verify_steps + gen.spec_stats.accepted + engine.gated_steps;
+        assert!(
+            gen.token_ids.len() > mtp_emitted,
+            "expected Auto fallback to run plain decode: len={} mtp_emitted={} stats={:?}",
+            gen.token_ids.len(),
+            mtp_emitted,
+            gen.spec_stats
+        );
+        assert!(!engine.h_saved_valid);
+        assert!(engine.draft_mtp_greedy(*gen.token_ids.last().unwrap(), 1).is_err());
+
+        // Ordinary prefill_seq(..., false) clears h_saved_valid even without reset().
+        let _ = engine.prefill_with_mtp(&prompt, SamplingMode::Greedy, true).unwrap();
+        assert!(engine.h_saved_valid);
+        let _ = engine.prefill_seq(0, &[1u32, 2], SamplingMode::Greedy, false).unwrap();
+        assert!(!engine.h_saved_valid);
+        assert!(engine.draft_mtp_greedy(1, 1).is_err());
+    }
 }

@@ -286,6 +286,7 @@ impl BatchGemma4Engine {
             start_pos,
             chunk_size,
             sampling_mode,
+            None,
         )
     }
 
@@ -387,6 +388,7 @@ impl BatchGemma4Engine {
             profiling,
             fuse_final,
             LastLayerRows::All,
+            None,
             &mut stage_bytes,
             &mut total_bytes,
         )?;

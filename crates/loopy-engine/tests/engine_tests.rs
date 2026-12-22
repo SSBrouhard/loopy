@@ -2158,3 +2158,173 @@ fn test_real_gemma4_26b_v2_suite() {
         );
     }
 }
+
+fn build_mini_gemma4_lora_gguf(
+    arch: &str,
+    targets: &[(&str, usize, usize, usize)],
+    b_scale: f32,
+) -> Vec<u8> {
+    let mut builder = GgufBuilder::new()
+        .kv_str("general.architecture", arch)
+        .kv_str("general.type", "adapter")
+        .kv_str("adapter.type", "lora")
+        .kv_f32("adapter.lora.alpha", 8.0);
+    for (idx, &(name, in_dim, rank, out_dim)) in targets.iter().enumerate() {
+        let a_vals: Vec<f32> = (0..in_dim * rank)
+            .map(|i| (((i * 7 + idx * 13) % 19) as f32 - 9.0) * 0.02)
+            .collect();
+        let b_vals: Vec<f32> = (0..rank * out_dim)
+            .map(|i| (((i * 11 + idx * 5) % 17) as f32 - 8.0) * 0.03 * b_scale)
+            .collect();
+        let a_ty = if in_dim.is_multiple_of(32) {
+            GgmlType::Q8_0
+        } else {
+            GgmlType::F16
+        };
+        builder.add_quantized_tensor(format!("{name}.lora_a"), &[in_dim as u64, rank as u64], a_ty, &a_vals);
+        builder.add_quantized_tensor(format!("{name}.lora_b"), &[rank as u64, out_dim as u64], GgmlType::F16, &b_vals);
+    }
+    builder.build()
+}
+
+#[test]
+fn test_gemma4_lora_zero_delta_nonzero_and_validation() {
+    let dev = MetalDevice::system_default().expect("Metal device required");
+    let spec = MiniGemma4MoeSpec::default();
+    let gguf = Arc::new(GgufFile::from_bytes(build_mini_gemma4_moe_gguf(&spec)).unwrap());
+    let weights = ModelWeights::from_gguf(dev, gguf).unwrap();
+    let mut engine = Gemma4Engine::from_weights(
+        weights,
+        EngineConfig {
+            precompile_shaders: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let prompt = [1u32, 7, 13, 21];
+    let base_pf = engine.prefill(&prompt, 16, SamplingMode::Logits).unwrap();
+    let base_logits = base_pf.logits.clone().unwrap();
+    engine.reset();
+    let base_win = engine.forward_window(&prompt, 0, SamplingMode::Logits).unwrap();
+    let base_win_logits = base_win.logits.clone().unwrap();
+
+    let all_targets = [
+        ("blk.0.attn_q.weight", 256, 4, 128),
+        ("blk.0.attn_k.weight", 256, 4, 64),
+        ("blk.0.attn_v.weight", 256, 4, 64),
+        ("blk.0.attn_output.weight", 128, 4, 256),
+        ("blk.0.ffn_gate.weight", 256, 4, 128),
+        ("blk.0.ffn_up.weight", 256, 4, 128),
+        ("blk.0.ffn_down.weight", 128, 4, 256),
+        ("blk.1.attn_q.weight", 256, 4, 256),
+        ("blk.1.attn_k.weight", 256, 4, 64),
+        ("blk.1.attn_output.weight", 256, 4, 256),
+    ];
+
+    // 1. Validation rejects wrong arch, unknown target, and bad shape.
+    let bad_arch = loopy_gguf::LoraAdapter::from_gguf(
+        &GgufFile::from_bytes(build_mini_gemma4_lora_gguf(
+            "qwen4exp",
+            &[("blk.0.attn_q.weight", 256, 4, 128)],
+            1.0,
+        ))
+        .unwrap(),
+        1.0,
+    )
+    .unwrap();
+    assert!(engine.set_lora(&bad_arch).is_err());
+
+    let bad_target = loopy_gguf::LoraAdapter::from_gguf(
+        &GgufFile::from_bytes(build_mini_gemma4_lora_gguf(
+            "gemma4",
+            &[("blk.0.nonexistent.weight", 256, 4, 128)],
+            1.0,
+        ))
+        .unwrap(),
+        1.0,
+    )
+    .unwrap();
+    assert!(engine.set_lora(&bad_target).is_err());
+
+    let bad_shape = loopy_gguf::LoraAdapter::from_gguf(
+        &GgufFile::from_bytes(build_mini_gemma4_lora_gguf(
+            "gemma4",
+            &[("blk.0.attn_q.weight", 256, 4, 64)],
+            1.0,
+        ))
+        .unwrap(),
+        1.0,
+    )
+    .unwrap();
+    assert!(engine.set_lora(&bad_shape).is_err());
+
+    let bad_k_eq_v = loopy_gguf::LoraAdapter::from_gguf(
+        &GgufFile::from_bytes(build_mini_gemma4_lora_gguf(
+            "gemma4",
+            &[("blk.1.attn_v.weight", 256, 4, 64)],
+            1.0,
+        ))
+        .unwrap(),
+        1.0,
+    )
+    .unwrap();
+    assert!(engine.set_lora(&bad_k_eq_v).is_err());
+
+    let non_canonical = loopy_gguf::LoraAdapter::from_gguf(
+        &GgufFile::from_bytes(build_mini_gemma4_lora_gguf(
+            "gemma4",
+            &[
+                ("blk.0.attn_q.weight", 256, 4, 128),
+                ("blk.00.attn_q.weight", 256, 4, 128),
+            ],
+            1.0,
+        ))
+        .unwrap(),
+        1.0,
+    )
+    .unwrap();
+    assert!(engine.set_lora(&non_canonical).is_err());
+
+    // 2. Zero-delta LoRA (scale=0.0) across all 7 projection types preserves baseline logits.
+    let zero_adapter = loopy_gguf::LoraAdapter::from_gguf(
+        &GgufFile::from_bytes(build_mini_gemma4_lora_gguf("gemma4", &all_targets, 1.0)).unwrap(),
+        0.0,
+    )
+    .unwrap();
+    engine.set_lora(&zero_adapter).unwrap();
+    let zero_pf = engine.prefill(&prompt, 16, SamplingMode::Logits).unwrap();
+    let diff_pf = max_abs_diff(&base_logits, zero_pf.logits.as_ref().unwrap());
+    assert!(diff_pf < 1e-4, "zero-delta prefill max_abs_diff={diff_pf}");
+    engine.reset();
+    let zero_win = engine.forward_window(&prompt, 0, SamplingMode::Logits).unwrap();
+    let diff_win = max_abs_diff(&base_win_logits, zero_win.logits.as_ref().unwrap());
+    assert!(diff_win < 1e-4, "zero-delta window max_abs_diff={diff_win}");
+
+    // 3. Nonzero Q8_0/F16 LoRA shifts logits cleanly (even via prefix-cached prefill, because
+    //    set_lora invalidates cached KV/token state).
+    let nz_adapter = loopy_gguf::LoraAdapter::from_gguf(
+        &GgufFile::from_bytes(build_mini_gemma4_lora_gguf("gemma4", &all_targets, 1.0)).unwrap(),
+        1.0,
+    )
+    .unwrap();
+    engine.set_lora(&nz_adapter).unwrap();
+    assert_eq!(engine.kv_len(), 0);
+    let (nz_pf, reused) = engine
+        .prefill_with_prefix_cache(&prompt, 16, SamplingMode::Logits)
+        .unwrap();
+    assert_eq!(reused, 0);
+    let nz_logits = nz_pf.logits.as_ref().unwrap();
+    assert!(nz_logits.iter().all(|v| v.is_finite()));
+    let shift = max_abs_diff(&base_logits, nz_logits);
+    assert!(shift > 1e-3, "expected nonzero LoRA to shift logits, got max_abs_diff={shift}");
+
+    // 4. Clearing LoRA resets cache and restores exact baseline even via prefix-cached prefill.
+    engine.clear_lora();
+    assert_eq!(engine.kv_len(), 0);
+    let (restored, reused_after_clear) = engine
+        .prefill_with_prefix_cache(&prompt, 16, SamplingMode::Logits)
+        .unwrap();
+    assert_eq!(reused_after_clear, 0);
+    assert_eq!(restored.logits.unwrap(), base_logits);
+}

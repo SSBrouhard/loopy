@@ -34,6 +34,14 @@ pub struct RunArgs {
     #[arg(long)]
     pub assistant: Option<PathBuf>,
 
+    /// Path to a GGUF LoRA adapter (supported on Gemma 4 and Qwen4 on Metal).
+    #[arg(long)]
+    pub lora: Option<PathBuf>,
+
+    /// Multiplier applied on top of the adapter's alpha/rank scaling (requires --lora).
+    #[arg(long, default_value_t = 1.0, requires = "lora", allow_negative_numbers = true)]
+    pub lora_scale: f32,
+
     /// Run one prompt. Reads stdin when no prompt or chat mode is specified.
     #[arg(short = 'p', long, conflicts_with = "prompt_file")]
     pub prompt: Option<String>,
@@ -305,6 +313,18 @@ fn execute_qwen4(args: RunArgs, model: &Path, raw_prompt: Option<String>) -> any
         args.ctx_size,
         &args.runtime_opts,
     )?;
+    if let Some(ref lora_path) = args.lora {
+        #[cfg(target_os = "macos")]
+        {
+            let adapter = loopy_gguf::LoraAdapter::open(lora_path, args.lora_scale)?;
+            rt.engine.set_lora(&adapter)?;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = lora_path;
+            anyhow::bail!("--lora is currently supported only on Apple Silicon Metal");
+        }
+    }
     let (spec_mode, draft_len) = resolve_spec_mode_for_arch(
         ModelArch::Qwen4,
         args.spec,
@@ -475,6 +495,10 @@ fn execute_qwen4(args: RunArgs, model: &Path, raw_prompt: Option<String>) -> any
 
 #[cfg(target_os = "macos")]
 fn execute_inkling2(args: RunArgs, model: &Path, raw_prompt: Option<String>) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        args.lora.is_none(),
+        "--lora is not yet supported for Inkling 2"
+    );
     let (spec_mode, draft_len) = resolve_spec_mode_for_arch(
         ModelArch::Inkling2,
         args.spec,
@@ -645,6 +669,10 @@ fn execute_inkling2(args: RunArgs, model: &Path, raw_prompt: Option<String>) -> 
 /// conversation again (no prefix reuse yet).
 #[cfg(not(target_os = "macos"))]
 fn execute_inkling2(args: RunArgs, model: &Path, raw_prompt: Option<String>) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        args.lora.is_none(),
+        "--lora is not yet supported for Inkling 2"
+    );
     // Resolve the spec mode before the load so a bad flag fails in milliseconds.
     let (spec_mode, draft_len) =
         resolve_spec_mode_for_arch(ModelArch::Inkling2, args.spec, args.draft_len, args.assistant.is_some())?;
@@ -822,6 +850,15 @@ fn execute_inkling2(args: RunArgs, model: &Path, raw_prompt: Option<String>) -> 
 }
 
 pub fn execute(mut args: RunArgs) -> anyhow::Result<()> {
+    if args.lora.is_some() {
+        anyhow::ensure!(
+            args.lora_scale.is_finite(),
+            "--lora-scale must be finite, got {}",
+            args.lora_scale
+        );
+        #[cfg(not(target_os = "macos"))]
+        anyhow::bail!("--lora is currently supported only on Apple Silicon Metal");
+    }
     let model = crate::models::resolve_model_arg(args.model.raw())?;
     args.assistant = crate::models::resolve_assistant(args.assistant.as_deref())?;
 
@@ -846,6 +883,18 @@ pub fn execute(mut args: RunArgs) -> anyhow::Result<()> {
         args.ctx_size,
         &args.runtime_opts,
     )?;
+    if let Some(ref lora_path) = args.lora {
+        #[cfg(target_os = "macos")]
+        {
+            let adapter = loopy_gguf::LoraAdapter::open(lora_path, args.lora_scale)?;
+            rt.engine.set_lora(&adapter)?;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = lora_path;
+            anyhow::bail!("--lora is currently supported only on Apple Silicon Metal");
+        }
+    }
 
     let (spec_mode, draft_len) = rt.resolve_spec(args.spec, args.draft_len)?;
 

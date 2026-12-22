@@ -71,4 +71,7 @@ pub enum GgufError {
 
     #[error("safetensors error: {0}")]
     SafetensorsError(String),
+
+    #[error("invalid LoRA adapter: {0}")]
+    InvalidLora(String),
 }

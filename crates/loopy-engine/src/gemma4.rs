@@ -2,13 +2,13 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use loopy_core::{GemmaConfig, GemmaVariant};
+use loopy_gguf::LoraAdapter;
 use loopy_metal::{
-    AttnParams, BatchedAttnParams, BatchedQkNormRopeParams, BufferView, CommandBatch,
-    LoopyKernels, MetalBuffer, MetalDevice, MoePlan, MoePrefillPlan, MoeRoute, PipelineCache,
-    PipelineKey,
-    QkNormRopeParams, QuantType, ResidencySet, ShaderSuite, LM_ARGMAX_ROWS_PER_TG,
-    MOE_MAX_EXPERTS, MOE_MAX_TOP_K, MOE_MAX_VERIFY_TOKENS, MOE_PLAN_MAX_TOKENS,
-    MOE_PREFILL_MAX_PAIRS,
+    encode_lora_apply, AttnParams, BatchedAttnParams, BatchedQkNormRopeParams, BufferView,
+    CommandBatch, LoopyKernels, MetalBuffer, MetalDevice, MetalLoraPair, MoePlan, MoePrefillPlan,
+    MoeRoute, PipelineCache, PipelineKey, QkNormRopeParams, QuantType, ResidencySet, ShaderSuite,
+    LM_ARGMAX_ROWS_PER_TG, MOE_MAX_EXPERTS, MOE_MAX_TOP_K, MOE_MAX_VERIFY_TOKENS,
+    MOE_PLAN_MAX_TOKENS, MOE_PREFILL_MAX_PAIRS,
 };
 
 use crate::error::{EngineError, Result};
@@ -490,6 +490,53 @@ impl ScratchBuffers {
     }
 }
 
+#[derive(Default)]
+struct GemmaLayerLora {
+    attn_q: Option<MetalLoraPair>,
+    attn_k: Option<MetalLoraPair>,
+    attn_v: Option<MetalLoraPair>,
+    attn_output: Option<MetalLoraPair>,
+    ffn_gate: Option<MetalLoraPair>,
+    ffn_up: Option<MetalLoraPair>,
+    ffn_down: Option<MetalLoraPair>,
+}
+
+pub(crate) struct MetalGemmaLora {
+    layers: Vec<GemmaLayerLora>,
+    h: Arc<MetalBuffer>,
+    up_tmp: Option<Arc<MetalBuffer>>,
+    max_tok: usize,
+}
+
+impl MetalGemmaLora {
+    fn layer(&self, il: usize) -> Option<&GemmaLayerLora> {
+        self.layers.get(il)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_inplace(
+        &self,
+        cache: &PipelineCache,
+        cmd: &CommandBatch<'_>,
+        pair: &MetalLoraPair,
+        x: &BufferView,
+        x_stride: usize,
+        y: &BufferView,
+        y_stride: usize,
+        n_tok: usize,
+    ) -> Result<()> {
+        if n_tok > self.max_tok {
+            return Err(EngineError::InvalidConfig(format!(
+                "LoRA batch size {n_tok} exceeds allocated max_tok {}",
+                self.max_tok
+            )));
+        }
+        encode_lora_apply(cache, cmd, pair, x, x_stride, y, y_stride, &self.h.full_view(), n_tok, false)?;
+        cmd.memory_barrier_buffers();
+        Ok(())
+    }
+}
+
 pub struct Gemma4Engine {
     device: MetalDevice,
     cache: Arc<PipelineCache>,
@@ -500,6 +547,7 @@ pub struct Gemma4Engine {
     config: EngineConfig,
     profile: EngineProfile,
     cached_tokens: Vec<u32>,
+    lora: Option<MetalGemmaLora>,
 }
 
 impl Drop for Gemma4Engine {
@@ -573,7 +621,127 @@ impl Gemma4Engine {
             },
             profile,
             cached_tokens: Vec::new(),
+            lora: None,
         })
+    }
+
+    /// Attaches a validated GGUF LoRA adapter to this Gemma 4 Metal engine.
+    ///
+    /// Supports `attn_q`, `attn_k`, `attn_v`, `attn_output`, `ffn_gate`, `ffn_up`, and `ffn_down`
+    /// projections across all transformer layers.
+    pub fn set_lora(&mut self, adapter: &LoraAdapter) -> Result<()> {
+        let gcfg = self.weights.config();
+        adapter.check_arch(&gcfg.arch)?;
+        let d = gcfg.hidden_size;
+        let ff = gcfg.feed_forward_length;
+        let mut layers: Vec<GemmaLayerLora> = (0..gcfg.n_layers)
+            .map(|_| GemmaLayerLora::default())
+            .collect();
+        let mut needs_up_tmp = false;
+
+        for pair in &adapter.pairs {
+            let Some(rest) = pair.target.strip_prefix("blk.") else {
+                return Err(EngineError::Unsupported(format!(
+                    "unsupported Gemma 4 LoRA target '{}'",
+                    pair.target
+                )));
+            };
+            let Some((il_str, suffix)) = rest.split_once('.') else {
+                return Err(EngineError::Unsupported(format!(
+                    "unsupported Gemma 4 LoRA target '{}'",
+                    pair.target
+                )));
+            };
+            let il: usize = il_str.parse().map_err(|_| {
+                EngineError::Unsupported(format!("invalid layer index in LoRA target '{}'", pair.target))
+            })?;
+            if il_str != il.to_string() {
+                return Err(EngineError::Unsupported(format!(
+                    "non-canonical layer index '{il_str}' in LoRA target '{}'",
+                    pair.target
+                )));
+            }
+            if il >= gcfg.n_layers {
+                return Err(EngineError::InvalidConfig(format!(
+                    "LoRA target '{}' layer {il} out of range (model has {} layers)",
+                    pair.target, gcfg.n_layers
+                )));
+            }
+            let lcfg = &gcfg.layers[il];
+            let q_dim = lcfg.n_heads * lcfg.head_dim;
+            let k_dim = lcfg.n_kv_heads * lcfg.head_dim;
+            let v_dim = lcfg.n_kv_heads * lcfg.value_dim;
+            let (expected_in, expected_out) = match suffix {
+                "attn_q.weight" => (d, q_dim),
+                "attn_k.weight" if lcfg.kv_source_layer.is_none() => (d, k_dim),
+                "attn_v.weight" if lcfg.kv_source_layer.is_none() && !lcfg.k_eq_v => (d, v_dim),
+                "attn_output.weight" => (q_dim, d),
+                "ffn_gate.weight" => (d, ff),
+                "ffn_up.weight" => (d, ff),
+                "ffn_down.weight" => (ff, d),
+                _ => {
+                    return Err(EngineError::Unsupported(format!(
+                        "unsupported Gemma 4 LoRA target '{}' on layer {il}",
+                        pair.target
+                    )));
+                }
+            };
+            if pair.in_dim != expected_in || pair.out_dim != expected_out {
+                return Err(EngineError::InvalidConfig(format!(
+                    "LoRA target '{}' shape [{}, {}] != expected [{expected_in}, {expected_out}]",
+                    pair.target, pair.in_dim, pair.out_dim
+                )));
+            }
+            let slot = &mut layers[il];
+            let dst = match suffix {
+                "attn_q.weight" => &mut slot.attn_q,
+                "attn_k.weight" => &mut slot.attn_k,
+                "attn_v.weight" => &mut slot.attn_v,
+                "attn_output.weight" => &mut slot.attn_output,
+                "ffn_gate.weight" => {
+                    needs_up_tmp = true;
+                    &mut slot.ffn_gate
+                }
+                "ffn_up.weight" => {
+                    needs_up_tmp = true;
+                    &mut slot.ffn_up
+                }
+                "ffn_down.weight" => &mut slot.ffn_down,
+                _ => unreachable!(),
+            };
+            if dst.is_some() {
+                return Err(EngineError::InvalidConfig(format!(
+                    "duplicate LoRA target '{}' on layer {il}",
+                    pair.target
+                )));
+            }
+            *dst = Some(MetalLoraPair::from_pair(&self.device, pair)?);
+        }
+        let max_tok = self.config.max_batch_tokens;
+        let h_bytes = max_tok
+            .checked_mul(adapter.max_rank())
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| EngineError::InvalidConfig("LoRA scratch h byte size overflow".into()))?
+            .max(16);
+        let h = self.device.alloc_shared(h_bytes, Some("gemma_lora_h"))?;
+        let up_tmp = if needs_up_tmp {
+            let up_bytes = max_tok
+                .checked_mul(ff)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or_else(|| EngineError::InvalidConfig("LoRA scratch up byte size overflow".into()))?
+                .max(16);
+            Some(self.device.alloc_shared(up_bytes, Some("gemma_lora_up"))?)
+        } else {
+            None
+        };
+        self.reset();
+        self.lora = Some(MetalGemmaLora { layers, h, up_tmp, max_tok });
+        Ok(())
+    }
+
+    pub fn clear_lora(&mut self) {
+        self.reset();
+        self.lora = None;
     }
 
     pub fn device(&self) -> &MetalDevice {
@@ -761,6 +929,7 @@ impl Gemma4Engine {
                 false,
                 Some(&h_final_view),
                 LastLayerRows::All,
+                self.lora.as_ref(),
                 &mut stage_bytes,
                 &mut total_bytes,
             )?;
@@ -885,6 +1054,7 @@ impl Gemma4Engine {
             tokens,
             start_pos,
             sampling_mode,
+            self.lora.as_ref(),
         )
     }
 
@@ -928,6 +1098,7 @@ impl Gemma4Engine {
             start_pos,
             chunk_size,
             sampling_mode,
+            self.lora.as_ref(),
         )
     }
 
@@ -1097,6 +1268,7 @@ pub(crate) fn run_forward_window(
     tokens: &[u32],
     start_pos: usize,
     sampling_mode: SamplingMode,
+    lora: Option<&MetalGemmaLora>,
 ) -> Result<ForwardWindowOutput> {
     let n_tok = tokens.len();
     if n_tok == 0 || n_tok > MOE_MAX_VERIFY_TOKENS {
@@ -1154,6 +1326,7 @@ pub(crate) fn run_forward_window(
             profiling,
             fuse_final,
             LastLayerRows::All,
+            lora,
             &mut stage_bytes,
             &mut total_bytes,
         )?
@@ -1267,6 +1440,7 @@ pub(crate) fn run_prefill(
     start_pos: usize,
     chunk_size: usize,
     sampling_mode: SamplingMode,
+    lora: Option<&MetalGemmaLora>,
 ) -> Result<PrefillOutput> {
     if tokens.is_empty() {
         return Err(EngineError::InvalidArgument("prefill tokens cannot be empty".into()));
@@ -1307,6 +1481,7 @@ pub(crate) fn run_prefill(
                 chunk,
                 cur_pos,
                 sampling_mode,
+                lora,
             )?;
             total_gpu_ms += out.gpu_ms;
             total_wall_ms += out.wall_ms;
@@ -1365,6 +1540,7 @@ pub(crate) fn run_prefill(
                 profiling,
                 None,
                 last_rows,
+                lora,
                 &mut stage_bytes,
                 &mut chunk_bytes,
             )?;
@@ -1480,6 +1656,7 @@ pub(crate) fn encode_embed_and_layers(
     profiling: bool,
     fuse_final_output_norm: Option<&BufferView>,
     last_rows: LastLayerRows,
+    lora: Option<&MetalGemmaLora>,
     stage_bytes: &mut BTreeMap<String, u64>,
     total_bytes: &mut u64,
 ) -> Result<bool> {
@@ -1556,6 +1733,7 @@ pub(crate) fn encode_embed_and_layers(
         let q_view = scratch.q.view(0, n_tok * q_dim * 4);
         let k_view = scratch.k.view(0, n_tok * k_dim * 4);
         let v_view = scratch.v.view(0, n_tok * v_dim * 4);
+        let layer_lora = lora.and_then(|l| l.layer(layer_idx));
 
         if !next_norm_ready {
             kernels.rmsnorm_simple(
@@ -1592,6 +1770,9 @@ pub(crate) fn encode_embed_and_layers(
                 xh,
             )?;
             cmd.memory_barrier_buffers();
+            if let (Some(l), Some(pair)) = (lora, layer_lora.and_then(|ll| ll.attn_q.as_ref())) {
+                l.apply_inplace(&kernels.cache, cmd, pair, &norm_view, d, &q_view, q_dim, n_tok)?;
+            }
             for t in 0..n_tok {
                 let pos_t = match kv_mode {
                     AttentionKvMode::Single { start_pos, .. } => start_pos + t,
@@ -1725,6 +1906,17 @@ pub(crate) fn encode_embed_and_layers(
                 }
             }
             cmd.memory_barrier_buffers();
+            if let (Some(l), Some(ll)) = (lora, layer_lora) {
+                for (pair, y, y_stride) in [
+                    (ll.attn_q.as_ref(), &q_view, q_dim),
+                    (ll.attn_k.as_ref(), &k_view, k_dim),
+                    (ll.attn_v.as_ref(), &v_view, v_dim),
+                ] {
+                    if let Some(p) = pair {
+                        l.apply_inplace(&kernels.cache, cmd, p, &norm_view, d, y, y_stride, n_tok)?;
+                    }
+                }
+            }
 
             let kn_view = lw.attn_k_norm.as_ref().expect("attn_k_norm present");
             match kv_mode {
@@ -2096,6 +2288,9 @@ pub(crate) fn encode_embed_and_layers(
                 xh,
             )?;
             cmd.memory_barrier_buffers();
+            if let (Some(l), Some(pair)) = (lora, layer_lora.and_then(|ll| ll.attn_output.as_ref())) {
+                l.apply_inplace(&kernels.cache, cmd, pair, &attn_res_view, q_dim, &tmp_o_view, d, n_tok)?;
+            }
 
             kernels.post_attn_prep_all(
                 cmd,
@@ -2170,7 +2365,7 @@ pub(crate) fn encode_embed_and_layers(
                             eps,
                         )
                     };
-                    let dense_down = || {
+                    let dense_down = || -> Result<()> {
                         encode_linear(
                             kernels,
                             cmd,
@@ -2181,7 +2376,12 @@ pub(crate) fn encode_embed_and_layers(
                             ff_u32,
                             n_tok_u32,
                             xh,
-                        )
+                        )?;
+                        if let (Some(l), Some(pair)) = (lora, layer_lora.and_then(|ll| ll.ffn_down.as_ref())) {
+                            cmd.memory_barrier_buffers();
+                            l.apply_inplace(&kernels.cache, cmd, pair, &mlp_inter_view, ff, &tmp_mlp_view, d, n_tok)?;
+                        }
+                        Ok(())
                     };
                     if lead {
                         router()?;
@@ -2199,6 +2399,8 @@ pub(crate) fn encode_embed_and_layers(
                         n_tok_u32,
                         xh,
                         None,
+                        lora,
+                        layer_lora,
                     )?;
                     if !lead {
                         router()?;
@@ -2267,6 +2469,8 @@ pub(crate) fn encode_embed_and_layers(
                         n_tok_u32,
                         xh,
                         None,
+                        lora,
+                        layer_lora,
                     )?;
                     if moe.packed_moe.is_some() {
                         kernels.moe_router_and_plan_packed(
@@ -2313,6 +2517,10 @@ pub(crate) fn encode_embed_and_layers(
                         n_tok_u32,
                         xh,
                     )?;
+                    if let (Some(l), Some(pair)) = (lora, layer_lora.and_then(|ll| ll.ffn_down.as_ref())) {
+                        cmd.memory_barrier_buffers();
+                        l.apply_inplace(&kernels.cache, cmd, pair, &mlp_inter_view, ff, &tmp_mlp_view, d, n_tok)?;
+                    }
                 }
 
                 if ink2_moe {
@@ -2423,6 +2631,8 @@ pub(crate) fn encode_embed_and_layers(
                     n_tok_u32,
                     xh,
                     Some(&side_gate_up),
+                    lora,
+                    layer_lora,
                 )?;
                 cmd.memory_barrier_buffers();
                 let side_down = |at: u32| -> Result<()> {
@@ -2447,6 +2657,10 @@ pub(crate) fn encode_embed_and_layers(
                     xh,
                     Some(&side_down),
                 )?;
+                if let (Some(l), Some(pair)) = (lora, layer_lora.and_then(|ll| ll.ffn_down.as_ref())) {
+                    cmd.memory_barrier_buffers();
+                    l.apply_inplace(&kernels.cache, cmd, pair, &mlp_inter_view, ff, &tmp_mlp_view, d, n_tok)?;
+                }
                 if let Some(m) = &ink2 {
                     cmd.memory_barrier_buffers();
                     ink2_sum = Some(m.encode(kernels, cmd, &x_moe_view, w_g_or_gu, early.get())?);
@@ -2534,7 +2748,10 @@ pub(crate) fn encode_embed_and_layers(
         }
 
         // 3. O-projection + post_attention_norm + residual (profiled or dense-layer path)
-        if lw.attn_output.packed_q4.is_some() || lw.attn_output.on_q4q(n_tok_u32) {
+        if lw.attn_output.packed_q4.is_some()
+            || lw.attn_output.on_q4q(n_tok_u32)
+            || layer_lora.is_some_and(|ll| ll.attn_output.is_some())
+        {
             encode_linear(
                 kernels,
                 cmd,
@@ -2547,6 +2764,9 @@ pub(crate) fn encode_embed_and_layers(
                 xh,
             )?;
             cmd.memory_barrier_buffers();
+            if let (Some(l), Some(pair)) = (lora, layer_lora.and_then(|ll| ll.attn_output.as_ref())) {
+                l.apply_inplace(&kernels.cache, cmd, pair, &attn_res_view, q_dim, &tmp_o_view, d, n_tok)?;
+            }
             kernels.rmsnorm_add_res_scale(
                 cmd,
                 &tmp_o_view,
@@ -2611,6 +2831,8 @@ pub(crate) fn encode_embed_and_layers(
             n_tok_u32,
             xh,
             None,
+            lora,
+            layer_lora,
         )?;
         cmd.memory_barrier_buffers();
 
@@ -2619,7 +2841,10 @@ pub(crate) fn encode_embed_and_layers(
 
         if let Some(moe) = &lw.moe {
             let pfn1 = lw.post_ffw_norm_1.as_ref().expect("post_ffw_norm_1 checked");
-            if lw.ffn_down.packed_q4.is_some() || q8_on_mmh(kernels, &lw.ffn_down, ff_u32, n_tok_u32, xh) {
+            if lw.ffn_down.packed_q4.is_some()
+                || q8_on_mmh(kernels, &lw.ffn_down, ff_u32, n_tok_u32, xh)
+                || layer_lora.is_some_and(|ll| ll.ffn_down.is_some())
+            {
                 encode_linear(
                     kernels,
                     cmd,
@@ -2632,6 +2857,9 @@ pub(crate) fn encode_embed_and_layers(
                     xh,
                 )?;
                 cmd.memory_barrier_buffers();
+                if let (Some(l), Some(pair)) = (lora, layer_lora.and_then(|ll| ll.ffn_down.as_ref())) {
+                    l.apply_inplace(&kernels.cache, cmd, pair, &mlp_inter_view, ff, &tmp_mlp_view, d, n_tok)?;
+                }
                 kernels.rmsnorm_simple(
                     cmd,
                     &tmp_mlp_view,
@@ -2975,6 +3203,9 @@ pub(crate) fn encode_embed_and_layers(
                 xh,
             )?;
             cmd.memory_barrier_buffers();
+            if let (Some(l), Some(pair)) = (lora, layer_lora.and_then(|ll| ll.ffn_down.as_ref())) {
+                l.apply_inplace(&kernels.cache, cmd, pair, &mlp_inter_view, ff, &tmp_mlp_view, d, n_tok)?;
+            }
             kernels.rmsnorm_add_res_scale(
                 cmd,
                 &tmp_mlp_view,
@@ -3493,7 +3724,35 @@ fn encode_dense_mlp_gate_up(
     n_tok_u32: u32,
     xh: Option<&BufferView>,
     side: Option<Side<'_>>,
+    lora: Option<&MetalGemmaLora>,
+    layer_lora: Option<&GemmaLayerLora>,
 ) -> Result<bool> {
+    let lora_gate = layer_lora.and_then(|ll| ll.ffn_gate.as_ref());
+    let lora_up = layer_lora.and_then(|ll| ll.ffn_up.as_ref());
+    if lora_gate.is_some() || lora_up.is_some() {
+        let l = lora.ok_or_else(|| {
+            EngineError::InvalidConfig("MLP LoRA requested without MetalGemmaLora".into())
+        })?;
+        let up_buf = l.up_tmp.as_ref().ok_or_else(|| {
+            EngineError::InvalidConfig("MLP LoRA requires up_tmp scratch buffer".into())
+        })?;
+        let n_tok = n_tok_u32 as usize;
+        let d = d_u32 as usize;
+        let ff = ff_u32 as usize;
+        let up_view = up_buf.view(0, n_tok * ff * 4);
+        encode_linear(kernels, cmd, gate, x_norm, inter_out, ff_u32, d_u32, n_tok_u32, xh)?;
+        cmd.memory_barrier_buffers();
+        if let Some(p) = lora_gate {
+            l.apply_inplace(&kernels.cache, cmd, p, x_norm, d, inter_out, ff, n_tok)?;
+        }
+        encode_linear(kernels, cmd, up, x_norm, &up_view, ff_u32, d_u32, n_tok_u32, xh)?;
+        cmd.memory_barrier_buffers();
+        if let Some(p) = lora_up {
+            l.apply_inplace(&kernels.cache, cmd, p, x_norm, d, &up_view, ff, n_tok)?;
+        }
+        kernels.q4q().gelu_mul(cmd, inter_out, &up_view, inter_out, n_tok_u32 * ff_u32)?;
+        return Ok(true);
+    }
     if gate.on_q4q(n_tok_u32) || up.on_q4q(n_tok_u32) {
         let up_tmp = up_tmp.ok_or_else(|| {
             EngineError::InvalidConfig("dense MLP on the Qwen4 quant kernels needs the mlp_up scratch".into())

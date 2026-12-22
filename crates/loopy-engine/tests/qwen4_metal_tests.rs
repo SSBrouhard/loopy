@@ -187,6 +187,8 @@ fn spec_block_timing() {
         ms.sort_by(|a, b| a.0.total_cmp(&b.0));
         println!("window n={n:2}: wall {:.2} ms, gpu {:.2} ms (median of 6)", ms[3].0, ms[3].1);
     }
+    let pf = e.prefill_with_mtp(&toks, SamplingMode::Greedy, true).unwrap();
+    cur = pf.next_token_id;
     for k in [1usize, 2, 3, 4] {
         let mut v = Vec::new();
         for _ in 0..6 {
@@ -417,6 +419,8 @@ fn decode_bench() {
         ms.sort_by(|a, b| a.0.total_cmp(&b.0));
         println!("DBWIN n={n}: wall {:.2} ms, gpu {:.2} ms (median of 9)", ms[4].0, ms[4].1);
     }
+    let pf = e.prefill_with_mtp(&toks, SamplingMode::Greedy, true).unwrap();
+    cur = pf.next_token_id;
     let mut v = Vec::new();
     e.reset_profile();
     for _ in 0..9 {
@@ -563,6 +567,8 @@ fn barrier_sweep() {
         cur = out.token_ids[0];
         print_counts(&format!("n={n}"), e.debug_stage_counts(false));
     }
+    let pf = e.prefill_with_mtp(&toks, SamplingMode::Greedy, true).unwrap();
+    cur = pf.next_token_id;
     e.debug_stage_counts(true);
     e.draft_mtp_greedy(cur, 1).unwrap();
     print_counts("draft", e.debug_stage_counts(false));
@@ -574,7 +580,7 @@ fn barrier_sweep() {
             let pf = e.prefill_with_mtp(&toks, SamplingMode::Greedy, true).unwrap();
             let mut cur = pf.next_token_id;
             let (skip, nb) = parse(c);
-            e.debug_set_timing_knobs(skip, nb);
+            e.debug_set_timing_knobs(skip.clone(), nb.clone());
             set_knobs(&mut e, c);
             for (slot, n) in [(0usize, 1usize), (1, 2)] {
                 for r in 0..reps + 1 {
@@ -585,6 +591,11 @@ fn barrier_sweep() {
                     }
                 }
             }
+            e.debug_set_timing_knobs(Vec::new(), Vec::new());
+            let pf = e.prefill_with_mtp(&toks, SamplingMode::Greedy, true).unwrap();
+            let cur = pf.next_token_id;
+            e.debug_set_timing_knobs(skip, nb);
+            set_knobs(&mut e, c);
             for r in 0..reps + 1 {
                 let t = std::time::Instant::now();
                 e.draft_mtp_greedy(cur, 1).unwrap();

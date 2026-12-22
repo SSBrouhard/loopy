@@ -2,6 +2,7 @@ pub mod chat_template;
 pub mod error;
 pub mod gguf;
 pub mod iq_grids;
+pub mod lora;
 pub mod pack;
 pub mod quant;
 pub mod safetensors;
@@ -15,6 +16,7 @@ pub use chat_template::{
 };
 pub use error::{GgufError, Result};
 pub use gguf::{GgufArray, GgufFile, GgufValue, TensorInfo, GGUF_DEFAULT_ALIGNMENT};
+pub use lora::{LoraAdapter, LoraPair};
 pub use pack::{
     f32_slice_is_lossless_bf16, inkling2_moe_body_block_bytes, inkling2_moe_down_iq4nl_layout,
     inkling2_moe_down_nvfp4_layout, inkling2_moe_gate_up_layout, pack_inkling2_bf16_mat,
