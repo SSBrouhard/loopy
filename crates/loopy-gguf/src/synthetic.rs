@@ -1112,6 +1112,16 @@ fn synthetic_qwen4_vocab(vocab_size: usize) -> (Vec<String>, Vec<i32>, Vec<Strin
 
 /// Builds a valid in-memory `qwen4exp` GGUF matching `docs/qwen4_35b_a3b_spec.md` §2–§3.
 pub fn build_mini_qwen4_gguf(spec: &MiniQwen4Spec) -> Vec<u8> {
+    build_mini_qwen4_gguf_inner(spec, false)
+}
+
+/// Builds a synthetic `qwen4exp` GGUF compatible with the Metal Qwen4 kernels (uniform `gate`/`up`
+/// expert quant types per layer, `Q4_0` embeddings, and `Q4_K`/`Q6_K`/`Q4_0`/`BF16` weights).
+pub fn build_mini_qwen4_gguf_metal(spec: &MiniQwen4Spec) -> Vec<u8> {
+    build_mini_qwen4_gguf_inner(spec, true)
+}
+
+fn build_mini_qwen4_gguf_inner(spec: &MiniQwen4Spec, metal_compat: bool) -> Vec<u8> {
     let n_trunk = spec.n_trunk_layers;
     let n_nextn = spec.nextn_predict_layers;
     let block_count = n_trunk + n_nextn;
@@ -1255,8 +1265,8 @@ pub fn build_mini_qwen4_gguf(spec: &MiniQwen4Spec) -> Vec<u8> {
 
     let mut rng = DetRng(spec.seed);
 
-    // Global tensors
-    let embd_ty = select_quant_for_ne0(GgmlType::Q8_0, d);
+    // Global tensors (Metal embed shader decodes Q4_0 only).
+    let embd_ty = select_quant_for_ne0(if metal_compat { GgmlType::Q4_0 } else { GgmlType::Q8_0 }, d);
     let tok_embd = rng.vec(d * spec.vocab_size, 0.25);
     b.add_quantized_tensor(
         "token_embd.weight",
@@ -1303,7 +1313,13 @@ pub fn build_mini_qwen4_gguf(spec: &MiniQwen4Spec) -> Vec<u8> {
 
     for (il, &recurrent) in is_recurrent.iter().enumerate() {
         let is_mtp = il >= n_trunk;
-        let dense_pref = if is_mtp { GgmlType::Q4_0 } else { GgmlType::Q8_0 };
+        let dense_pref = if is_mtp {
+            GgmlType::Q4_0
+        } else if metal_compat {
+            GgmlType::Q4_K
+        } else {
+            GgmlType::Q8_0
+        };
         let dense_d = select_quant_for_ne0(dense_pref, d);
         let dense_hc = select_quant_for_ne0(dense_pref, hc_dim);
         let dense_lr = select_quant_for_ne0(dense_pref, hc_lr);
@@ -1311,7 +1327,10 @@ pub fn build_mini_qwen4_gguf(spec: &MiniQwen4Spec) -> Vec<u8> {
 
         // PLE fusion tensors on configured layers (default: blk.1)
         if spec.ple_layers.contains(&(il as u32)) {
-            let ple_k_ty = select_quant_for_ne0(GgmlType::Q8_0, ple_emb_dim);
+            let ple_k_ty = select_quant_for_ne0(
+                if metal_compat { GgmlType::Q4_K } else { GgmlType::Q8_0 },
+                ple_emb_dim,
+            );
             let ple_key = rng.vec(ple_emb_dim * hc_dim, 0.10);
             b.add_quantized_tensor(
                 format!("blk.{il}.ple_key.weight"),
@@ -1511,6 +1530,12 @@ pub fn build_mini_qwen4_gguf(spec: &MiniQwen4Spec) -> Vec<u8> {
 
         let (gate_pref, up_pref, down_pref) = if is_mtp {
             (GgmlType::Q4_0, GgmlType::Q4_0, GgmlType::Q4_0)
+        } else if metal_compat {
+            match il % 4 {
+                0 | 1 => (GgmlType::Q4_K, GgmlType::Q4_K, GgmlType::Q4_K),
+                2 => (GgmlType::Q6_K, GgmlType::Q6_K, GgmlType::Q6_K),
+                _ => (GgmlType::Q4_0, GgmlType::Q4_0, GgmlType::Q4_0),
+            }
         } else {
             match il % 4 {
                 0 => (GgmlType::Q4_K, GgmlType::Q4_K, GgmlType::Q4_K),

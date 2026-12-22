@@ -37,7 +37,7 @@ loopy pull inkling2-mini-dspark
 loopy serve inkling2-mini --assistant inkling2-mini-dspark --spec mtp
 ```
 
-For multiple users, try `loopy serve inkling2-mini --parallel 8`. On Apple Silicon, use `loopy run inkling2-mini --chat`. The Metal server currently supports Gemma only.
+For multiple users, try `loopy serve inkling2-mini --parallel 8`. On Apple Silicon, use `loopy run inkling2-mini --chat`; Inkling 2 serving requires CUDA.
 
 Mini Base is a pretrained model for text completion. The built-in alias downloads Q4_K_M. The [RTX 5090 benchmarks](../BENCHMARKS.md#inkling-2-cuda-update-on-rtx-5090) use a different NVFP4 file. For the separate Mac MLX runner, see [Inkling 2 Mini Base on Apple Silicon](../scripts/inkling2_base_mlx/README.md).
 
@@ -68,7 +68,7 @@ Set `LOOPY_GLIMMER_PREFIX_CACHE=1` to reuse prompt prefixes in chat or on a trus
 
 With `gemma4-26b` already downloaded, run `loopy pull gemma4-26b-mtp` and then `loopy run gemma4-26b --assistant gemma4-26b-mtp --chat`. The server uses a single request slot with the Gemma assistant.
 
-Qwen4 uses its built-in draft head by default. On CUDA, `loopy run` and `loopy bench` also accept a DFlash2 drafter directory or `.safetensors` file through `--assistant`. `loopy serve qwen4-35b` uses the built-in draft head without `--assistant`. The [Mac mini benchmarks](../BENCHMARKS.md) use a smaller IQ2_XS file than the built-in Qwen4 alias.
+Qwen4 uses its built-in draft head by default. On CUDA, `loopy run` and `loopy bench` also accept a DFlash2 drafter directory or `.safetensors` file through `--assistant`. `loopy serve qwen4-35b` uses the built-in draft head without `--assistant`. On Apple Silicon Metal, `loopy serve` supports Qwen4 GGUFs with Metal-compatible quantizations (such as `IQ2_XS` with `Q4_0` embeddings and uniform `gate`/`up` expert quant types, defaulting to `--parallel 1`); the built-in `qwen4-35b` (`Q4_K_M`) alias uses `Q8_0` embeddings and mixed expert quants and requires CUDA. The [Mac mini benchmarks](../BENCHMARKS.md) use a smaller IQ2_XS file than the built-in Qwen4 alias.
 
 ## Terminal and browser
 

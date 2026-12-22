@@ -3396,7 +3396,7 @@ impl MetalQwen4Engine {
         self.gated_steps = 0;
         let mut spec_wall_ms = 0.0f64;
         if cfg.max_tokens > 0 {
-            let first = if greedy { pf.next_token_id } else { sampler.sample(pf.logits.as_deref().unwrap_or(&[])) };
+            let first = if greedy { pf.next_token_id } else { sampler.sample_with_history(pf.logits.as_deref().unwrap_or(&[]), &[]) };
             if let Some(r) = is_stop(first) {
                 stop_reason = r;
             } else {
@@ -3542,7 +3542,7 @@ impl MetalQwen4Engine {
         while stop_reason == StopReason::Length && generated.len() < cfg.max_tokens {
             let cur = *generated.last().unwrap();
             let out = self.forward_window(&[cur], mode)?;
-            let tok = if greedy { out.token_ids[0] } else { sampler.sample(out.logits.as_deref().unwrap_or(&[])) };
+            let tok = if greedy { out.token_ids[0] } else { sampler.sample_with_history(out.logits.as_deref().unwrap_or(&[]), &generated) };
             if let Some(r) = is_stop(tok) {
                 stop_reason = r;
                 break;

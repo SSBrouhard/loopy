@@ -47,7 +47,8 @@ pub use iq_grids::KVALUES_IQ4NL;
 #[cfg(any(test, feature = "test-utils"))]
 pub use synthetic::{
     build_mini_dspark_gguf, build_mini_gemma4_assistant_gguf, build_mini_gemma4_moe_gguf,
-    build_mini_dflash2_gguf, build_mini_glimmer_gguf, build_mini_inkling2_gguf, build_mini_qwen4_gguf, GgufBuilder,
+    build_mini_dflash2_gguf, build_mini_glimmer_gguf, build_mini_inkling2_gguf,
+    build_mini_qwen4_gguf, build_mini_qwen4_gguf_metal, GgufBuilder,
     MiniDFlash2Spec, MiniDSparkSpec, MiniGemma4AssistantSpec, MiniGemma4MoeSpec, MiniGlimmerSpec,
     MiniInkling2Spec, MiniQwen4Spec, MINI_GLIMMER_BOS, MINI_GLIMMER_EOM, MINI_GLIMMER_EOS,
     MINI_GLIMMER_EOT, MINI_GLIMMER_PAD, MINI_GLIMMER_START,

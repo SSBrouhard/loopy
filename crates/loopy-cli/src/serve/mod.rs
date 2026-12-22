@@ -19,12 +19,13 @@ use axum::Router;
 use clap::Args;
 use loopy_core::ModelArch;
 #[cfg(not(target_os = "macos"))]
+use loopy_engine::CudaQwen4Engine as Qwen4ServeEngine;
+#[cfg(not(target_os = "macos"))]
 use loopy_engine::{
     warmup_dspark, BatchInkling2Engine, BatchQwen4Engine, CudaDSparkDrafter, CudaInkling2Engine,
-    CudaQwen4Engine, DSparkCudaOptions, Device, EngineConfig, Inkling2Weights, Qwen4Weights,
-    INKLING2_MAX_BATCH_SEQS,
+    DSparkCudaOptions, EngineConfig, Inkling2Weights, INKLING2_MAX_BATCH_SEQS,
 };
-use loopy_engine::{BatchEngineConfig, BatchGemma4Engine, MAX_BATCH_SEQS};
+use loopy_engine::{BatchEngineConfig, BatchGemma4Engine, Device, Qwen4Weights, MAX_BATCH_SEQS};
 #[cfg(not(target_os = "macos"))]
 use loopy_gguf::GgufFile;
 use loopy_gguf::{ReasoningEffort, Tokenizer};
@@ -32,17 +33,17 @@ use tokio::sync::Mutex;
 
 #[cfg(not(target_os = "macos"))]
 use crate::common::{resolve_inkling2_repack, resolve_spec_mode_for_arch};
-use crate::common::{
-    detect_model_arch, open_weights, LoadedRuntime, RuntimeOpts,
-};
+use crate::common::{detect_model_arch, open_weights, LoadedRuntime, RuntimeOpts};
 use crate::models::{lookup_builtin_spec, resolve_model_arg};
 use crate::SpecArg;
 
-use self::engine_pool::{spawn_gemma_batch_worker, ServeBackend, ServerMetrics};
 #[cfg(not(target_os = "macos"))]
 use self::engine_pool::{spawn_inkling2_hybrid_worker, spawn_qwen4_hybrid_worker};
+#[cfg(target_os = "macos")]
+use self::engine_pool::spawn_qwen4_metal_worker;
+use self::engine_pool::{spawn_gemma_batch_worker, ServeBackend, ServerMetrics};
 
-/// Serve the web UI and API. On macOS, serving requires Gemma.
+/// Serve the web UI and API. On macOS, serving supports Gemma, Qwen4, and Glimmer.
 #[derive(Debug, Args)]
 pub struct ServeArgs {
     #[command(flatten)]
@@ -76,7 +77,7 @@ pub struct ServeArgs {
     #[arg(long)]
     pub fp16_acc: bool,
 
-    /// Maximum concurrent request slots for continuous batching (defaults to 8 without --assistant, 1 with --assistant).
+    /// Maximum concurrent request slots for continuous batching (defaults to 8 for Gemma and CUDA Qwen4, 1 for macOS Qwen4, Glimmer, or with --assistant).
     #[arg(long, alias = "batch")]
     pub parallel: Option<usize>,
 
@@ -534,18 +535,19 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                 }
             }
             ModelArch::Qwen4 => {
+                if args.assistant.is_some() {
+                    anyhow::bail!(
+                        "Qwen4 uses its built-in MTP head automatically; omit --assistant."
+                    );
+                }
+                let default_parallel = if cfg!(target_os = "macos") { 1 } else { 8 };
+                let req_parallel = args.parallel.unwrap_or(default_parallel).clamp(1, MAX_BATCH_SEQS);
+                let device = Device::system_default()?;
+                let weights = Arc::new(Qwen4Weights::load_from_gguf(device, &model_path)?);
+                let tokenizer = Arc::new(Tokenizer::from_gguf(weights.gguf())?);
                 #[cfg(not(target_os = "macos"))]
-                {
-                    if args.assistant.is_some() {
-                        anyhow::bail!(
-                            "Qwen4 uses its built-in MTP head automatically; omit --assistant."
-                        );
-                    }
-                    let req_parallel = args.parallel.unwrap_or(8).clamp(1, MAX_BATCH_SEQS);
-                    let device = Device::system_default()?;
-                    let weights = Arc::new(Qwen4Weights::load_from_gguf(device, &model_path)?);
-                    let tokenizer = Arc::new(Tokenizer::from_gguf(weights.gguf())?);
-                    let single_engine = CudaQwen4Engine::new(
+                let (eff_batch, spec_label, tx) = {
+                    let single_engine = Qwen4ServeEngine::new(
                         Arc::clone(&weights),
                         EngineConfig {
                             fp16_acc: args.fp16_acc,
@@ -590,20 +592,34 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                         args.runtime_opts.clone(),
                         Arc::clone(&metrics),
                     );
-                    (
-                        tokenizer,
-                        ServeBackend::Qwen4Hybrid { tx },
-                        eff_batch,
-                        spec_label,
-                    )
-                }
+                    (eff_batch, spec_label, tx)
+                };
                 #[cfg(target_os = "macos")]
-                {
-                    let _ = &metrics;
-                    anyhow::bail!(
-                        "Qwen4 serving requires CUDA. On macOS, use `loopy run qwen4-35b --chat` or serve Gemma instead."
-                    );
-                }
+                let (eff_batch, spec_label, tx) = {
+                    let (tx, eff_batch, spec_mode, _) = spawn_qwen4_metal_worker(
+                        weights,
+                        args.ctx_size,
+                        req_parallel,
+                        args.fp16_acc,
+                        args.spec,
+                        args.draft_len,
+                        Arc::clone(&tokenizer),
+                        args.runtime_opts.clone(),
+                        Arc::clone(&metrics),
+                    )?;
+                    let spec_label = if eff_batch > 1 {
+                        format!("{}+batch", spec_mode.name())
+                    } else {
+                        spec_mode.name().to_string()
+                    };
+                    (eff_batch, spec_label, tx)
+                };
+                (
+                    tokenizer,
+                    ServeBackend::Qwen4Hybrid { tx },
+                    eff_batch,
+                    spec_label,
+                )
             }
             ModelArch::Glimmer => {
                 let parallel = args.parallel.unwrap_or(1).clamp(1, 64);
@@ -754,8 +770,14 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use loopy_engine::{Device, EngineConfig, Gemma4Engine, ModelWeights, SpecMode};
-    use loopy_gguf::{build_mini_gemma4_moe_gguf, GgufFile, MiniGemma4MoeSpec};
+    #[cfg(target_os = "macos")]
+    use loopy_engine::EngineConfig;
+    use loopy_engine::{Gemma4Engine, ModelWeights, SpecMode};
+    #[cfg(not(target_os = "macos"))]
+    use loopy_gguf::build_mini_qwen4_gguf;
+    #[cfg(target_os = "macos")]
+    use loopy_gguf::build_mini_qwen4_gguf_metal;
+    use loopy_gguf::{build_mini_gemma4_moe_gguf, GgufFile, MiniGemma4MoeSpec, MiniQwen4Spec};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn test_single_state(api_key: Option<&str>) -> AppState {
@@ -1325,6 +1347,407 @@ mod tests {
         let followup = r#"{"model":"gemma-4-mini-batch","messages":[{"role":"user","content":"alpha"},{"role":"assistant","content":"hi"},{"role":"user","content":"again"}],"max_tokens":4,"temperature":0.0,"stream":false}"#;
         let rf = send_http(addr, "POST", "/v1/chat/completions", Some(followup)).await;
         assert!(rf.contains("200 OK") && rf.contains("chat.completion"), "{rf}");
+
+        server.abort();
+    }
+
+    #[cfg(target_os = "macos")]
+    fn mini_qwen4_metal_spec() -> MiniQwen4Spec {
+        MiniQwen4Spec {
+            hidden_size: 256,
+            hc_low_rank: 256,
+            n_heads: 8,
+            n_kv_heads: 1,
+            head_dim: 256,
+            rope_dim: 64,
+            ssm_state_size: 128,
+            ssm_group_count: 1,
+            ssm_time_step_rank: 2,
+            n_experts: 256,
+            n_experts_used: 8,
+            expert_ff: 256,
+            shared_expert_ff: 256,
+            indexer_n_heads: 2,
+            indexer_head_dim: 128,
+            ple_layers: vec![],
+            ple_head_dim: 64,
+            ..MiniQwen4Spec::default()
+        }
+    }
+
+    fn test_qwen4_state(max_batch: usize, ctx_size: usize) -> AppState {
+        #[cfg(target_os = "macos")]
+        let bytes = build_mini_qwen4_gguf_metal(&mini_qwen4_metal_spec());
+        #[cfg(not(target_os = "macos"))]
+        let bytes = build_mini_qwen4_gguf(&MiniQwen4Spec::default());
+        let gguf = Arc::new(GgufFile::from_bytes(bytes).unwrap());
+        let tokenizer = Arc::new(Tokenizer::from_gguf(&gguf).unwrap());
+        let device = Device::system_default().unwrap();
+        let weights = Arc::new(Qwen4Weights::load_from_gguf_file(device, gguf).unwrap());
+        let metrics = Arc::new(ServerMetrics::new());
+        #[cfg(target_os = "macos")]
+        let (tx, eff_batch, spec_mode) = {
+            let (tx, eff_batch, spec_mode, _) = spawn_qwen4_metal_worker(
+                weights,
+                ctx_size,
+                max_batch,
+                false,
+                SpecArg::Auto,
+                None,
+                Arc::clone(&tokenizer),
+                RuntimeOpts::default(),
+                Arc::clone(&metrics),
+            )
+            .unwrap();
+            (tx, eff_batch, spec_mode)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let (tx, eff_batch, spec_mode) = {
+            let single_engine = Qwen4ServeEngine::new(
+                Arc::clone(&weights),
+                EngineConfig {
+                    initial_full_kv_capacity: ctx_size,
+                    ..EngineConfig::default()
+                },
+            )
+            .unwrap();
+            let (spec_mode, draft_len) = resolve_spec_mode_for_arch(
+                ModelArch::Qwen4,
+                SpecArg::Auto,
+                None,
+                single_engine.has_mtp(),
+            )
+            .unwrap();
+            let batch_engine = if max_batch > 1 {
+                Some(
+                    BatchQwen4Engine::from_weights(
+                        Arc::clone(&weights),
+                        BatchEngineConfig {
+                            max_batch,
+                            initial_full_kv_capacity: ctx_size,
+                            ..BatchEngineConfig::default()
+                        },
+                    )
+                    .unwrap(),
+                )
+            } else {
+                None
+            };
+            let eff_batch = batch_engine.as_ref().map(|b| b.max_batch()).unwrap_or(1);
+            let tx = spawn_qwen4_hybrid_worker(
+                single_engine,
+                batch_engine,
+                Arc::clone(&tokenizer),
+                spec_mode,
+                draft_len,
+                RuntimeOpts::default(),
+                Arc::clone(&metrics),
+            );
+            (tx, eff_batch, spec_mode)
+        };
+        let spec_label = if eff_batch > 1 {
+            format!("{}+batch", spec_mode.name())
+        } else {
+            spec_mode.name().to_string()
+        };
+        AppState {
+            model_id: "qwen4-mini".to_string(),
+            model_aliases: vec![],
+            assistant_id: None,
+            arch: ModelArch::Qwen4,
+            spec_name: spec_label,
+            max_batch: eff_batch,
+            default_max_tokens: 8,
+            ctx_size,
+            max_queue: 16,
+            timeout_secs: 30,
+            default_reasoning_effort: ReasoningEffort::Off,
+            api_key: None,
+            cors_origin: None,
+            max_token_bytes: protocol::max_token_bytes(&tokenizer),
+            no_ui: false,
+            created_unix: 1_700_000_000,
+            req_counter: Arc::new(AtomicU64::new(1)),
+            metrics,
+            tokenizer,
+            backend: ServeBackend::Qwen4Hybrid { tx },
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn qwen4_metal_fixture_produces_finite_logits() {
+        use loopy_engine::{MetalQwen4Engine, SamplingMode};
+        let bytes = build_mini_qwen4_gguf_metal(&mini_qwen4_metal_spec());
+        let gguf = Arc::new(GgufFile::from_bytes(bytes).unwrap());
+        let device = Device::system_default().unwrap();
+        let weights = Arc::new(Qwen4Weights::load_from_gguf_file(device, gguf).unwrap());
+        let mut engine = MetalQwen4Engine::new(
+            weights,
+            EngineConfig {
+                initial_full_kv_capacity: 512,
+                ..EngineConfig::default()
+            },
+        )
+        .unwrap();
+        let pf = engine.prefill(&[1, 2, 3, 4], SamplingMode::Logits).unwrap();
+        let logits = pf.logits.as_ref().expect("logits requested");
+        assert!(logits.iter().all(|v| v.is_finite()), "prefill produced non-finite logits");
+        let mut tok = pf.next_token_id;
+        for step in 0..8 {
+            let out = engine.forward_window(&[tok], SamplingMode::Logits).unwrap();
+            let step_logits = out.logits.as_ref().expect("step logits requested");
+            assert!(
+                step_logits.iter().all(|v| v.is_finite()),
+                "decode step {step} produced non-finite logits"
+            );
+            tok = out.token_ids[0];
+        }
+    }
+
+    #[tokio::test]
+    async fn qwen4_single_serve_handles_openai_anthropic_and_sampling() {
+        let state = test_qwen4_state(1, 512);
+        let metrics = Arc::clone(&state.metrics);
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let health = send_http(addr, "GET", "/health", None).await;
+        assert!(health.contains("200 OK"), "{health}");
+        assert!(health.contains("\"arch\":\"qwen4exp\""), "{health}");
+        assert!(
+            health.contains(&format!("\"backend\":\"{}\"", protocol::backend_name())),
+            "{health}"
+        );
+        assert!(health.contains("\"max_batch\":1"), "{health}");
+        assert!(health.contains("\"greedy_only\":false"), "{health}");
+
+        let oai_resp = send_http(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            Some(r#"{"model":"qwen4-mini","messages":[{"role":"user","content":"hello"}],"max_tokens":4,"temperature":0.0,"stream":false}"#),
+        )
+        .await;
+        assert!(oai_resp.contains("200 OK") && oai_resp.contains("chat.completion"), "{oai_resp}");
+
+        let oai_stream = send_http(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            Some(r#"{"model":"qwen4-mini","messages":[{"role":"user","content":"hello"}],"max_tokens":4,"temperature":0.7,"presence_penalty":0.5,"stream":true,"stream_options":{"include_usage":true}}"#),
+        )
+        .await;
+        assert!(
+            oai_stream.contains("200 OK")
+                && oai_stream.contains("chat.completion.chunk")
+                && oai_stream.contains("[DONE]"),
+            "{oai_stream}"
+        );
+
+        let cmpl_resp = send_http(
+            addr,
+            "POST",
+            "/v1/completions",
+            Some(r#"{"model":"qwen4-mini","prompt":"hello","max_tokens":4,"stream":false}"#),
+        )
+        .await;
+        assert!(cmpl_resp.contains("200 OK") && cmpl_resp.contains("text_completion"), "{cmpl_resp}");
+
+        let ant_resp = send_http(
+            addr,
+            "POST",
+            "/v1/messages",
+            Some(r#"{"model":"qwen4-mini","messages":[{"role":"user","content":"hello"}],"max_tokens":4,"temperature":0.0,"stream":false}"#),
+        )
+        .await;
+        assert!(ant_resp.contains("200 OK") && ant_resp.contains("\"type\":\"message\""), "{ant_resp}");
+
+        let ant_stream = send_http(
+            addr,
+            "POST",
+            "/v1/messages",
+            Some(r#"{"model":"qwen4-mini","messages":[{"role":"user","content":"hello"}],"max_tokens":4,"temperature":0.0,"stream":true}"#),
+        )
+        .await;
+        assert!(
+            ant_stream.contains("200 OK")
+                && ant_stream.contains("event: message_start")
+                && ant_stream.contains("event: message_stop"),
+            "{ant_stream}"
+        );
+
+        let ui = send_http(addr, "GET", "/", None).await;
+        assert!(ui.contains("200 OK") && ui.contains("<title>loopy</title>"), "{ui}");
+
+        assert_eq!(metrics.queued_requests.load(Ordering::Acquire), 0);
+        assert_eq!(metrics.active_requests.load(Ordering::Acquire), 0);
+        assert_eq!(metrics.total_errors.load(Ordering::Relaxed), 0);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn qwen4_hybrid_batch_handles_concurrent_mixed_sampling_and_kv_growth() {
+        let state = test_qwen4_state(4, 512);
+        let metrics = Arc::clone(&state.metrics);
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let health = send_http(addr, "GET", "/health", None).await;
+        assert!(health.contains("\"max_batch\":4"), "{health}");
+        assert!(health.contains("\"greedy_only\":false"), "{health}");
+
+        // Exercise concurrent greedy OpenAI, streaming OpenAI, Anthropic, and non-greedy sampling.
+        let r_greedy_1 = r#"{"model":"qwen4-mini","messages":[{"role":"user","content":"alpha"}],"max_tokens":5,"temperature":0.0,"stream":false}"#;
+        let r_greedy_2 = r#"{"model":"qwen4-mini","messages":[{"role":"user","content":"beta"}],"max_tokens":5,"temperature":0.0,"stream":true}"#;
+        let r_ant = r#"{"model":"qwen4-mini","messages":[{"role":"user","content":"gamma"}],"max_tokens":5,"temperature":0.0,"stream":false}"#;
+        let r_sampled = r#"{"model":"qwen4-mini","messages":[{"role":"user","content":"delta"}],"max_tokens":4,"temperature":0.8,"stream":false}"#;
+
+        let (r1, r2, r3, r4) = tokio::join!(
+            send_http(addr, "POST", "/v1/chat/completions", Some(r_greedy_1)),
+            send_http(addr, "POST", "/v1/chat/completions", Some(r_greedy_2)),
+            send_http(addr, "POST", "/v1/messages", Some(r_ant)),
+            send_http(addr, "POST", "/v1/chat/completions", Some(r_sampled)),
+        );
+        assert!(r1.contains("200 OK") && r1.contains("chat.completion"), "{r1}");
+        assert!(r2.contains("200 OK") && r2.contains("[DONE]"), "{r2}");
+        assert!(r3.contains("200 OK") && r3.contains("\"type\":\"message\""), "{r3}");
+        assert!(r4.contains("200 OK") && r4.contains("chat.completion"), "{r4}");
+
+        // Use prompts exceeding 256 tokens so Metal batch slots must grow beyond initial 256-pos KV
+        // regardless of whether early EOS stops generation.
+        let long_prompt = "a ".repeat(140);
+        let grow_a = serde_json::json!({
+            "model": "qwen4-mini",
+            "prompt": long_prompt,
+            "max_tokens": 2,
+            "temperature": 0.0,
+            "stream": false
+        })
+        .to_string();
+        let grow_b = serde_json::json!({
+            "model": "qwen4-mini",
+            "prompt": format!("b {long_prompt}"),
+            "max_tokens": 2,
+            "temperature": 0.0,
+            "stream": false
+        })
+        .to_string();
+        let (ga, gb) = tokio::join!(
+            send_http(addr, "POST", "/v1/completions", Some(&grow_a)),
+            send_http(addr, "POST", "/v1/completions", Some(&grow_b)),
+        );
+        assert!(ga.contains("200 OK") && ga.contains("text_completion"), "{ga}");
+        assert!(gb.contains("200 OK") && gb.contains("text_completion"), "{gb}");
+
+        assert_eq!(metrics.queued_requests.load(Ordering::Acquire), 0);
+        assert_eq!(metrics.active_requests.load(Ordering::Acquire), 0);
+        assert_eq!(metrics.total_errors.load(Ordering::Relaxed), 0);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn qwen4_queued_cancellation_releases_capacity_immediately() {
+        let mut state = test_qwen4_state(1, 512);
+        state.max_queue = 1;
+        let metrics = Arc::clone(&state.metrics);
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let enqueue = |max_tokens: usize| async move {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let body = serde_json::json!({
+                "model": "qwen4-mini",
+                "prompt": "a ".repeat(20),
+                "max_tokens": max_tokens,
+                "temperature": 0.0,
+                "stream": true
+            })
+            .to_string();
+            let req = format!(
+                "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            stream
+        };
+
+        // Keep the single engine busy while queuing and then disconnecting a second request.
+        let active_stream = enqueue(200).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while metrics.active_requests.load(Ordering::Acquire) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let queued_stream = enqueue(4).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while metrics.queued_requests.load(Ordering::Acquire) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        drop(queued_stream);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while metrics.queued_requests.load(Ordering::Acquire) != 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Replacement must be accepted (not HTTP 429) while the first request is still running.
+        let replacement_task = tokio::spawn(async move {
+            send_http(
+                addr,
+                "POST",
+                "/v1/completions",
+                Some(r#"{"model":"qwen4-mini","prompt":"ok","max_tokens":2,"stream":false}"#),
+            )
+            .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while metrics.queued_requests.load(Ordering::Acquire) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(active_stream);
+        let replacement = replacement_task.await.unwrap();
+        assert!(
+            replacement.contains("200 OK") && replacement.contains("text_completion"),
+            "{replacement}"
+        );
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while metrics.active_requests.load(Ordering::Acquire) != 0
+                || metrics.queued_requests.load(Ordering::Acquire) != 0
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(metrics.total_errors.load(Ordering::Relaxed), 0);
 
         server.abort();
     }

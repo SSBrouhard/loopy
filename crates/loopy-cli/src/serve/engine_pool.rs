@@ -1,31 +1,37 @@
 //! Inference scheduling backends for single-request and batched engines.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
-#[cfg(not(target_os = "macos"))]
-use std::time::Duration;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 
 #[cfg(not(target_os = "macos"))]
-use loopy_core::{greedy_argmax, Sampler, DEFAULT_SHORTLIST_SIZE};
-use loopy_core::SamplingParams;
+use loopy_core::{greedy_argmax, Sampler};
+use loopy_core::{SamplingParams, DEFAULT_SHORTLIST_SIZE};
+#[cfg(target_os = "macos")]
+use loopy_engine::MetalQwen4Engine as Qwen4ServeEngine;
+#[cfg(target_os = "macos")]
+use loopy_engine::{BatchEngineConfig, EngineConfig, Qwen4Weights};
 use loopy_engine::{
-    speculative::generate_until, BatchGemma4Engine, SamplingMode, SpecMode, StopReason,
+    speculative::generate_until, BatchGemma4Engine, BatchQwen4Engine, GenerateConfig,
+    SamplingMode, SpecMode, StopReason,
 };
 #[cfg(not(target_os = "macos"))]
-use loopy_engine::{
-    BatchInkling2Engine, BatchQwen4Engine, CudaDSparkDrafter, CudaInkling2Engine, CudaQwen4Engine,
-    DSparkRunStats, GenerateConfig,
-};
+use loopy_engine::CudaQwen4Engine as Qwen4ServeEngine;
+#[cfg(not(target_os = "macos"))]
+use loopy_engine::{BatchInkling2Engine, CudaDSparkDrafter, CudaInkling2Engine, DSparkRunStats};
 use loopy_gguf::{TokenStreamDecoder, Tokenizer};
 use tokio::sync::mpsc::UnboundedSender;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 #[cfg(not(target_os = "macos"))]
-use crate::common::{inkling2_generate, RuntimeOpts};
-use crate::common::{prepare_prefix_cache_safe, LoadedRuntime};
+use crate::common::inkling2_generate;
+#[cfg(target_os = "macos")]
+use crate::common::resolve_spec_mode_for_arch;
+use crate::common::{prepare_prefix_cache_safe, LoadedRuntime, RuntimeOpts};
 use crate::sys::peak_rss_bytes;
+#[cfg(target_os = "macos")]
+use crate::SpecArg;
 
 use super::parser::StopBuffer;
 
@@ -213,9 +219,8 @@ pub enum ServeBackend {
         tx: mpsc::Sender<InferenceJob>,
     },
     Glimmer { tx: mpsc::Sender<InferenceJob> },
-    #[cfg(not(target_os = "macos"))]
     Qwen4Hybrid {
-        tx: mpsc::Sender<InferenceJob>,
+        tx: Qwen4QueueSender,
     },
     #[cfg(not(target_os = "macos"))]
     Inkling2Hybrid {
@@ -248,6 +253,323 @@ impl ActiveMetricGuard {
 impl Drop for ActiveMetricGuard {
     fn drop(&mut self) {
         self.metrics.active_requests.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+const QUEUE_STATE_QUEUED: u8 = 0;
+const QUEUE_STATE_ACTIVE: u8 = 1;
+const QUEUE_STATE_CANCELED: u8 = 2;
+
+struct QueueReservation {
+    metrics: Arc<ServerMetrics>,
+    state: AtomicU8,
+    settled: Notify,
+}
+
+impl QueueReservation {
+    fn new(metrics: Arc<ServerMetrics>) -> Self {
+        Self {
+            metrics,
+            state: AtomicU8::new(QUEUE_STATE_QUEUED),
+            settled: Notify::new(),
+        }
+    }
+
+    fn is_queued(&self) -> bool {
+        self.state.load(Ordering::Acquire) == QUEUE_STATE_QUEUED
+    }
+
+    fn cancel_if_queued(&self) {
+        if self
+            .state
+            .compare_exchange(
+                QUEUE_STATE_QUEUED,
+                QUEUE_STATE_CANCELED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            self.metrics.queued_requests.fetch_sub(1, Ordering::AcqRel);
+            self.settled.notify_waiters();
+        }
+    }
+
+    fn claim_active(&self) -> Option<ActiveMetricGuard> {
+        if self
+            .state
+            .compare_exchange(
+                QUEUE_STATE_QUEUED,
+                QUEUE_STATE_ACTIVE,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            let guard = ActiveMetricGuard::acquire_from_queue(&self.metrics);
+            self.settled.notify_waiters();
+            Some(guard)
+        } else {
+            self.settled.notify_waiters();
+            None
+        }
+    }
+}
+
+struct QueueTicket {
+    res: Arc<QueueReservation>,
+}
+
+impl QueueTicket {
+    fn new(metrics: Arc<ServerMetrics>) -> Self {
+        Self {
+            res: Arc::new(QueueReservation::new(metrics)),
+        }
+    }
+
+    fn claim_active(&self) -> Option<ActiveMetricGuard> {
+        self.res.claim_active()
+    }
+}
+
+impl Drop for QueueTicket {
+    fn drop(&mut self) {
+        self.res.cancel_if_queued();
+    }
+}
+
+#[cfg(test)]
+struct LiveJobToken(Arc<AtomicUsize>);
+
+#[cfg(test)]
+impl Drop for LiveJobToken {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct QueuedQwen4Job {
+    id: u64,
+    job: InferenceJob,
+    ticket: QueueTicket,
+    #[cfg(test)]
+    _live_token: LiveJobToken,
+}
+
+struct Qwen4QueueInner {
+    pending: VecDeque<QueuedQwen4Job>,
+    next_id: u64,
+    senders: usize,
+    closed: bool,
+}
+
+struct Qwen4Queue {
+    inner: StdMutex<Qwen4QueueInner>,
+    wake: Condvar,
+    #[cfg(test)]
+    live_jobs: Arc<AtomicUsize>,
+}
+
+struct Qwen4WorkerCloseGuard(Arc<Qwen4Queue>);
+
+impl Drop for Qwen4WorkerCloseGuard {
+    fn drop(&mut self) {
+        let drained: Vec<QueuedQwen4Job> = {
+            let mut inner = self.0.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.closed = true;
+            self.0.wake.notify_all();
+            inner.pending.drain(..).collect()
+        };
+        drop(drained);
+    }
+}
+
+impl Qwen4Queue {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: StdMutex::new(Qwen4QueueInner {
+                pending: VecDeque::new(),
+                next_id: 1,
+                senders: 1,
+                closed: false,
+            }),
+            wake: Condvar::new(),
+            #[cfg(test)]
+            live_jobs: Arc::new(AtomicUsize::new(0)),
+        })
+    }
+
+    fn drain_closed(inner: &mut Qwen4QueueInner) -> Vec<QueuedQwen4Job> {
+        let mut dropped = Vec::new();
+        while let Some(pos) = inner.pending.iter().position(|qj| qj.job.tx.is_closed()) {
+            if let Some(qj) = inner.pending.remove(pos) {
+                dropped.push(qj);
+            }
+        }
+        dropped
+    }
+
+    fn push(&self, job: InferenceJob, ticket: QueueTicket) -> Result<u64, ()> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.closed {
+            return Err(());
+        }
+        let id = inner.next_id;
+        inner.next_id = inner.next_id.wrapping_add(1);
+        #[cfg(test)]
+        self.live_jobs.fetch_add(1, Ordering::AcqRel);
+        inner.pending.push_back(QueuedQwen4Job {
+            id,
+            job,
+            ticket,
+            #[cfg(test)]
+            _live_token: LiveJobToken(Arc::clone(&self.live_jobs)),
+        });
+        self.wake.notify_one();
+        Ok(id)
+    }
+
+    fn cancel(&self, id: u64, res: &QueueReservation) {
+        let removed = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner
+                .pending
+                .iter()
+                .position(|qj| qj.id == id)
+                .and_then(|idx| inner.pending.remove(idx))
+        };
+        if let Some(qj) = removed {
+            drop(qj);
+        } else {
+            res.cancel_if_queued();
+        }
+    }
+
+    /// Waits for at least one live queued job. When `coalesce_for_batch` is true, waits up to
+    /// 2 ms for a second live arrival so concurrent requests coalesce into a batched step.
+    /// Returns `None` once all senders are dropped and no live jobs remain.
+    fn next_batch_decision(&self, coalesce_for_batch: bool) -> Option<bool> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let dropped = Self::drain_closed(&mut inner);
+            if !dropped.is_empty() {
+                drop(inner);
+                drop(dropped);
+                inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+            if inner.pending.is_empty() {
+                if inner.closed {
+                    return None;
+                }
+                inner = self.wake.wait(inner).unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+
+            if coalesce_for_batch && inner.pending.len() < 2 && !inner.closed {
+                let deadline = Instant::now() + Duration::from_millis(2);
+                let mut saw_closed = false;
+                loop {
+                    let dropped = Self::drain_closed(&mut inner);
+                    if !dropped.is_empty() {
+                        drop(inner);
+                        drop(dropped);
+                        inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        saw_closed = true;
+                        break;
+                    }
+                    if inner.pending.len() >= 2 || inner.closed {
+                        break;
+                    }
+                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let (next_inner, timeout) = self
+                        .wake
+                        .wait_timeout(inner, rem)
+                        .unwrap_or_else(|e| e.into_inner());
+                    inner = next_inner;
+                    if timeout.timed_out() {
+                        break;
+                    }
+                }
+                if saw_closed {
+                    continue;
+                }
+                let dropped = Self::drain_closed(&mut inner);
+                if !dropped.is_empty() {
+                    drop(inner);
+                    drop(dropped);
+                    inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+            }
+
+            if !inner.pending.is_empty() {
+                let use_batch = coalesce_for_batch
+                    && inner.pending.len() >= 2
+                    && (cfg!(not(target_os = "macos"))
+                        || inner
+                            .pending
+                            .iter()
+                            .take(2)
+                            .all(|qj| qj.job.sampling.is_greedy()));
+                return Some(use_batch);
+            }
+            if inner.closed {
+                return None;
+            }
+        }
+    }
+
+    /// Pops the next live job. When `greedy_only_front` is true, returns `None` without popping
+    /// if the head live job is non-greedy so active batch slots can drain and return control.
+    fn pop_next_live(&self, greedy_only_front: bool) -> Option<QueuedQwen4Job> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let dropped = Self::drain_closed(&mut inner);
+        let popped = if greedy_only_front
+            && inner
+                .pending
+                .front()
+                .is_some_and(|qj| !qj.job.sampling.is_greedy())
+        {
+            None
+        } else {
+            inner.pending.pop_front()
+        };
+        drop(inner);
+        drop(dropped);
+        popped
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).pending.len()
+    }
+}
+
+pub struct Qwen4QueueSender(Arc<Qwen4Queue>);
+
+impl Clone for Qwen4QueueSender {
+    fn clone(&self) -> Self {
+        let mut inner = self.0.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.senders += 1;
+        drop(inner);
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl Drop for Qwen4QueueSender {
+    fn drop(&mut self) {
+        let mut inner = self.0.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.senders -= 1;
+        if inner.senders == 0 {
+            inner.closed = true;
+            self.0.wake.notify_all();
+        }
     }
 }
 
@@ -292,12 +614,29 @@ pub fn dispatch_job(
             }
             Ok(())
         }
-        #[cfg(not(target_os = "macos"))]
         ServeBackend::Qwen4Hybrid { tx } => {
-            if tx.send(job).is_err() {
-                metrics.queued_requests.fetch_sub(1, Ordering::AcqRel);
+            let ticket = QueueTicket::new(Arc::clone(metrics));
+            let res_watch = Arc::clone(&ticket.res);
+            let tx_watch = job.tx.clone();
+            let queue = Arc::clone(&tx.0);
+            let Ok(id) = queue.push(job, ticket) else {
                 metrics.total_errors.fetch_add(1, Ordering::Relaxed);
                 return Err(DispatchError::Unavailable("qwen4 inference worker unavailable"));
+            };
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let notified = res_watch.settled.notified();
+                    tokio::pin!(notified);
+                    if !res_watch.is_queued() {
+                        return;
+                    }
+                    tokio::select! {
+                        _ = tx_watch.closed() => {
+                            queue.cancel(id, &res_watch);
+                        }
+                        _ = notified => {}
+                    }
+                });
             }
             Ok(())
         }
@@ -770,13 +1109,15 @@ fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
 // Qwen4 hybrid scheduler: MTP single-stream (con=1) + Continuous Batch (con>=2)
 // ---------------------------------------------------------------------------
 
-#[cfg(not(target_os = "macos"))]
 struct ActiveQwen4Slot<'a> {
     tx: UnboundedSender<StreamEvent>,
     prompt_tokens: usize,
     max_tokens: usize,
+    #[cfg(not(target_os = "macos"))]
     sampling: SamplingParams,
+    #[cfg(not(target_os = "macos"))]
     sampler: Sampler,
+    #[cfg(not(target_os = "macos"))]
     generated_tokens: Vec<u32>,
     next_tok: u32,
     emitted: usize,
@@ -790,68 +1131,154 @@ struct ActiveQwen4Slot<'a> {
 #[cfg(not(target_os = "macos"))]
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_qwen4_hybrid_worker(
-    mut single_engine: CudaQwen4Engine,
-    mut batch_engine: Option<BatchQwen4Engine>,
+    single_engine: Qwen4ServeEngine,
+    batch_engine: Option<BatchQwen4Engine>,
     tokenizer: Arc<Tokenizer>,
     spec_mode: SpecMode,
     draft_len: usize,
     runtime_opts: RuntimeOpts,
     metrics: Arc<ServerMetrics>,
-) -> mpsc::Sender<InferenceJob> {
-    let (tx, rx) = mpsc::channel::<InferenceJob>();
+) -> Qwen4QueueSender {
+    let queue = Qwen4Queue::new();
+    let worker_queue = Arc::clone(&queue);
     std::thread::spawn(move || {
-        let mut pending: VecDeque<InferenceJob> = VecDeque::new();
-        let eog_ids = tokenizer.eog_token_ids().to_vec();
-
-        loop {
-            if pending.is_empty() {
-                match rx.recv() {
-                    Ok(first) => pending.push_back(first),
-                    Err(_) => break,
-                }
-                // Brief coalesce window when continuous batching is available so simultaneous
-                // arrivals coalesce into one batched step rather than serializing on MTP.
-                if batch_engine.is_some() {
-                    if let Ok(second) = rx.recv_timeout(Duration::from_millis(2)) {
-                        pending.push_back(second);
-                    }
-                    while let Ok(more) = rx.try_recv() {
-                        pending.push_back(more);
-                    }
-                }
-            }
-
-            let use_batch = batch_engine.is_some() && pending.len() >= 2;
-            if use_batch {
-                if let Some(ref mut b_eng) = batch_engine {
-                    run_qwen4_batch_drain(b_eng, &mut pending, &rx, &tokenizer, &eog_ids, &metrics);
-                }
-            } else if let Some(job) = pending.pop_front() {
-                let guard = ActiveMetricGuard::acquire_from_queue(&metrics);
-                run_qwen4_single_job(
-                    &mut single_engine,
-                    &tokenizer,
-                    &eog_ids,
-                    spec_mode,
-                    draft_len,
-                    &runtime_opts,
-                    &metrics,
-                    job,
-                );
-                drop(guard);
-                while let Ok(more) = rx.try_recv() {
-                    pending.push_back(more);
-                }
-            }
-        }
+        run_qwen4_hybrid_loop(
+            single_engine,
+            batch_engine,
+            worker_queue,
+            tokenizer,
+            spec_mode,
+            draft_len,
+            runtime_opts,
+            metrics,
+        );
     });
-    tx
+    Qwen4QueueSender(queue)
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Constructs `MetalQwen4Engine` (and optional `BatchQwen4Engine`) directly on the worker
+/// thread so unretained Metal command buffers never cross thread boundaries.
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_qwen4_metal_worker(
+    weights: Arc<Qwen4Weights>,
+    ctx_size: usize,
+    req_parallel: usize,
+    fp16_acc: bool,
+    spec: SpecArg,
+    draft_len: Option<usize>,
+    tokenizer: Arc<Tokenizer>,
+    runtime_opts: RuntimeOpts,
+    metrics: Arc<ServerMetrics>,
+) -> anyhow::Result<(Qwen4QueueSender, usize, SpecMode, usize)> {
+    let queue = Qwen4Queue::new();
+    let worker_queue = Arc::clone(&queue);
+    let (init_tx, init_rx) =
+        mpsc::sync_channel::<anyhow::Result<(usize, SpecMode, usize)>>(1);
+    std::thread::spawn(move || {
+        let init = (|| -> anyhow::Result<_> {
+            let single_engine = Qwen4ServeEngine::new(
+                Arc::clone(&weights),
+                EngineConfig {
+                    fp16_acc,
+                    profile: false,
+                    initial_full_kv_capacity: ctx_size,
+                    ..EngineConfig::default()
+                },
+            )?;
+            let (spec_mode, eff_draft_len) = resolve_spec_mode_for_arch(
+                loopy_core::ModelArch::Qwen4,
+                spec,
+                draft_len,
+                single_engine.has_mtp(),
+            )?;
+            let batch_engine = if req_parallel > 1 {
+                Some(BatchQwen4Engine::from_weights(
+                    Arc::clone(&weights),
+                    BatchEngineConfig {
+                        max_batch: req_parallel,
+                        initial_full_kv_capacity: ctx_size,
+                        fp16_acc,
+                        ..BatchEngineConfig::default()
+                    },
+                )?)
+            } else {
+                None
+            };
+            let eff_batch = batch_engine
+                .as_ref()
+                .map(|b| b.max_batch())
+                .unwrap_or(1);
+            Ok((single_engine, batch_engine, eff_batch, spec_mode, eff_draft_len))
+        })();
+        let (single_engine, batch_engine, spec_mode, eff_draft_len) = match init {
+            Ok((single_engine, batch_engine, eff_batch, spec_mode, eff_draft_len)) => {
+                let _ = init_tx.send(Ok((eff_batch, spec_mode, eff_draft_len)));
+                (single_engine, batch_engine, spec_mode, eff_draft_len)
+            }
+            Err(err) => {
+                let _ = init_tx.send(Err(err));
+                return;
+            }
+        };
+        run_qwen4_hybrid_loop(
+            single_engine,
+            batch_engine,
+            worker_queue,
+            tokenizer,
+            spec_mode,
+            eff_draft_len,
+            runtime_opts,
+            metrics,
+        );
+    });
+    let (eff_batch, spec_mode, eff_draft_len) = init_rx
+        .recv()
+        .map_err(|_| anyhow::anyhow!("qwen4 worker exited during initialization"))??;
+    Ok((Qwen4QueueSender(queue), eff_batch, spec_mode, eff_draft_len))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_qwen4_hybrid_loop(
+    mut single_engine: Qwen4ServeEngine,
+    mut batch_engine: Option<BatchQwen4Engine>,
+    queue: Arc<Qwen4Queue>,
+    tokenizer: Arc<Tokenizer>,
+    spec_mode: SpecMode,
+    draft_len: usize,
+    runtime_opts: RuntimeOpts,
+    metrics: Arc<ServerMetrics>,
+) {
+    let eog_ids = tokenizer.eog_token_ids().to_vec();
+    let _close_guard = Qwen4WorkerCloseGuard(Arc::clone(&queue));
+
+    while let Some(use_batch) = queue.next_batch_decision(batch_engine.is_some()) {
+        if use_batch {
+            if let Some(ref mut b_eng) = batch_engine {
+                run_qwen4_batch_drain(b_eng, &queue, &tokenizer, &eog_ids, &metrics);
+            }
+        } else if let Some(qj) = queue.pop_next_live(false) {
+            let Some(guard) = qj.ticket.claim_active() else {
+                continue;
+            };
+            run_qwen4_single_job(
+                &mut single_engine,
+                &tokenizer,
+                &eog_ids,
+                spec_mode,
+                draft_len,
+                &runtime_opts,
+                &metrics,
+                qj.job,
+            );
+            drop(guard);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_qwen4_single_job(
-    engine: &mut CudaQwen4Engine,
+    engine: &mut Qwen4ServeEngine,
     tokenizer: &Tokenizer,
     eog_ids: &[u32],
     spec_mode: SpecMode,
@@ -965,11 +1392,9 @@ fn run_qwen4_single_job(
     }
 }
 
-#[cfg(not(target_os = "macos"))]
 fn run_qwen4_batch_drain(
     engine: &mut BatchQwen4Engine,
-    pending: &mut VecDeque<InferenceJob>,
-    rx: &mpsc::Receiver<InferenceJob>,
+    queue: &Arc<Qwen4Queue>,
     tokenizer: &Tokenizer,
     eog_ids: &[u32],
     metrics: &Arc<ServerMetrics>,
@@ -978,19 +1403,19 @@ fn run_qwen4_batch_drain(
     let mut slots: Vec<Option<ActiveQwen4Slot<'_>>> = (0..max_batch).map(|_| None).collect();
 
     loop {
-        while let Ok(job) = rx.try_recv() {
-            pending.push_back(job);
-        }
-
-        // Admit pending jobs into free slots.
+        // Admit pending jobs into free slots. On macOS, BatchQwen4Engine only emits argmax
+        // tokens in step_batch, so leave non-greedy head jobs for single_engine.
         for (slot_idx, slot_opt) in slots.iter_mut().enumerate() {
             if slot_opt.is_some() {
                 continue;
             }
-            let Some(job) = pending.pop_front() else {
+            let Some(qj) = queue.pop_next_live(cfg!(target_os = "macos")) else {
                 break;
             };
-            let guard = ActiveMetricGuard::acquire_from_queue(metrics);
+            let Some(guard) = qj.ticket.claim_active() else {
+                continue;
+            };
+            let job = qj.job;
             if job.tx.is_closed() {
                 continue;
             }
@@ -1009,17 +1434,37 @@ fn run_qwen4_batch_drain(
                 SamplingMode::Logits
             };
 
-            match engine.prefill_slot(slot_idx, &job.prompt_tokens, 1024, s_mode) {
+            #[cfg(not(target_os = "macos"))]
+            let prefill_res = engine.prefill_slot(slot_idx, &job.prompt_tokens, 1024, s_mode);
+            #[cfg(target_os = "macos")]
+            let prefill_res = engine
+                .ensure_slot_capacity(
+                    slot_idx,
+                    job.prompt_tokens
+                        .len()
+                        .saturating_add(job.max_tokens.max(1)),
+                )
+                .and_then(|()| engine.prefill_slot(slot_idx, &job.prompt_tokens, 1024, s_mode));
+
+            match prefill_res {
                 Ok(out) => {
                     let ttft_ms = t_req.elapsed().as_secs_f64() * 1000.0;
-                    let mut sampler = Sampler::new(job.sampling);
-                    let first_tok = if job.sampling.is_greedy() {
-                        out.next_token_id
-                    } else if let Some(ref logits) = out.logits {
-                        sampler.sample_with_history(logits, &[])
-                    } else {
-                        out.next_token_id
+                    #[cfg(not(target_os = "macos"))]
+                    let (mut sampler, first_tok) = {
+                        let mut sampler = Sampler::new(job.sampling);
+                        let tok = if job.sampling.is_greedy() {
+                            out.next_token_id
+                        } else if let Some(ref logits) = out.logits {
+                            sampler.sample_with_history(logits, &[])
+                        } else {
+                            out.next_token_id
+                        };
+                        (sampler, tok)
                     };
+                    #[cfg(target_os = "macos")]
+                    let first_tok = out.next_token_id;
+                    #[cfg(not(target_os = "macos"))]
+                    let _ = &mut sampler;
 
                     if job.max_tokens == 0 || eog_ids.contains(&first_tok) {
                         let reason = if eog_ids.contains(&first_tok) {
@@ -1091,8 +1536,11 @@ fn run_qwen4_batch_drain(
                         tx: job.tx,
                         prompt_tokens: job.prompt_tokens.len(),
                         max_tokens: job.max_tokens,
+                        #[cfg(not(target_os = "macos"))]
                         sampling: job.sampling,
+                        #[cfg(not(target_os = "macos"))]
                         sampler,
+                        #[cfg(not(target_os = "macos"))]
                         generated_tokens: vec![first_tok],
                         next_tok: first_tok,
                         emitted: 1,
@@ -1112,6 +1560,7 @@ fn run_qwen4_batch_drain(
         }
 
         let mut active_pairs = Vec::with_capacity(max_batch);
+        #[cfg(not(target_os = "macos"))]
         let mut all_greedy = true;
         for (slot_idx, slot_opt) in slots.iter_mut().enumerate() {
             if let Some(s) = slot_opt {
@@ -1120,6 +1569,7 @@ fn run_qwen4_batch_drain(
                     let _ = engine.reset_slot(slot_idx);
                     continue;
                 }
+                #[cfg(not(target_os = "macos"))]
                 if !s.sampling.is_greedy() {
                     all_greedy = false;
                 }
@@ -1128,12 +1578,10 @@ fn run_qwen4_batch_drain(
         }
 
         if active_pairs.is_empty() {
-            if pending.is_empty() {
-                break;
-            }
-            continue;
+            break;
         }
 
+        #[cfg(not(target_os = "macos"))]
         let step_tokens: Result<Vec<(usize, u32)>, String> = if all_greedy {
             engine
                 .step_batch(&active_pairs)
@@ -1158,6 +1606,11 @@ fn run_qwen4_batch_drain(
                 })
                 .map_err(|e| e.to_string())
         };
+        #[cfg(target_os = "macos")]
+        let step_tokens: Result<Vec<(usize, u32)>, String> = engine
+            .step_batch(&active_pairs)
+            .map(|o| o.slot_tokens)
+            .map_err(|e| e.to_string());
 
         match step_tokens {
             Ok(pairs) => {
@@ -1212,6 +1665,7 @@ fn run_qwen4_batch_drain(
                     }
 
                     s.emitted += 1;
+                    #[cfg(not(target_os = "macos"))]
                     s.generated_tokens.push(tok);
                     s.next_tok = tok;
                     let piece = s.decoder.push(tok);
@@ -2057,4 +2511,56 @@ pub fn spawn_glimmer_batch_worker(
         }
     });
     tx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn qwen4_canceled_jobs_are_removed_without_unbounded_retention() {
+        let queue = Qwen4Queue::new();
+        let worker_queue = Arc::clone(&queue);
+        let worker = std::thread::spawn(move || {
+            let _close_guard = Qwen4WorkerCloseGuard(Arc::clone(&worker_queue));
+            while let Some(_use_batch) = worker_queue.next_batch_decision(true) {
+                let _ = worker_queue.pop_next_live(false);
+            }
+        });
+
+        let sender = Qwen4QueueSender(Arc::clone(&queue));
+        let backend = ServeBackend::Qwen4Hybrid { tx: sender };
+        let metrics = Arc::new(ServerMetrics::new());
+
+        for _ in 0..512 {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let job = InferenceJob {
+                prompt_tokens: vec![1; 16 * 1024],
+                max_tokens: 1,
+                sampling: SamplingParams::greedy(),
+                stop_sequences: vec![],
+                preserve_special_tags: false,
+                tx,
+            };
+            dispatch_job(&backend, &metrics, job, 1).ok().unwrap();
+            drop(rx);
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while metrics.queued_requests.load(Ordering::Acquire) != 0
+                    || queue.live_jobs.load(Ordering::Acquire) != 0
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+
+        assert_eq!(metrics.queued_requests.load(Ordering::Acquire), 0);
+        assert_eq!(queue.live_jobs.load(Ordering::Acquire), 0);
+        assert_eq!(queue.len(), 0);
+        assert_eq!(metrics.total_errors.load(Ordering::Relaxed), 0);
+
+        drop(backend);
+        worker.join().unwrap();
+    }
 }

@@ -58,7 +58,7 @@ These are minimal request bodies for a default local server. SDKs may require ad
 
 OpenAI routes also accept an unsigned 64-bit `seed`. The server uses a fixed seed by default. `min_p` ranges from 0 to 1. Both `presence_penalty` and `frequency_penalty` range from -2 to 2. All three default to 0. `repetition_penalty` ranges from 0.1 to 10 and defaults to 1.
 
-Check `greedy_only` in `/health` or `/v1/status`. Gemma with multiple slots requires greedy decoding without penalties. To sample, run `loopy serve gemma4-26b --parallel 1`. Qwen4 and Inkling 2 serving require CUDA.
+Check `greedy_only` in `/health` or `/v1/status`. Gemma with multiple slots requires greedy decoding without penalties. To sample, run `loopy serve gemma4-26b --parallel 1`. Qwen4 serving on Metal requires Metal-supported quantizations (such as `IQ2_XS`). Inkling 2 serving requires CUDA.
 
 `--max-tokens` sets the default when the client omits a limit. The server caps output at the remaining context after chat formatting and tokenization. A prompt that leaves no room for output gets HTTP 400. The default `--ctx-size` is 16,384. Inkling 2 can report a lower limit if an engine has less capacity.
 
