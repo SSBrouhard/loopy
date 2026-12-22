@@ -60,6 +60,9 @@ pub enum GgufError {
     #[error("invalid GGUF alignment: {0}")]
     InvalidAlignment(usize),
 
+    #[error("invalid split GGUF: {0}")]
+    InvalidSplit(String),
+
     #[error("quantization buffer size mismatch: {0}")]
     BufferSizeMismatch(String),
 

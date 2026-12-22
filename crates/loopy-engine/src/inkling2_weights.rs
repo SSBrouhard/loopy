@@ -216,6 +216,11 @@ impl Inkling2Weights {
         gguf: Arc<GgufFile>,
         pack: Option<Arc<LoopyPack>>,
     ) -> Result<Self> {
+        if gguf.is_split() {
+            return Err(EngineError::Unsupported(
+                "split GGUF files are not supported by Inkling2 Metal weights".into(),
+            ));
+        }
         let config = Inkling2Config::from_gguf(&gguf)?;
         if gguf.metadata().keys().any(|k| k.starts_with("prism.hadamard.")) {
             return Err(EngineError::Unsupported(

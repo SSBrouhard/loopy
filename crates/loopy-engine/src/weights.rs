@@ -468,6 +468,11 @@ impl ModelWeights {
         gguf: Arc<GgufFile>,
         options: LoadOptions,
     ) -> Result<Self> {
+        if gguf.is_split() {
+            return Err(EngineError::Unsupported(
+                "split GGUF files are not supported by Gemma Metal weights".into(),
+            ));
+        }
         let config = GemmaConfig::from_gguf(&gguf)?;
         if config.is_assistant() {
             return Err(EngineError::InvalidConfig(
@@ -1470,6 +1475,11 @@ impl AssistantWeights {
     }
 
     pub fn from_gguf(device: MetalDevice, gguf: Arc<GgufFile>) -> Result<Self> {
+        if gguf.is_split() {
+            return Err(EngineError::Unsupported(
+                "split GGUF files are not supported by Gemma assistant Metal weights".into(),
+            ));
+        }
         let config = GemmaConfig::from_gguf(&gguf)?;
         if !config.is_assistant() {
             return Err(EngineError::InvalidConfig(

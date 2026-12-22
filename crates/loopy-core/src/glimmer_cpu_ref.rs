@@ -88,6 +88,7 @@ pub fn glimmer_rope_inplace(head: &mut [f32], pos: usize, theta: f32, n_rot: usi
 #[derive(Clone, Debug)]
 struct TensorRef {
     ggml_type: GgmlType,
+    shard_index: usize,
     byte_offset: usize,
     byte_size: usize,
 }
@@ -96,6 +97,7 @@ impl TensorRef {
     fn from_info(info: &TensorInfo) -> Self {
         Self {
             ggml_type: info.ggml_type,
+            shard_index: info.shard_index,
             byte_offset: info.byte_offset as usize,
             byte_size: info.byte_size,
         }
@@ -103,7 +105,7 @@ impl TensorRef {
 
     #[inline]
     fn bytes<'a>(&self, gguf: &'a GgufFile) -> &'a [u8] {
-        &gguf.gguf_data_slice()[self.byte_offset..self.byte_offset + self.byte_size]
+        &gguf.shard_data_slice(self.shard_index)[self.byte_offset..self.byte_offset + self.byte_size]
     }
 }
 

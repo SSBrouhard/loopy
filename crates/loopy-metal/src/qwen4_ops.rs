@@ -1627,7 +1627,8 @@ pub struct Qwen4PleGather {
     gguf: Arc<GgufFile>,
     hasher: PleHasher,
     ty: GgmlType,
-    /// Byte offset of the table inside `gguf_data_slice()`.
+    shard_index: usize,
+    /// Byte offset of the table inside `shard_data_slice(self.shard_index)`.
     table_offset: usize,
     row_bytes: usize,
     n_rows: u64,
@@ -1651,6 +1652,7 @@ impl Qwen4PleGather {
         let row_bytes = ty
             .row_byte_size(hasher.head_dim() as u64)
             .map_err(|e| invalid(format!("PLE: {e}")))?;
+        let shard_index = table.shard_index;
         let table_offset = table.byte_offset as usize;
         let n_rows = table.dims[1];
         let scale = match gguf.tensor("per_layer_token_embd.scale") {
@@ -1664,16 +1666,20 @@ impl Qwen4PleGather {
         };
         // Gathers hit random rows, so readahead around a fault only pulls in pages nobody reads
         // and pushes weight pages out of the page cache.
-        let n_bytes = n_rows as usize * row_bytes;
-        let data = gguf.gguf_data_slice();
-        if table_offset + n_bytes <= data.len() {
-            // Safety: the range is inside the GGUF mapping, which `gguf` keeps alive.
+        let n_bytes = usize::try_from(n_rows)
+            .ok()
+            .and_then(|r| r.checked_mul(row_bytes))
+            .ok_or_else(|| invalid("PLE table byte size overflow".into()))?;
+        let data = gguf.shard_data_slice(shard_index);
+        if table_offset.checked_add(n_bytes).is_some_and(|end| end <= data.len()) {
+            // Safety: the range is inside the GGUF shard mapping, which `gguf` keeps alive.
             unsafe { crate::mmap_advise(data.as_ptr().add(table_offset), n_bytes, crate::MmapAdvice::Random) };
         }
         Ok(Self {
             gguf,
             hasher,
             ty,
+            shard_index,
             table_offset,
             row_bytes,
             n_rows,
@@ -1745,7 +1751,7 @@ impl Qwen4PleGather {
 
     /// Dequantizes the hashed `rows` (`n_heads` per token) into `out` (`output_dim()` per token).
     fn gather_rows(&self, rows: &[u64], out: &mut [f32]) -> Result<(), MetalError> {
-        let data = self.gguf.gguf_data_slice();
+        let data = self.gguf.shard_data_slice(self.shard_index);
         let hd = self.hasher.head_dim();
         let n_heads = self.hasher.n_heads();
         for (tok_rows, tok_out) in rows.chunks(n_heads).zip(out.chunks_mut(self.output_dim())) {

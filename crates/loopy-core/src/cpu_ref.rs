@@ -13,6 +13,7 @@ const MOE_RENORM_EPS: f32 = 6.103_515_6e-5; // 2^-14
 struct TensorRef {
     ggml_type: GgmlType,
     dims: [u64; 4],
+    shard_index: usize,
     byte_offset: usize,
     byte_size: usize,
 }
@@ -22,6 +23,7 @@ impl TensorRef {
         Self {
             ggml_type: info.ggml_type,
             dims: info.dims,
+            shard_index: info.shard_index,
             byte_offset: info.byte_offset as usize,
             byte_size: info.byte_size,
         }
@@ -29,7 +31,7 @@ impl TensorRef {
 
     #[inline]
     fn bytes<'a>(&self, gguf: &'a GgufFile) -> &'a [u8] {
-        &gguf.gguf_data_slice()[self.byte_offset..self.byte_offset + self.byte_size]
+        &gguf.shard_data_slice(self.shard_index)[self.byte_offset..self.byte_offset + self.byte_size]
     }
 
     fn check_2d(&self, name: &str, ne0: usize, ne1: usize) -> Result<()> {

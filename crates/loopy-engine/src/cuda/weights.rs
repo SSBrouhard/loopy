@@ -500,6 +500,11 @@ impl ModelWeights {
         gguf: Arc<GgufFile>,
         options: LoadOptions,
     ) -> Result<Self> {
+        if gguf.is_split() {
+            return Err(EngineError::Unsupported(
+                "split GGUF files are not supported by Gemma CUDA weights".into(),
+            ));
+        }
         let config = GemmaConfig::from_gguf(&gguf)?;
         if config.is_assistant() {
             return Err(EngineError::InvalidConfig(
@@ -1010,6 +1015,11 @@ impl AssistantWeights {
     }
 
     pub fn from_gguf(device: CudaDevice, gguf: Arc<GgufFile>) -> Result<Self> {
+        if gguf.is_split() {
+            return Err(EngineError::Unsupported(
+                "split GGUF files are not supported by Gemma assistant CUDA weights".into(),
+            ));
+        }
         let config = GemmaConfig::from_gguf(&gguf)?;
         if !config.is_assistant() {
             return Err(EngineError::InvalidConfig(

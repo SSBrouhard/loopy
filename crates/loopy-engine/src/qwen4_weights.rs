@@ -131,9 +131,10 @@ pub struct Qwen4MtpWeights {
     pub hc_head: Qwen4HcWeights,
 }
 
-/// GPU chunk of the GGUF mmap.
+/// GPU chunk of a GGUF shard mmap or `.loopy-pack`.
 #[derive(Debug)]
 struct Chunk {
+    shard_index: usize,
     /// Absolute file offset of the chunk start (page aligned).
     start: usize,
     end: usize,
@@ -161,7 +162,74 @@ fn is_cpu_only(name: &str) -> bool {
     name.starts_with("per_layer_token_embd")
 }
 
+fn check_matrix_2d(info: &TensorInfo, cols: usize, rows: usize) -> Result<usize> {
+    let expected_bytes = info
+        .ggml_type
+        .row_byte_size(cols as u64)
+        .map_err(|e| EngineError::TensorError {
+            name: info.name.clone(),
+            reason: format!("{e}"),
+        })?
+        .checked_mul(rows)
+        .ok_or_else(|| EngineError::TensorError {
+            name: info.name.clone(),
+            reason: format!("byte size overflow for shape [{cols}, {rows}]"),
+        })?;
+    if info.dims[0] != cols as u64
+        || info.dims[1] != rows as u64
+        || info.dims[2] != 1
+        || info.dims[3] != 1
+        || info.byte_size < expected_bytes
+    {
+        return Err(EngineError::TensorError {
+            name: info.name.clone(),
+            reason: format!(
+                "expected shape [{cols}, {rows}] (>= {expected_bytes} bytes), got dims {:?} ({} bytes)",
+                info.dims, info.byte_size
+            ),
+        });
+    }
+    Ok(expected_bytes)
+}
+
+fn check_tensor_shape(t: &Qwen4Tensor, name: &str, expected: [usize; 3]) -> Result<()> {
+    let [cols, rows, depth] = expected;
+    let be = t.ty.block_elems();
+    let expected_bytes = if cols.is_multiple_of(be) {
+        (cols / be)
+            .checked_mul(t.ty.block_bytes())
+            .and_then(|rb| rb.checked_mul(rows))
+            .and_then(|n| n.checked_mul(depth))
+            .ok_or_else(|| EngineError::TensorError {
+                name: name.to_string(),
+                reason: format!("byte size overflow for shape [{cols}, {rows}, {depth}]"),
+            })?
+    } else {
+        return Err(EngineError::TensorError {
+            name: name.to_string(),
+            reason: format!("dim0 {cols} is not divisible by {:?} block size {be}", t.ty),
+        });
+    };
+    if t.ne != expected || t.view.len < expected_bytes {
+        return Err(EngineError::TensorError {
+            name: name.to_string(),
+            reason: format!(
+                "expected {expected:?} (>= {expected_bytes} bytes), got {:?} ({} bytes)",
+                t.ne, t.view.len
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn check_tensor_matrix_2d(t: &Qwen4Tensor, name: &str, cols: usize, rows: usize) -> Result<()> {
+    check_tensor_shape(t, name, [cols, rows, 1])
+}
+
 fn resolve_pack(gguf: &GgufFile) -> Option<Arc<LoopyPack>> {
+    if gguf.is_split() {
+        return None;
+    }
     if std::env::var("LOOPY_NO_PACK")
         .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
     {
@@ -233,6 +301,18 @@ impl Qwen4Weights {
 
     pub fn load_from_gguf_file(device: MetalDevice, gguf: Arc<GgufFile>) -> Result<Self> {
         let config = Qwen4Config::from_gguf(&gguf)?;
+        check_matrix_2d(
+            gguf.require_tensor("token_embd.weight")?,
+            config.hidden_size,
+            config.vocab_size,
+        )?;
+        let has_output = match gguf.tensor("output.weight") {
+            Some(info) => {
+                check_matrix_2d(info, config.hidden_size, config.vocab_size)?;
+                true
+            }
+            None => false,
+        };
         let param_stats = config.estimate_params(&gguf);
         let pack = resolve_pack(&gguf);
         let (chunks, gpu_bytes) = if let Some(ref pack) = pack {
@@ -268,26 +348,32 @@ impl Qwen4Weights {
             config: &config,
         };
         let token_embd = l.tensor("token_embd.weight")?;
-        let output = match gguf.tensor("output.weight") {
-            Some(_) => l.tensor("output.weight")?,
-            None => token_embd.clone(),
+        check_tensor_matrix_2d(&token_embd, "token_embd.weight", config.hidden_size, config.vocab_size)?;
+        let output = if has_output {
+            let out = l.tensor("output.weight")?;
+            check_tensor_matrix_2d(&out, "output.weight", config.hidden_size, config.vocab_size)?;
+            out
+        } else {
+            token_embd.clone()
         };
-        let output_hc = l.hc("output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight")?;
+        let output_hc = l.hc("output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight", 0)?;
         let mut layers = Vec::with_capacity(config.n_trunk_layers);
         for il in 0..config.n_trunk_layers {
             layers.push(l.layer(il)?);
         }
         let mtp = if config.has_mtp() {
             let m = config.n_trunk_layers;
+            let d = config.hidden_size;
             Some(Qwen4MtpWeights {
-                enorm: l.f32_view(&format!("blk.{m}.nextn.enorm.weight"))?,
-                hnorm: l.f32_view(&format!("blk.{m}.nextn.hnorm.weight"))?,
-                eh_proj: l.tensor(&format!("blk.{m}.nextn.eh_proj.weight"))?,
+                enorm: l.f32_1d(&format!("blk.{m}.nextn.enorm.weight"), d)?,
+                hnorm: l.f32_1d(&format!("blk.{m}.nextn.hnorm.weight"), config.hc_dim())?,
+                eh_proj: l.tensor_2d(&format!("blk.{m}.nextn.eh_proj.weight"), 2 * d, d)?,
                 layer: l.layer(m)?,
                 hc_head: l.hc(
                     &format!("blk.{m}.nextn.hc_head_norm.weight"),
                     &format!("blk.{m}.nextn.hc_head_down.weight"),
                     &format!("blk.{m}.nextn.hc_head_up.weight"),
+                    0,
                 )?,
             })
         } else {
@@ -319,6 +405,7 @@ impl Qwen4Weights {
         device: &MetalDevice,
         raw: &[u8],
         owner: Arc<dyn Any + Send + Sync>,
+        shard_index: usize,
         mut spans: Vec<(usize, usize)>,
         label_prefix: &str,
     ) -> Result<(Vec<Chunk>, usize)> {
@@ -328,11 +415,19 @@ impl Qwen4Weights {
         let mut ranges: Vec<(usize, usize)> = Vec::new();
         let mut gpu_bytes = 0usize;
         for (s, e) in spans {
-            gpu_bytes += e - s;
+            if s > e || e > raw.len() {
+                return Err(EngineError::InvalidConfig(format!(
+                    "{label_prefix}: span {s}..{e} is out of bounds for backing length {}",
+                    raw.len()
+                )));
+            }
+            gpu_bytes = gpu_bytes
+                .checked_add(e - s)
+                .ok_or_else(|| EngineError::InvalidConfig(format!("{label_prefix}: weight byte count overflow")))?;
             match ranges.last_mut() {
                 Some((cs, ce))
-                    if s <= *ce + CHUNK_GAP_SPLIT
-                        && align_up(e, page) - align_down(*cs, page) <= max_len =>
+                    if s <= ce.saturating_add(CHUNK_GAP_SPLIT)
+                        && align_up(e, page).saturating_sub(align_down(*cs, page)) <= max_len =>
                 {
                     *ce = (*ce).max(e);
                 }
@@ -343,6 +438,11 @@ impl Qwen4Weights {
         for (i, (s, e)) in ranges.into_iter().enumerate() {
             let start = align_down(s, page);
             let end = align_up(e, page).min(align_up(raw.len(), page));
+            if start >= end || end - start > max_len {
+                return Err(EngineError::InvalidConfig(format!(
+                    "{label_prefix}: chunk {start:#x}..{end:#x} exceeds Metal buffer limit {max_len:#x}"
+                )));
+            }
             // Safety: the GGUF or .lpack mmap is read-only and lives as long as `owner`.
             let buffer = unsafe {
                 device.wrap_bytes_nocopy_raw(
@@ -352,7 +452,7 @@ impl Qwen4Weights {
                     Some(&format!("{label_prefix}_{i}")),
                 )?
             };
-            chunks.push(Chunk { start, end, buffer });
+            chunks.push(Chunk { shard_index, start, end, buffer });
         }
         if std::env::var_os("LOOPY_VERBOSE").is_some() {
             for c in &chunks {
@@ -379,23 +479,46 @@ impl Qwen4Weights {
             })
             .collect();
         let owner: Arc<dyn Any + Send + Sync> = pack.clone();
-        Self::map_raw_ranges(device, pack.raw_bytes(), owner, spans, "qwen4_pack_chunk")
+        Self::map_raw_ranges(device, pack.raw_bytes(), owner, 0, spans, "qwen4_pack_chunk")
     }
 
-    /// Splits the GPU tensors into no-copy chunks (see the module docs).
+    /// Splits the GPU tensors into no-copy chunks per shard (see the module docs).
     fn map_chunks(device: &MetalDevice, gguf: &Arc<GgufFile>) -> Result<(Vec<Chunk>, usize)> {
-        let data_off = gguf.data_offset();
-        let spans: Vec<(usize, usize)> = gguf
-            .tensors()
-            .iter()
-            .filter(|t| !is_cpu_only(&t.name))
-            .map(|t| {
-                let s = data_off + t.byte_offset as usize;
-                (s, s + t.byte_size)
-            })
-            .collect();
         let owner: Arc<dyn Any + Send + Sync> = gguf.clone();
-        Self::map_raw_ranges(device, gguf.raw_bytes(), owner, spans, "qwen4_weights")
+        let mut chunks = Vec::new();
+        let mut gpu_bytes = 0usize;
+        let is_split = gguf.is_split();
+        for shard_idx in 0..gguf.shard_count() {
+            let data_off = gguf.shard_data_offset(shard_idx);
+            let spans: Vec<(usize, usize)> = gguf
+                .tensors()
+                .iter()
+                .filter(|t| t.shard_index == shard_idx && !is_cpu_only(&t.name))
+                .map(|t| {
+                    let s = data_off + t.byte_offset as usize;
+                    (s, s + t.byte_size)
+                })
+                .collect();
+            if spans.is_empty() {
+                continue;
+            }
+            let label = if is_split {
+                format!("qwen4_weights_s{shard_idx}")
+            } else {
+                "qwen4_weights".to_string()
+            };
+            let (shard_chunks, shard_bytes) = Self::map_raw_ranges(
+                device,
+                gguf.shard_raw_bytes(shard_idx),
+                owner.clone(),
+                shard_idx,
+                spans,
+                &label,
+            )?;
+            chunks.extend(shard_chunks);
+            gpu_bytes += shard_bytes;
+        }
+        Ok((chunks, gpu_bytes))
     }
 
     pub fn device(&self) -> &MetalDevice {
@@ -452,12 +575,21 @@ impl Loader<'_> {
         Ok(self.gguf.require_tensor(name)?)
     }
 
-    fn view_range(&self, s: usize, byte_size: usize, name: &str) -> Result<BufferView> {
-        let e = s + byte_size;
+    fn view_range(
+        &self,
+        shard_index: usize,
+        s: usize,
+        byte_size: usize,
+        name: &str,
+    ) -> Result<BufferView> {
+        let e = s.checked_add(byte_size).ok_or_else(|| EngineError::TensorError {
+            name: name.to_string(),
+            reason: "tensor byte range overflow".into(),
+        })?;
         let c = self
             .chunks
             .iter()
-            .find(|c| c.start <= s && e <= c.end)
+            .find(|c| c.shard_index == shard_index && c.start <= s && e <= c.end)
             .ok_or_else(|| EngineError::TensorError {
                 name: name.to_string(),
                 reason: "tensor is not inside a GPU weight chunk".into(),
@@ -466,14 +598,21 @@ impl Loader<'_> {
     }
 
     fn view_of(&self, info: &TensorInfo) -> Result<BufferView> {
-        let s = self.gguf.data_offset() + info.byte_offset as usize;
-        self.view_range(s, info.byte_size, &info.name)
+        let s = self.gguf.shard_data_offset(info.shard_index) + info.byte_offset as usize;
+        self.view_range(info.shard_index, s, info.byte_size, &info.name)
     }
 
     fn quant_ty(name: &str, ggml_type: loopy_gguf::GgmlType) -> Result<QuantType> {
         QuantType::try_from(ggml_type).map_err(|e| EngineError::TensorError {
             name: name.to_string(),
             reason: format!("{e}"),
+        })
+    }
+
+    fn checked_offset(name: &str, base: usize, off: usize) -> Result<usize> {
+        base.checked_add(off).ok_or_else(|| EngineError::TensorError {
+            name: name.to_string(),
+            reason: "tensor offset overflow".into(),
         })
     }
 
@@ -501,7 +640,7 @@ impl Loader<'_> {
                     byte_size,
                     ..
                 } => Ok(Qwen4Tensor {
-                    view: self.view_range(data_off + offset, byte_size, name)?,
+                    view: self.view_range(0, Self::checked_offset(name, data_off, offset)?, byte_size, name)?,
                     ty: Self::quant_ty(name, ggml_type)?,
                     packed: true,
                     ne: [n_cols, n_rows, 1],
@@ -513,7 +652,7 @@ impl Loader<'_> {
                     byte_size,
                     ..
                 } => Ok(Qwen4Tensor {
-                    view: self.view_range(data_off + offset, byte_size, name)?,
+                    view: self.view_range(0, Self::checked_offset(name, data_off, offset)?, byte_size, name)?,
                     ty: Self::quant_ty(name, ggml_type)?,
                     packed: false,
                     ne: [dims[0] as usize, dims[1].max(1) as usize, dims[2].max(1) as usize],
@@ -525,6 +664,12 @@ impl Loader<'_> {
             };
         }
         let info = self.info(name)?;
+        if info.dims[3] != 1 {
+            return Err(EngineError::TensorError {
+                name: name.to_string(),
+                reason: format!("unsupported 4D tensor dims {:?}", info.dims),
+            });
+        }
         let ty = Self::quant_ty(name, info.ggml_type)?;
         Ok(Qwen4Tensor {
             view: self.view_of(info)?,
@@ -534,52 +679,104 @@ impl Loader<'_> {
         })
     }
 
-    fn f32_view(&self, name: &str) -> Result<BufferView> {
+    fn tensor_2d(&self, name: &str, cols: usize, rows: usize) -> Result<Qwen4Tensor> {
+        let t = self.tensor(name)?;
+        check_tensor_matrix_2d(&t, name, cols, rows)?;
+        Ok(t)
+    }
+
+    fn tensor_3d(&self, name: &str, ne0: usize, ne1: usize, ne2: usize) -> Result<Qwen4Tensor> {
+        let t = self.tensor(name)?;
+        check_tensor_shape(&t, name, [ne0, ne1, ne2])?;
+        Ok(t)
+    }
+
+    fn f32_shape(&self, name: &str, expected: [usize; 3]) -> Result<BufferView> {
         let t = self.tensor(name)?;
         if t.ty != QuantType::F32 {
-            return Err(EngineError::TensorError { name: name.into(), reason: format!("expected F32, got {:?}", t.ty) });
+            return Err(EngineError::TensorError {
+                name: name.into(),
+                reason: format!("expected F32, got {:?}", t.ty),
+            });
         }
+        check_tensor_shape(&t, name, expected)?;
         Ok(t.view)
     }
 
-    fn hc(&self, norm: &str, down: &str, up: &str) -> Result<Qwen4HcWeights> {
-        Ok(Qwen4HcWeights { norm: self.f32_view(norm)?, down: self.tensor(down)?, up: self.tensor(up)? })
+    fn f32_1d(&self, name: &str, len: usize) -> Result<BufferView> {
+        self.f32_shape(name, [len, 1, 1])
+    }
+
+    fn f32_2d(&self, name: &str, cols: usize, rows: usize) -> Result<BufferView> {
+        self.f32_shape(name, [cols, rows, 1])
+    }
+
+    fn hc(&self, norm: &str, down: &str, up: &str, inject_rows: usize) -> Result<Qwen4HcWeights> {
+        let hc_dim = self.config.hc_dim();
+        let hc_lr = self.config.hc_low_rank;
+        let down_rows = hc_lr.checked_add(inject_rows).ok_or_else(|| EngineError::TensorError {
+            name: down.to_string(),
+            reason: "HC row count overflow".into(),
+        })?;
+        Ok(Qwen4HcWeights {
+            norm: self.f32_1d(norm, hc_dim)?,
+            down: self.tensor_2d(down, hc_dim, down_rows)?,
+            up: self.tensor_2d(up, hc_lr, hc_dim)?,
+        })
     }
 
     fn layer(&self, il: usize) -> Result<Qwen4LayerWeights> {
         let cfg = &self.config;
         let lcfg = &cfg.layers[il];
+        let d = cfg.hidden_size;
+        let hc_dim = cfg.hc_dim();
         let p = |s: &str| format!("blk.{il}.{s}");
-        let hc_attn = self.hc(&p("hc_attn_norm.weight"), &p("hc_attn_down_inject.weight"), &p("hc_attn_up.weight"))?;
-        let hc_ffn = self.hc(&p("hc_ffn_norm.weight"), &p("hc_ffn_down_inject.weight"), &p("hc_ffn_up.weight"))?;
+        let hc_attn = self.hc(
+            &p("hc_attn_norm.weight"),
+            &p("hc_attn_down_inject.weight"),
+            &p("hc_attn_up.weight"),
+            cfg.hc_count,
+        )?;
+        let hc_ffn = self.hc(
+            &p("hc_ffn_norm.weight"),
+            &p("hc_ffn_down_inject.weight"),
+            &p("hc_ffn_up.weight"),
+            cfg.hc_count,
+        )?;
         let attn = if lcfg.is_recurrent {
+            let conv_ch = cfg.ssm_conv_channels();
+            let val_dim = cfg.ssm_value_dim();
+            let h_v = cfg.ssm_time_step_rank;
             Qwen4AttnWeights::Gdn(Qwen4GdnWeights {
-                qkvz: self.tensor(&p("attn_qkv_gate.weight"))?,
-                ba: self.tensor(&p("ssm_beta_alpha.weight"))?,
-                conv1d: self.f32_view(&p("ssm_conv1d.weight"))?,
-                dt_bias: self.f32_view(&p("ssm_dt.bias"))?,
-                ssm_a: self.f32_view(&p("ssm_a"))?,
-                ssm_norm: self.f32_view(&p("ssm_norm.weight"))?,
-                ssm_out: self.tensor(&p("ssm_out.weight"))?,
+                qkvz: self.tensor_2d(&p("attn_qkv_gate.weight"), d, conv_ch + val_dim)?,
+                ba: self.tensor_2d(&p("ssm_beta_alpha.weight"), d, 2 * h_v)?,
+                conv1d: self.f32_2d(&p("ssm_conv1d.weight"), cfg.ssm_conv_kernel, conv_ch)?,
+                dt_bias: self.f32_1d(&p("ssm_dt.bias"), h_v)?,
+                ssm_a: self.f32_1d(&p("ssm_a"), h_v)?,
+                ssm_norm: self.f32_1d(&p("ssm_norm.weight"), cfg.ssm_state_size)?,
+                ssm_out: self.tensor_2d(&p("ssm_out.weight"), val_dim, d)?,
             })
         } else {
+            let hd = cfg.head_dim;
+            let vd = cfg.value_dim;
             let indexer = if lcfg.compress_ratio > 0 && self.gguf.tensor(&p("indexer.q_proj.weight")).is_some() {
+                let idx_hd = cfg.indexer_head_dim;
                 Some(Qwen4IndexerWeights {
-                    q_proj: self.tensor(&p("indexer.q_proj.weight"))?,
-                    k_proj: self.tensor(&p("indexer.k_proj.weight"))?,
-                    q_norm: self.f32_view(&p("indexer.q_norm.weight"))?,
-                    k_norm: self.f32_view(&p("indexer.k_norm.weight"))?,
+                    q_proj: self.tensor_2d(&p("indexer.q_proj.weight"), d, cfg.indexer_n_heads * idx_hd)?,
+                    k_proj: self.tensor_2d(&p("indexer.k_proj.weight"), d, idx_hd)?,
+                    q_norm: self.f32_1d(&p("indexer.q_norm.weight"), idx_hd)?,
+                    k_norm: self.f32_1d(&p("indexer.k_norm.weight"), idx_hd)?,
                 })
             } else {
                 None
             };
             Qwen4AttnWeights::Qsa(Qwen4QsaWeights {
-                q: self.tensor(&p("attn_q.weight"))?,
-                k: self.tensor(&p("attn_k.weight"))?,
-                v: self.tensor(&p("attn_v.weight"))?,
-                q_norm: self.f32_view(&p("attn_q_norm.weight"))?,
-                k_norm: self.f32_view(&p("attn_k_norm.weight"))?,
-                o: self.tensor(&p("attn_output.weight"))?,
+                q: self.tensor_2d(&p("attn_q.weight"), d, cfg.n_heads * 2 * hd)?,
+                k: self.tensor_2d(&p("attn_k.weight"), d, cfg.n_kv_heads * hd)?,
+                v: self.tensor_2d(&p("attn_v.weight"), d, cfg.n_kv_heads * vd)?,
+                q_norm: self.f32_1d(&p("attn_q_norm.weight"), hd)?,
+                k_norm: self.f32_1d(&p("attn_k_norm.weight"), hd)?,
+                o: self.tensor_2d(&p("attn_output.weight"), cfg.n_heads * vd, d)?,
                 indexer,
             })
         };
@@ -602,13 +799,19 @@ impl Loader<'_> {
                         reason: "unexpected layout for moe_gu_packed".into(),
                     });
                 };
-                let view =
-                    self.view_range(data_off + base_offset, n_experts * expert_stride, &gu_name)?;
+                let start = Self::checked_offset(&gu_name, data_off, base_offset)?;
+                let byte_size = n_experts.checked_mul(expert_stride).ok_or_else(|| {
+                    EngineError::TensorError {
+                        name: gu_name.clone(),
+                        reason: "packed MoE gate/up byte size overflow".into(),
+                    }
+                })?;
+                let view = self.view_range(0, start, byte_size, &gu_name)?;
                 (view.clone(), view, Self::quant_ty(&gu_name, ggml_type)?, true)
             }
             None => {
-                let g = self.tensor(&p("ffn_gate_exps.weight"))?;
-                let u = self.tensor(&p("ffn_up_exps.weight"))?;
+                let g = self.tensor_3d(&p("ffn_gate_exps.weight"), d, cfg.expert_ff, cfg.n_experts)?;
+                let u = self.tensor_3d(&p("ffn_up_exps.weight"), d, cfg.expert_ff, cfg.n_experts)?;
                 if g.ty != u.ty {
                     return Err(EngineError::Unsupported(format!(
                         "layer {il}: gate/up expert types differ ({:?}/{:?})",
@@ -637,29 +840,36 @@ impl Loader<'_> {
                         reason: "unexpected layout for moe_down_packed".into(),
                     });
                 };
-                let view =
-                    self.view_range(data_off + base_offset, n_experts * expert_stride, &dn_name)?;
+                let start = Self::checked_offset(&dn_name, data_off, base_offset)?;
+                let byte_size = n_experts.checked_mul(expert_stride).ok_or_else(|| {
+                    EngineError::TensorError {
+                        name: dn_name.clone(),
+                        reason: "packed MoE down byte size overflow".into(),
+                    }
+                })?;
+                let view = self.view_range(0, start, byte_size, &dn_name)?;
                 (view, Self::quant_ty(&dn_name, ggml_type)?, true)
             }
             None => {
-                let d = self.tensor(&p("ffn_down_exps.weight"))?;
-                (d.view, d.ty, false)
+                let d_exp = self.tensor_3d(&p("ffn_down_exps.weight"), cfg.expert_ff, d, cfg.n_experts)?;
+                (d_exp.view, d_exp.ty, false)
             }
         };
-        let sh_gate = self.tensor(&p("ffn_gate_shexp.weight"))?;
-        let sh_up = self.tensor(&p("ffn_up_shexp.weight"))?;
-        let sh_down = self.tensor(&p("ffn_down_shexp.weight"))?;
+        let sh_ff = cfg.shared_expert_ff;
+        let sh_gate = self.tensor_2d(&p("ffn_gate_shexp.weight"), d, sh_ff)?;
+        let sh_up = self.tensor_2d(&p("ffn_up_shexp.weight"), d, sh_ff)?;
+        let sh_down = self.tensor_2d(&p("ffn_down_shexp.weight"), sh_ff, d)?;
         if sh_gate.ty != sh_up.ty || sh_gate.ty != sh_down.ty {
             return Err(EngineError::Unsupported(format!(
                 "layer {il}: shared expert types differ ({:?}/{:?}/{:?})",
                 sh_gate.ty, sh_up.ty, sh_down.ty
             )));
         }
-        if cfg.shared_expert_ff != cfg.expert_ff {
+        if sh_ff != cfg.expert_ff {
             return Err(EngineError::Unsupported("shared expert ff != expert ff".into()));
         }
         let moe = Qwen4MoeLayerWeights {
-            router: self.f32_view(&p("ffn_gate_inp.weight"))?,
+            router: self.f32_2d(&p("ffn_gate_inp.weight"), d, cfg.n_experts)?,
             moe: Q4MoeWeights {
                 gate_exps: gate_view,
                 up_exps: up_view,
@@ -670,8 +880,8 @@ impl Loader<'_> {
                 sh_up: sh_up.view.clone(),
                 sh_down: sh_down.view.clone(),
                 sh_ty: sh_gate.ty,
-                sh_inp: self.f32_view(&p("ffn_gate_inp_shexp.weight"))?,
-                d: cfg.hidden_size as u32,
+                sh_inp: self.f32_1d(&p("ffn_gate_inp_shexp.weight"), d)?,
+                d: d as u32,
                 ff: cfg.expert_ff as u32,
                 n_experts: cfg.n_experts as u32,
                 top_k: cfg.n_experts_used as u32,
@@ -680,17 +890,72 @@ impl Loader<'_> {
             },
         };
         let ple = if lcfg.has_ple {
+            let ple_dim = cfg.ple_dim();
             Some(Qwen4PleWeights {
-                key: self.tensor(&p("ple_key.weight"))?,
-                value: self.tensor(&p("ple_value.weight"))?,
-                norm_key: self.f32_view(&p("ple_norm_key.weight"))?,
-                norm_query: self.f32_view(&p("ple_norm_query.weight"))?,
-                norm_conv: self.f32_view(&p("ple_norm_conv.weight"))?,
-                conv1d: self.tensor(&p("ple_conv1d.weight"))?.view,
+                key: self.tensor_2d(&p("ple_key.weight"), ple_dim, hc_dim)?,
+                value: self.tensor_2d(&p("ple_value.weight"), ple_dim, d)?,
+                norm_key: self.f32_1d(&p("ple_norm_key.weight"), hc_dim)?,
+                norm_query: self.f32_1d(&p("ple_norm_query.weight"), hc_dim)?,
+                norm_conv: self.f32_1d(&p("ple_norm_conv.weight"), hc_dim)?,
+                conv1d: self.tensor_2d(&p("ple_conv1d.weight"), cfg.ple_conv_kernel, hc_dim)?.view,
             })
         } else {
             None
         };
         Ok(Qwen4LayerWeights { hc_attn, hc_ffn, attn, moe, ple })
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use loopy_gguf::GgufBuilder;
+
+    #[test]
+    fn check_matrix_2d_rejects_mismatched_dims_and_short_bytes() {
+        let mut b = GgufBuilder::new();
+        b.add_f32_tensor("token_embd.weight", &[256, 288], &vec![0.0; 256 * 288]);
+        b.add_f32_tensor("output.weight", &[256, 1], &vec![0.0; 256]);
+        let g = GgufFile::from_bytes(b.build()).unwrap();
+        assert!(check_matrix_2d(g.require_tensor("token_embd.weight").unwrap(), 256, 288).is_ok());
+        assert!(check_matrix_2d(g.require_tensor("output.weight").unwrap(), 256, 288).is_err());
+
+        let mut short = g.require_tensor("token_embd.weight").unwrap().clone();
+        short.byte_size -= 4;
+        assert!(check_matrix_2d(&short, 256, 288).is_err());
+
+        let dev = MetalDevice::system_default().unwrap();
+        let tensor = Qwen4Tensor {
+            view: dev.alloc_shared(256, Some("t")).unwrap().view(0, 256),
+            ty: QuantType::F32,
+            packed: false,
+            ne: [256, 288, 1],
+        };
+        assert!(check_tensor_matrix_2d(&tensor, "output.weight", 256, 288).is_err());
+        assert!(check_tensor_matrix_2d(&tensor, "output.weight", 255, 288).is_err());
+
+        let q4_tensor = Qwen4Tensor {
+            view: dev.alloc_shared(256, Some("q")).unwrap().view(0, 256),
+            ty: QuantType::Q4_0,
+            packed: false,
+            ne: [30, 1, 1],
+        };
+        assert!(check_tensor_matrix_2d(&q4_tensor, "output.weight", 30, 1).is_err());
+
+        let hc_bad_down = Qwen4Tensor {
+            view: dev.alloc_shared(256 * 256 * 4, Some("hcd")).unwrap().view(0, 256 * 256 * 4),
+            ty: QuantType::F32,
+            packed: false,
+            ne: [256, 256, 1],
+        };
+        assert!(check_tensor_matrix_2d(&hc_bad_down, "output_hc_down.weight", 1024, 256).is_err());
+
+        let conv_bad = Qwen4Tensor {
+            view: dev.alloc_shared(16, Some("c")).unwrap().view(0, 16),
+            ty: QuantType::F32,
+            packed: false,
+            ne: [4, 1, 1],
+        };
+        assert!(check_tensor_matrix_2d(&conv_bad, "blk.0.ssm_conv1d.weight", 4, 1024).is_err());
     }
 }

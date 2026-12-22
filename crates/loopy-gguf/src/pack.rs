@@ -419,17 +419,35 @@ impl LoopyPack {
             mix_u64(&mut h0, &mut h1, t.byte_size as u64);
         }
 
-        let data = gguf.gguf_data_slice();
-        if data.len() <= FINGERPRINT_SAMPLES * FINGERPRINT_SAMPLE_BYTES {
-            mix_bytes(&mut h0, &mut h1, data);
-        } else {
-            // The first sample starts at the first data byte and the last one ends at the
-            // last data byte.
-            let span = (data.len() - FINGERPRINT_SAMPLE_BYTES) as u128;
-            for i in 0..FINGERPRINT_SAMPLES {
-                let off = (span * i as u128 / (FINGERPRINT_SAMPLES - 1) as u128) as usize;
-                mix_u64(&mut h0, &mut h1, off as u64);
-                mix_bytes(&mut h0, &mut h1, &data[off..off + FINGERPRINT_SAMPLE_BYTES]);
+        let mix_samples = |h0: &mut u64, h1: &mut u64, data: &[u8]| {
+            if data.len() <= FINGERPRINT_SAMPLES * FINGERPRINT_SAMPLE_BYTES {
+                mix_bytes(h0, h1, data);
+            } else {
+                // The first sample starts at the first data byte and the last one ends at the
+                // last data byte.
+                let span = (data.len() - FINGERPRINT_SAMPLE_BYTES) as u128;
+                for i in 0..FINGERPRINT_SAMPLES {
+                    let off = (span * i as u128 / (FINGERPRINT_SAMPLES - 1) as u128) as usize;
+                    mix_u64(h0, h1, off as u64);
+                    mix_bytes(h0, h1, &data[off..off + FINGERPRINT_SAMPLE_BYTES]);
+                }
+            }
+        };
+
+        mix_samples(&mut h0, &mut h1, gguf.gguf_data_slice());
+
+        if gguf.is_split() {
+            mix_bytes(&mut h0, &mut h1, b"LPK1_SPLIT_V1");
+            mix_u64(&mut h0, &mut h1, gguf.shard_count() as u64);
+            for s in 0..gguf.shard_count() {
+                mix_u64(&mut h0, &mut h1, gguf.shard_file_len(s) as u64);
+                mix_u64(&mut h0, &mut h1, gguf.shard_data_offset(s) as u64);
+            }
+            for t in gguf.tensors() {
+                mix_u64(&mut h0, &mut h1, t.shard_index as u64);
+            }
+            for s in 1..gguf.shard_count() {
+                mix_samples(&mut h0, &mut h1, gguf.shard_data_slice(s));
             }
         }
 
@@ -496,6 +514,11 @@ impl LoopyPack {
         gguf: &GgufFile,
         custom_path: Option<&Path>,
     ) -> Result<(Self, PathBuf, bool)> {
+        if gguf.is_split() {
+            return Err(GgufError::InvalidSplit(
+                "loopy-pack does not support split GGUF files".into(),
+            ));
+        }
         let path = match custom_path {
             Some(p) => p.to_path_buf(),
             None => Self::default_cache_path(gguf)?,
@@ -525,6 +548,11 @@ impl LoopyPack {
     }
 
     pub fn build_to_path(gguf: &GgufFile, out_path: impl AsRef<Path>) -> Result<()> {
+        if gguf.is_split() {
+            return Err(GgufError::InvalidSplit(
+                "loopy-pack does not support split GGUF files".into(),
+            ));
+        }
         let out_path = out_path.as_ref();
         if let Some(parent) = out_path.parent() {
             fs::create_dir_all(parent)?;
@@ -1341,6 +1369,11 @@ fn parse_blk_layer_suffix(name: &str) -> Option<(usize, &str)> {
 }
 
 fn build_plan(gguf: &GgufFile) -> Result<PackPlan> {
+    if gguf.is_split() {
+        return Err(GgufError::InvalidSplit(
+            "loopy-pack does not support split GGUF files".into(),
+        ));
+    }
     if let Some(arch) = gguf.get_str("general.architecture") {
         if arch.starts_with("qwen4") {
             return build_qwen4_plan(gguf);

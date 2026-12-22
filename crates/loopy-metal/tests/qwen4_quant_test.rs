@@ -2017,8 +2017,7 @@ fn real_tensors_gemv() {
         let cols = info.dims[0] as usize;
         let rows = (info.dims[1] as usize).min(1024);
         let rb = ty.row_bytes(cols);
-        let off = gguf.data_offset() + info.byte_offset as usize;
-        let raw = &gguf.raw_bytes()[off..off + rows * rb];
+        let raw = &gguf.tensor_data(info)[..rows * rb];
         let wd = dequant(ty, raw, rows, cols);
         let n_tok = 3usize;
         let x = Rng::new(5).vec(n_tok * cols, 1.0);
@@ -3365,8 +3364,7 @@ fn test_real_glimmer_head_1b_recall() {
     let vocab = out_info.dims[1] as usize;
     let cols = out_info.dims[0] as usize;
     let row_bytes = out_info.ggml_type.row_byte_size(cols as u64).unwrap();
-    let out_off = out_info.byte_offset as usize;
-    let raw = &gguf.gguf_data_slice()[out_off..out_off + vocab * row_bytes];
+    let raw = &gguf.tensor_data(&out_info)[..vocab * row_bytes];
     let n_steps = cols / 64;
     let vocab_pad = vocab.next_multiple_of(128);
 
@@ -3402,8 +3400,7 @@ fn test_real_glimmer_head_1b_recall() {
     let n_tok = 16usize;
     let mut x_host = vec![0.0f32; n_tok * cols];
     let emb_rb = emb_info.ggml_type.row_byte_size(cols as u64).unwrap();
-    let emb_off = emb_info.byte_offset as usize;
-    let emb_raw = &gguf.gguf_data_slice()[emb_off..emb_off + vocab * emb_rb];
+    let emb_raw = &gguf.tensor_data(&emb_info)[..vocab * emb_rb];
     let mut rng = Rng::new(4242);
     for t in 0..n_tok {
         let tok_id = (t * 11371 + 500) % vocab;

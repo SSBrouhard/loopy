@@ -733,6 +733,11 @@ impl GlimmerWeights {
     }
 
     pub fn load_from_gguf_file(device: MetalDevice, gguf: Arc<GgufFile>) -> Result<Self> {
+        if gguf.is_split() {
+            return Err(EngineError::Unsupported(
+                "split GGUF files are not supported by Glimmer Metal weights".into(),
+            ));
+        }
         let config = GlimmerConfig::from_gguf(&gguf)?;
         let param_stats = config.estimate_params(&gguf);
         let has_separate_output = gguf.tensor("output.weight").is_some();
@@ -858,6 +863,11 @@ impl DFlash2Weights {
         gguf: Arc<GgufFile>,
         vocab: usize,
     ) -> Result<Self> {
+        if gguf.is_split() {
+            return Err(EngineError::Unsupported(
+                "split GGUF files are not supported by DFlash2 Metal weights".into(),
+            ));
+        }
         let config = DFlash2Config::from_gguf(&gguf)?;
         let skip = ["selector_predecessor.weight", "selector_successor.weight"];
         let (chunks, gpu_bytes) = map_gguf_chunks(&device, &gguf, &skip, "glimmer_dflash2")?;

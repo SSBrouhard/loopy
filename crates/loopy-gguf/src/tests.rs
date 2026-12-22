@@ -1881,3 +1881,392 @@ fn test_qwen4_openai_chat_tools_reasoning_and_stream_decoder_preserving() {
     out.push_str(&dec.finish());
     assert_eq!(out, "<think>hi</think><tool_call></tool_call>");
 }
+
+struct SplitTempDir(PathBuf);
+
+impl SplitTempDir {
+    fn new(tag: &str) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "loopy_split_gguf_{tag}_{}_{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn write(&self, name: &str, bytes: &[u8]) -> PathBuf {
+        let p = self.0.join(name);
+        std::fs::write(&p, bytes).unwrap();
+        p
+    }
+}
+
+impl Drop for SplitTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn build_split_shard_bytes(
+    no: u32,
+    count: u32,
+    total_tensors: i32,
+    alignment: Option<u32>,
+    extra_kv: Option<(&str, &str)>,
+    tensors: &[(&str, &[f32])],
+) -> Vec<u8> {
+    let mut b = GgufBuilder::new()
+        .kv_u32("split.no", no)
+        .kv_u32("split.count", count)
+        .kv_i32("split.tensors.count", total_tensors);
+    if let Some(a) = alignment {
+        b = b.kv_u32("general.alignment", a);
+    }
+    if let Some((k, v)) = extra_kv {
+        b = b.kv_str(k, v);
+    }
+    for (name, vals) in tensors {
+        b.add_f32_tensor(*name, &[vals.len() as u64], vals);
+    }
+    b.build()
+}
+
+#[test]
+fn test_split_gguf_two_shard_round_trip() {
+    let dir = SplitTempDir::new("roundtrip");
+    let shard0_bytes = build_split_shard_bytes(
+        0,
+        2,
+        2,
+        Some(64),
+        Some(("general.name", "split-demo")),
+        &[("a.weight", &[1.0, 2.0, 3.0, 4.0])],
+    );
+    let shard1_bytes = build_split_shard_bytes(
+        1,
+        2,
+        2,
+        None,
+        Some(("general.name", "wrong-shard-name")),
+        &[("b.weight", &[5.0, 6.0, 7.0, 8.0])],
+    );
+    let p0 = dir.write("demo-model-00001-of-00002.gguf", &shard0_bytes);
+    let p1 = dir.write("demo-model-00002-of-00002.gguf", &shard1_bytes);
+
+    for open_path in [&p0, &p1] {
+        let g = GgufFile::open(open_path).unwrap();
+        assert!(g.is_split());
+        assert_eq!(g.shard_count(), 2);
+        assert_eq!(g.alignment(), 64);
+        assert_eq!(g.get_str("general.name"), Some("split-demo"));
+        assert_eq!(g.shard_data_offset(0) % 64, 0);
+        assert_eq!(g.shard_data_offset(1) % 32, 0);
+        assert_eq!(g.file_len(), shard0_bytes.len() + shard1_bytes.len());
+        assert_eq!(g.shard_file_len(0), shard0_bytes.len());
+        assert_eq!(g.shard_file_len(1), shard1_bytes.len());
+        assert!(g.shard_backing_file(0).is_some());
+        assert!(g.shard_backing_file(1).is_some());
+
+        let ta = g.require_tensor("a.weight").unwrap();
+        let tb = g.require_tensor("b.weight").unwrap();
+        assert_eq!(ta.shard_index, 0);
+        assert_eq!(tb.shard_index, 1);
+        assert_eq!(g.dequantize_tensor("a.weight").unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(g.dequantize_tensor("b.weight").unwrap(), vec![5.0, 6.0, 7.0, 8.0]);
+        assert_eq!(g.tensor_data(tb).len(), 16);
+        assert_eq!(g.total_tensor_bytes(), 32);
+        assert_eq!(g.quant_type_counts(), vec![(GgmlType::F32, 2, 32)]);
+    }
+
+    // Verify fingerprint reacts to a single payload byte change in shard 1 without changing
+    // file length or layout, and drop the existing mmap before rewriting the file on disk.
+    let g_a = GgufFile::open(&p0).unwrap();
+    let fp_a = LoopyPack::fingerprint_gguf(&g_a);
+    let len_a = g_a.file_len();
+    let off1_a = g_a.shard_data_offset(1);
+    drop(g_a);
+    let shard1_changed = build_split_shard_bytes(
+        1,
+        2,
+        2,
+        None,
+        Some(("general.name", "wrong-shard-name")),
+        &[("b.weight", &[5.0, 6.0, 7.0, 9.0])],
+    );
+    assert_eq!(shard1_changed.len(), shard1_bytes.len());
+    dir.write("demo-model-00002-of-00002.gguf", &shard1_changed);
+    let g_b = GgufFile::open(&p0).unwrap();
+    assert_eq!(g_b.file_len(), len_a);
+    assert_eq!(g_b.shard_data_offset(1), off1_a);
+    assert_ne!(LoopyPack::fingerprint_gguf(&g_b), fp_a);
+
+    assert!(matches!(
+        LoopyPack::build_to_bytes(&g_b),
+        Err(crate::GgufError::InvalidSplit(_))
+    ));
+    let pack_out = dir.0.join("nested_missing/out.lpack");
+    assert!(matches!(
+        LoopyPack::build_to_path(&g_b, &pack_out),
+        Err(crate::GgufError::InvalidSplit(_))
+    ));
+    assert!(!pack_out.parent().unwrap().exists());
+    assert!(matches!(
+        LoopyPack::open_or_build(&g_b, Some(&pack_out)),
+        Err(crate::GgufError::InvalidSplit(_))
+    ));
+}
+
+#[test]
+fn test_split_gguf_validation_errors() {
+    // split.count == 1 is accepted as a single-file GGUF in both from_bytes and open.
+    let single = build_split_shard_bytes(0, 1, 1, None, None, &[("only.weight", &[1.0])]);
+    let g_single = GgufFile::from_bytes(single.clone()).unwrap();
+    assert!(!g_single.is_split());
+    assert_eq!(g_single.shard_count(), 1);
+
+    // from_bytes rejects split.count > 1.
+    let s0 = build_split_shard_bytes(0, 2, 2, None, None, &[("a", &[1.0])]);
+    let s1 = build_split_shard_bytes(1, 2, 2, None, None, &[("b", &[2.0])]);
+    assert!(matches!(
+        GgufFile::from_bytes(s0.clone()),
+        Err(crate::GgufError::InvalidSplit(_))
+    ));
+
+    // Invalid metadata standalone cases.
+    let mut b_zero = GgufBuilder::new().kv_u32("split.count", 0);
+    b_zero.add_f32_tensor("a", &[1], &[1.0]);
+    assert!(matches!(
+        GgufFile::from_bytes(b_zero.build()),
+        Err(crate::GgufError::InvalidSplit(_))
+    ));
+
+    // llama.cpp gguf-split --merge writes split.count=0, split.no=0, split.tensors.count=N.
+    let merged = build_split_shard_bytes(0, 0, 1, None, None, &[("only.weight", &[1.0])]);
+    let g_merged = GgufFile::from_bytes(merged.clone()).unwrap();
+    assert!(!g_merged.is_split());
+    assert_eq!(g_merged.shard_count(), 1);
+    let dir_merged = SplitTempDir::new("merged");
+    let p_merged = dir_merged.write("merged.gguf", &merged);
+    let g_merged_disk = GgufFile::open(&p_merged).unwrap();
+    assert!(!g_merged_disk.is_split());
+    assert_eq!(g_merged_disk.shard_count(), 1);
+
+    let mut b_neg = GgufBuilder::new()
+        .kv_i32("split.no", -1)
+        .kv_u32("split.count", 2)
+        .kv_i32("split.tensors.count", 1);
+    b_neg.add_f32_tensor("a", &[1], &[1.0]);
+    assert!(matches!(
+        GgufFile::from_bytes(b_neg.build()),
+        Err(crate::GgufError::InvalidSplit(_))
+    ));
+
+    let mut b_no_without_count = GgufBuilder::new().kv_u32("split.no", 0);
+    b_no_without_count.add_f32_tensor("a", &[1], &[1.0]);
+    assert!(matches!(
+        GgufFile::from_bytes(b_no_without_count.build()),
+        Err(crate::GgufError::InvalidSplit(_))
+    ));
+
+    let mut b_too_many = GgufBuilder::new()
+        .kv_u32("split.no", 0)
+        .kv_u32("split.count", 257)
+        .kv_i32("split.tensors.count", 1);
+    b_too_many.add_f32_tensor("a", &[1], &[1.0]);
+    assert!(matches!(
+        GgufFile::from_bytes(b_too_many.build()),
+        Err(crate::GgufError::InvalidSplit(_))
+    ));
+
+    // Missing sibling shard.
+    let dir_missing = SplitTempDir::new("missing");
+    let p_missing = dir_missing.write("m-00001-of-00002.gguf", &s0);
+    assert!(matches!(
+        GgufFile::open(&p_missing),
+        Err(crate::GgufError::InvalidSplit(_))
+    ));
+
+    // Bad filenames.
+    let dir_bad = SplitTempDir::new("badname");
+    for bad in [
+        "m.gguf",
+        "m-00001-of-00002.GGUF",
+        "m-0001-of-0002.gguf",
+        "m-00001-of-000002.gguf",
+        "-00001-of-00002.gguf",
+        "m-00000-of-00002.gguf",
+        "m-00003-of-00002.gguf",
+        "m-00001-of-00003.gguf",
+        "m-00002-of-00002.gguf",
+    ] {
+        let p = dir_bad.write(bad, &s0);
+        assert!(
+            matches!(GgufFile::open(&p), Err(crate::GgufError::InvalidSplit(_))),
+            "expected InvalidSplit for {bad}"
+        );
+    }
+
+    // Mismatched split.count.
+    let dir_cnt = SplitTempDir::new("count");
+    let p_cnt = dir_cnt.write("m-00001-of-00002.gguf", &s0);
+    dir_cnt.write(
+        "m-00002-of-00002.gguf",
+        &build_split_shard_bytes(1, 3, 2, None, None, &[("b", &[2.0])]),
+    );
+    assert!(matches!(
+        GgufFile::open(&p_cnt),
+        Err(crate::GgufError::InvalidSplit(_))
+    ));
+
+    // Wrong split.no in sibling.
+    let dir_no = SplitTempDir::new("wrongno");
+    let p_no = dir_no.write("m-00001-of-00002.gguf", &s0);
+    dir_no.write(
+        "m-00002-of-00002.gguf",
+        &build_split_shard_bytes(0, 2, 2, None, None, &[("b", &[2.0])]),
+    );
+    assert!(matches!(
+        GgufFile::open(&p_no),
+        Err(crate::GgufError::InvalidSplit(_))
+    ));
+
+    // Missing split.tensors.count when split.count > 1.
+    let dir_notc = SplitTempDir::new("notc");
+    let mut b_notc = GgufBuilder::new()
+        .kv_u32("split.no", 0)
+        .kv_u32("split.count", 2);
+    b_notc.add_f32_tensor("a", &[1], &[1.0]);
+    let p_notc = dir_notc.write("m-00001-of-00002.gguf", &b_notc.build());
+    dir_notc.write("m-00002-of-00002.gguf", &s1);
+    assert!(matches!(
+        GgufFile::open(&p_notc),
+        Err(crate::GgufError::InvalidSplit(_))
+    ));
+
+    // Mismatched split.tensors.count across shards.
+    let dir_tc = SplitTempDir::new("tc");
+    let p_tc = dir_tc.write("m-00001-of-00002.gguf", &s0);
+    dir_tc.write(
+        "m-00002-of-00002.gguf",
+        &build_split_shard_bytes(1, 2, 3, None, None, &[("b", &[2.0])]),
+    );
+    assert!(matches!(
+        GgufFile::open(&p_tc),
+        Err(crate::GgufError::InvalidSplit(_))
+    ));
+
+    // Merged tensor count != split.tensors.count.
+    let dir_sum = SplitTempDir::new("sum");
+    let p_sum = dir_sum.write(
+        "m-00001-of-00002.gguf",
+        &build_split_shard_bytes(0, 2, 3, None, None, &[("a", &[1.0])]),
+    );
+    dir_sum.write(
+        "m-00002-of-00002.gguf",
+        &build_split_shard_bytes(1, 2, 3, None, None, &[("b", &[2.0])]),
+    );
+    assert!(matches!(
+        GgufFile::open(&p_sum),
+        Err(crate::GgufError::InvalidSplit(_))
+    ));
+
+    // Duplicate tensor across shards.
+    let dir_dup = SplitTempDir::new("dup");
+    let p_dup = dir_dup.write("m-00001-of-00002.gguf", &s0);
+    dir_dup.write(
+        "m-00002-of-00002.gguf",
+        &build_split_shard_bytes(1, 2, 2, None, None, &[("a", &[2.0])]),
+    );
+    assert!(matches!(
+        GgufFile::open(&p_dup),
+        Err(crate::GgufError::DuplicateTensor(ref name)) if name == "a"
+    ));
+
+    // Duplicate split metadata key cannot overwrite split.count=2 with split.count=1.
+    let mut b_dup_kv = GgufBuilder::new()
+        .kv_u32("split.count", 2)
+        .kv_u32("split.count", 1);
+    b_dup_kv.add_f32_tensor("a", &[1], &[1.0]);
+    assert!(matches!(
+        GgufFile::from_bytes(b_dup_kv.build()),
+        Err(crate::GgufError::InvalidSplit(_))
+    ));
+
+    // Overlapping and unaligned tensor offsets must be rejected.
+    let build_with_offsets = |offsets: &[(&str, u64)], payload_len: usize| -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&crate::gguf::GGUF_MAGIC);
+        b.extend_from_slice(&3u32.to_le_bytes());
+        b.extend_from_slice(&(offsets.len() as u64).to_le_bytes());
+        b.extend_from_slice(&0u64.to_le_bytes());
+        for &(name, off) in offsets {
+            b.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            b.extend_from_slice(name.as_bytes());
+            b.extend_from_slice(&1u32.to_le_bytes());
+            b.extend_from_slice(&1u64.to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes()); // F32
+            b.extend_from_slice(&off.to_le_bytes());
+        }
+        let rem = b.len() % crate::GGUF_DEFAULT_ALIGNMENT;
+        if rem != 0 {
+            b.resize(b.len() + (crate::GGUF_DEFAULT_ALIGNMENT - rem), 0);
+        }
+        b.resize(b.len() + payload_len, 0);
+        b
+    };
+    assert!(matches!(
+        GgufFile::from_bytes(build_with_offsets(&[("a", 0), ("b", 0)], 32)),
+        Err(crate::GgufError::InvalidTensorShape { .. })
+    ));
+    assert!(matches!(
+        GgufFile::from_bytes(build_with_offsets(&[("a", 1)], 32)),
+        Err(crate::GgufError::InvalidTensorShape { .. })
+    ));
+
+    // Sanity check single-file fingerprint matches pre-split formula (no split marker mixed).
+    let mut b_fp = GgufBuilder::new().kv_str("general.name", "fp-check");
+    b_fp.add_f32_tensor("w", &[4], &[1.0, 2.0, 3.0, 4.0]);
+    let g_fp = GgufFile::from_bytes(b_fp.build()).unwrap();
+    let expected = {
+        let mut h0: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut h1: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mix_bytes = |h0: &mut u64, h1: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h0 ^= b as u64;
+                *h0 = h0.wrapping_mul(0x0000_0100_0000_01B3);
+                *h1 = h1.rotate_left(7) ^ (b as u64);
+                *h1 = h1.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            }
+        };
+        let mix_u64 = |h0: &mut u64, h1: &mut u64, v: u64| {
+            mix_bytes(h0, h1, &v.to_le_bytes());
+        };
+        mix_bytes(&mut h0, &mut h1, b"LPK1_FINGERPRINT_V2");
+        mix_u64(&mut h0, &mut h1, g_fp.file_len() as u64);
+        mix_u64(&mut h0, &mut h1, g_fp.version() as u64);
+        mix_u64(&mut h0, &mut h1, g_fp.alignment() as u64);
+        mix_u64(&mut h0, &mut h1, g_fp.data_offset() as u64);
+        mix_u64(&mut h0, &mut h1, g_fp.tensors().len() as u64);
+        mix_bytes(&mut h0, &mut h1, b"general.name");
+        mix_bytes(&mut h0, &mut h1, b"fp-check");
+        let t = &g_fp.tensors()[0];
+        mix_bytes(&mut h0, &mut h1, t.name.as_bytes());
+        mix_u64(&mut h0, &mut h1, t.ndims as u64);
+        for d in t.dims {
+            mix_u64(&mut h0, &mut h1, d);
+        }
+        mix_u64(&mut h0, &mut h1, t.ggml_type as u32 as u64);
+        mix_u64(&mut h0, &mut h1, t.byte_offset);
+        mix_u64(&mut h0, &mut h1, t.byte_size as u64);
+        mix_bytes(&mut h0, &mut h1, g_fp.gguf_data_slice());
+        let mut out = [0u8; 16];
+        out[0..8].copy_from_slice(&h0.to_le_bytes());
+        out[8..16].copy_from_slice(&h1.to_le_bytes());
+        out
+    };
+    assert_eq!(LoopyPack::fingerprint_gguf(&g_fp), expected);
+    assert_eq!(single.len(), g_single.file_len());
+}

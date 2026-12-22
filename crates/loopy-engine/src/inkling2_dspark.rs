@@ -93,6 +93,11 @@ impl DSparkWeights {
         gguf: Arc<GgufFile>,
         target: &Inkling2Weights,
     ) -> Result<Self> {
+        if gguf.is_split() {
+            return Err(EngineError::Unsupported(
+                "split GGUF files are not supported by DSpark Metal weights".into(),
+            ));
+        }
         let config = DSparkConfig::from_gguf(&gguf)?;
         config.check_target(target.config())?;
 

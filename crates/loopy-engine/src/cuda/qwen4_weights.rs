@@ -1517,6 +1517,11 @@ impl Qwen4Weights {
     }
 
     pub fn load_from_gguf_file(device: CudaDevice, gguf: Arc<GgufFile>) -> Result<Self> {
+        if gguf.is_split() {
+            return Err(EngineError::Unsupported(
+                "split GGUF files are not supported by Qwen4 CUDA weights".into(),
+            ));
+        }
         let config = Qwen4Config::from_gguf(&gguf)?;
         let param_stats = config.estimate_params(&gguf);
         let d = config.hidden_size;

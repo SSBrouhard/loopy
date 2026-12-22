@@ -66,6 +66,7 @@ fn shape_err(name: &str, expected: String, got: [u64; 4]) -> CoreError {
 #[derive(Clone, Debug)]
 struct Mat {
     ggml_type: GgmlType,
+    shard_index: usize,
     byte_offset: usize,
     byte_size: usize,
     rows: usize,
@@ -80,6 +81,7 @@ impl Mat {
         }
         Ok(Self {
             ggml_type: info.ggml_type,
+            shard_index: info.shard_index,
             byte_offset: info.byte_offset as usize,
             byte_size: info.byte_size,
             rows,
@@ -89,7 +91,7 @@ impl Mat {
 
     #[inline]
     fn bytes<'a>(&self, g: &'a GgufFile) -> &'a [u8] {
-        &g.gguf_data_slice()[self.byte_offset..self.byte_offset + self.byte_size]
+        &g.shard_data_slice(self.shard_index)[self.byte_offset..self.byte_offset + self.byte_size]
     }
 
     fn apply(&self, g: &GgufFile, x: &[f32]) -> Result<Vec<f32>> {
