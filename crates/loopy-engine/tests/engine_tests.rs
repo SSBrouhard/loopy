@@ -2158,3 +2158,617 @@ fn test_real_gemma4_26b_v2_suite() {
         );
     }
 }
+
+struct PleDetRng(u64);
+
+impl PleDetRng {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn vec(&mut self, len: usize, scale: f32) -> Vec<f32> {
+        (0..len)
+            .map(|_| {
+                let u = ((self.next_u64() >> 40) as f32) / ((1u32 << 24) as f32);
+                (u * 2.0 - 1.0) * scale
+            })
+            .collect()
+    }
+
+    fn norm(&mut self, len: usize) -> Vec<f32> {
+        (0..len)
+            .map(|_| {
+                let u = ((self.next_u64() >> 40) as f32) / ((1u32 << 24) as f32);
+                0.9 + (u * 2.0 - 1.0) * 0.15
+            })
+            .collect()
+    }
+}
+
+#[derive(Default)]
+struct PleFixtureFaults {
+    omit_ple_tok: bool,
+    bad_model_proj_shape: bool,
+    bad_proj_norm_len: bool,
+    bad_inp_gate_shape: bool,
+    omit_post_norm_l1: bool,
+    with_moe: bool,
+    shared_kv_override: Option<u32>,
+    ple_tok_type_override: Option<GgmlType>,
+    ple_proj_type_override: Option<GgmlType>,
+    inp_gate_type_override: Option<GgmlType>,
+}
+
+fn build_mini_gemma4_edge_ple_gguf(
+    quantized: bool,
+    ple_dim: usize,
+    faults: PleFixtureFaults,
+) -> Vec<u8> {
+    let d = 256usize;
+    let ff = 256usize;
+    let n_heads = 4usize;
+    let n_kv = 2usize;
+    let hd_swa = 32usize;
+    let hd_full = 64usize;
+    let is_swa = [true, false, true, false];
+    let n_layers = is_swa.len();
+    let total_ple = n_layers * ple_dim;
+    let vocab = 256usize;
+    let shared_kv_layers = faults.shared_kv_override.unwrap_or(2);
+    let has_own_kv = |i: usize| i < n_layers - (shared_kv_layers as usize);
+    let dense_ty = if quantized { GgmlType::Q4_K } else { GgmlType::F32 };
+    let ple_tok_ty = faults
+        .ple_tok_type_override
+        .unwrap_or(if quantized { GgmlType::Q6_K } else { GgmlType::F32 });
+    let ple_proj_ty = faults
+        .ple_proj_type_override
+        .unwrap_or(if quantized { GgmlType::BF16 } else { GgmlType::F32 });
+    let pick_dense = |cols: usize| {
+        if !quantized {
+            GgmlType::F32
+        } else if cols.is_multiple_of(256) {
+            GgmlType::Q4_K
+        } else {
+            GgmlType::Q8_0
+        }
+    };
+
+    let mut b = GgufBuilder::new()
+        .kv_str("general.architecture", "gemma4")
+        .kv_str("general.name", "mini-gemma4-edge-ple")
+        .kv_u32("gemma4.block_count", n_layers as u32)
+        .kv_u32("gemma4.context_length", 512)
+        .kv_u32("gemma4.embedding_length", d as u32)
+        .kv_u32("gemma4.feed_forward_length", ff as u32)
+        .kv_u32("gemma4.attention.head_count", n_heads as u32)
+        .kv_array("gemma4.attention.head_count_kv", GgufArray::I32(vec![n_kv as i32; n_layers]))
+        .kv_u32("gemma4.attention.key_length", hd_full as u32)
+        .kv_u32("gemma4.attention.value_length", hd_full as u32)
+        .kv_u32("gemma4.attention.key_length_swa", hd_swa as u32)
+        .kv_u32("gemma4.attention.value_length_swa", hd_swa as u32)
+        .kv_u32("gemma4.rope.dimension_count", hd_full as u32)
+        .kv_u32("gemma4.rope.dimension_count_swa", hd_swa as u32)
+        .kv_f32("gemma4.rope.freq_base", 1_000_000.0)
+        .kv_f32("gemma4.rope.freq_base_swa", 10_000.0)
+        .kv_f32("gemma4.attention.layer_norm_rms_epsilon", 1e-6)
+        .kv_f32("gemma4.final_logit_softcapping", 30.0)
+        .kv_u32("gemma4.attention.sliding_window", 64)
+        .kv_u32("gemma4.attention.shared_kv_layers", shared_kv_layers)
+        .kv_u32("gemma4.embedding_length_per_layer_input", ple_dim as u32)
+        .kv_array("gemma4.attention.sliding_window_pattern", GgufArray::Bool(is_swa.to_vec()));
+    if faults.with_moe {
+        b = b
+            .kv_u32("gemma4.expert_count", 4)
+            .kv_u32("gemma4.expert_used_count", 2)
+            .kv_u32("gemma4.expert_feed_forward_length", 64);
+    }
+
+    let mut rng = PleDetRng(0xE4B0_BEEF_1234_5678);
+    let toks: Vec<String> = (0..vocab).map(|i| format!("t{i}")).collect();
+    b = b
+        .kv_str("tokenizer.ggml.model", "gpt2")
+        .kv_array("tokenizer.ggml.tokens", GgufArray::String(toks))
+        .kv_array("tokenizer.ggml.scores", GgufArray::F32(vec![-1.0; vocab]))
+        .kv_array("tokenizer.ggml.token_type", GgufArray::I32(vec![1; vocab]))
+        .kv_u32("tokenizer.ggml.bos_token_id", 2)
+        .kv_u32("tokenizer.ggml.eos_token_id", 1);
+
+    b.add_f32_tensor("output_norm.weight", &[d as u64], &rng.norm(d));
+    let emb = rng.vec(d * vocab, 0.2);
+    b.add_quantized_tensor("token_embd.weight", &[d as u64, vocab as u64], dense_ty, &emb);
+
+    if !faults.omit_ple_tok {
+        if ple_tok_ty == GgmlType::Q5_K {
+            let block_bytes = ple_tok_ty.row_byte_size(total_ple as u64).unwrap() * vocab;
+            b.add_raw_tensor(
+                "per_layer_token_embd.weight",
+                &[total_ple as u64, vocab as u64],
+                ple_tok_ty,
+                vec![0u8; block_bytes],
+            );
+        } else {
+            let ptok = rng.vec(total_ple * vocab, 0.2);
+            b.add_quantized_tensor(
+                "per_layer_token_embd.weight",
+                &[total_ple as u64, vocab as u64],
+                ple_tok_ty,
+                &ptok,
+            );
+        }
+    }
+    let proj_rows = if faults.bad_model_proj_shape {
+        total_ple - ple_dim
+    } else {
+        total_ple
+    };
+    let pproj = rng.vec(d * proj_rows, 0.08);
+    b.add_quantized_tensor(
+        "per_layer_model_proj.weight",
+        &[d as u64, proj_rows as u64],
+        ple_proj_ty,
+        &pproj,
+    );
+    let pnorm_len = if faults.bad_proj_norm_len { ple_dim - 1 } else { ple_dim };
+    b.add_f32_tensor("per_layer_proj_norm.weight", &[pnorm_len as u64], &rng.norm(pnorm_len));
+
+    let scales = [0.73f32, 1.15, 0.85, 1.25];
+    for (i, &swa) in is_swa.iter().enumerate() {
+        let hd = if swa { hd_swa } else { hd_full };
+        let q_out = n_heads * hd;
+        let kv_out = n_kv * hd;
+        b.add_f32_tensor(format!("blk.{i}.attn_norm.weight"), &[d as u64], &rng.norm(d));
+        b.add_quantized_tensor(
+            format!("blk.{i}.attn_q.weight"),
+            &[d as u64, q_out as u64],
+            dense_ty,
+            &rng.vec(d * q_out, 0.1),
+        );
+        b.add_f32_tensor(format!("blk.{i}.attn_q_norm.weight"), &[hd as u64], &rng.norm(hd));
+        if has_own_kv(i) {
+            b.add_quantized_tensor(
+                format!("blk.{i}.attn_k.weight"),
+                &[d as u64, kv_out as u64],
+                dense_ty,
+                &rng.vec(d * kv_out, 0.1),
+            );
+            b.add_f32_tensor(format!("blk.{i}.attn_k_norm.weight"), &[hd as u64], &rng.norm(hd));
+            if swa || shared_kv_layers == 0 {
+                b.add_quantized_tensor(
+                    format!("blk.{i}.attn_v.weight"),
+                    &[d as u64, kv_out as u64],
+                    dense_ty,
+                    &rng.vec(d * kv_out, 0.1),
+                );
+            }
+        }
+        b.add_quantized_tensor(
+            format!("blk.{i}.attn_output.weight"),
+            &[q_out as u64, d as u64],
+            pick_dense(q_out),
+            &rng.vec(q_out * d, 0.1),
+        );
+        b.add_f32_tensor(format!("blk.{i}.post_attention_norm.weight"), &[d as u64], &rng.norm(d));
+        b.add_f32_tensor(format!("blk.{i}.ffn_norm.weight"), &[d as u64], &rng.norm(d));
+        b.add_quantized_tensor(
+            format!("blk.{i}.ffn_gate.weight"),
+            &[d as u64, ff as u64],
+            dense_ty,
+            &rng.vec(d * ff, 0.08),
+        );
+        b.add_quantized_tensor(
+            format!("blk.{i}.ffn_up.weight"),
+            &[d as u64, ff as u64],
+            dense_ty,
+            &rng.vec(d * ff, 0.08),
+        );
+        b.add_quantized_tensor(
+            format!("blk.{i}.ffn_down.weight"),
+            &[ff as u64, d as u64],
+            dense_ty,
+            &rng.vec(ff * d, 0.08),
+        );
+        b.add_f32_tensor(format!("blk.{i}.post_ffw_norm.weight"), &[d as u64], &rng.norm(d));
+        b.add_f32_tensor(format!("blk.{i}.layer_output_scale.weight"), &[1], &[scales[i]]);
+
+        if faults.with_moe {
+            b.add_f32_tensor(format!("blk.{i}.ffn_gate_inp.scale"), &[d as u64], &rng.norm(d));
+            b.add_f32_tensor(format!("blk.{i}.ffn_gate_inp.weight"), &[d as u64, 4], &rng.vec(d * 4, 0.1));
+            b.add_f32_tensor(format!("blk.{i}.pre_ffw_norm_2.weight"), &[d as u64], &rng.norm(d));
+            b.add_f32_tensor(format!("blk.{i}.post_ffw_norm_1.weight"), &[d as u64], &rng.norm(d));
+            b.add_f32_tensor(format!("blk.{i}.post_ffw_norm_2.weight"), &[d as u64], &rng.norm(d));
+            b.add_quantized_tensor(
+                format!("blk.{i}.ffn_gate_exps.weight"),
+                &[d as u64, 64, 4],
+                GgmlType::Q4_0,
+                &rng.vec(d * 64 * 4, 0.05),
+            );
+            b.add_quantized_tensor(
+                format!("blk.{i}.ffn_up_exps.weight"),
+                &[d as u64, 64, 4],
+                GgmlType::Q4_0,
+                &rng.vec(d * 64 * 4, 0.05),
+            );
+            b.add_quantized_tensor(
+                format!("blk.{i}.ffn_down_exps.weight"),
+                &[64, d as u64, 4],
+                GgmlType::Q4_0,
+                &rng.vec(64 * d * 4, 0.05),
+            );
+            b.add_f32_tensor(format!("blk.{i}.ffn_down_exps.scale"), &[4], &[1.0; 4]);
+        }
+
+        let ig_out = if faults.bad_inp_gate_shape && i == 0 {
+            ple_dim / 2
+        } else {
+            ple_dim
+        };
+        let ig_ty = faults.inp_gate_type_override.unwrap_or(dense_ty);
+        if ig_ty == GgmlType::IQ4_NL {
+            let block_bytes = ig_ty.row_byte_size(d as u64).unwrap() * ig_out;
+            b.add_raw_tensor(
+                format!("blk.{i}.inp_gate.weight"),
+                &[d as u64, ig_out as u64],
+                ig_ty,
+                vec![0u8; block_bytes],
+            );
+        } else {
+            b.add_quantized_tensor(
+                format!("blk.{i}.inp_gate.weight"),
+                &[d as u64, ig_out as u64],
+                ig_ty,
+                &rng.vec(d * ig_out, 0.08),
+            );
+        }
+        b.add_quantized_tensor(
+            format!("blk.{i}.proj.weight"),
+            &[ple_dim as u64, d as u64],
+            faults.ple_proj_type_override.unwrap_or_else(|| pick_dense(ple_dim)),
+            &rng.vec(ple_dim * d, 0.08),
+        );
+        if !(faults.omit_post_norm_l1 && i == 1) {
+            b.add_f32_tensor(format!("blk.{i}.post_norm.weight"), &[d as u64], &rng.norm(d));
+        }
+    }
+    b.build()
+}
+
+fn cpu_rms_norm(x: &[f64], w: &[f64], eps: f64) -> Vec<f64> {
+    let mean_sq = x.iter().map(|v| v * v).sum::<f64>() / (x.len() as f64);
+    let inv = 1.0 / (mean_sq + eps).sqrt();
+    x.iter().zip(w).map(|(v, wi)| v * inv * wi).collect()
+}
+
+fn cpu_matvec(w: &[f32], x: &[f64], n_rows: usize, n_cols: usize) -> Vec<f64> {
+    (0..n_rows)
+        .map(|r| {
+            let row = &w[r * n_cols..(r + 1) * n_cols];
+            row.iter().zip(x).map(|(&wv, &xv)| (wv as f64) * xv).sum()
+        })
+        .collect()
+}
+
+fn cpu_gelu_tanh(x: f64) -> f64 {
+    let k0 = 0.797_884_560_802_865_4_f64;
+    let inner = (k0 * (x + 0.044_715 * x * x * x)).clamp(-15.0, 15.0);
+    0.5 * x * (1.0 + inner.tanh())
+}
+
+fn cpu_gemma4_edge_ple_last_logits(gguf: &GgufFile, tokens: &[u32]) -> Vec<f32> {
+    let cfg = loopy_core::GemmaConfig::from_gguf(gguf).unwrap();
+    let d = cfg.hidden_size;
+    let ff = cfg.feed_forward_length;
+    let p = cfg.embedding_length_per_layer_input;
+    let nl = cfg.n_layers;
+    let total_p = nl * p;
+    let eps = cfg.rms_norm_eps as f64;
+    let t_len = tokens.len();
+
+    let tok_embd = gguf.dequantize_tensor("token_embd.weight").unwrap();
+    let ptok_embd = gguf.dequantize_tensor("per_layer_token_embd.weight").unwrap();
+    let pproj_w = gguf.dequantize_tensor("per_layer_model_proj.weight").unwrap();
+    let pproj_norm: Vec<f64> = gguf
+        .dequantize_tensor("per_layer_proj_norm.weight")
+        .unwrap()
+        .into_iter()
+        .map(|v| v as f64)
+        .collect();
+    let out_norm: Vec<f64> = gguf
+        .dequantize_tensor("output_norm.weight")
+        .unwrap()
+        .into_iter()
+        .map(|v| v as f64)
+        .collect();
+
+    let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
+    let tok_scale = (d as f64).sqrt();
+    let ple_tok_scale = (p as f64).sqrt() * inv_sqrt2;
+    let mut h: Vec<Vec<f64>> = tokens
+        .iter()
+        .map(|&tok| {
+            let row = &tok_embd[(tok as usize) * d..(tok as usize + 1) * d];
+            row.iter().map(|&v| (v as f64) * tok_scale).collect()
+        })
+        .collect();
+    let ple: Vec<Vec<Vec<f64>>> = (0..t_len)
+        .map(|t| {
+            let tok = tokens[t] as usize;
+            let raw_t = &ptok_embd[tok * total_p..(tok + 1) * total_p];
+            let proj = cpu_matvec(&pproj_w, &h[t], total_p, d);
+            (0..nl)
+                .map(|il| {
+                    let s = il * p;
+                    let n = cpu_rms_norm(&proj[s..s + p], &pproj_norm, eps * (d as f64));
+                    (0..p)
+                        .map(|c| (raw_t[s + c] as f64) * ple_tok_scale + n[c] * inv_sqrt2)
+                        .collect()
+                })
+                .collect()
+        })
+        .collect();
+
+    let mut kv_k: Vec<Vec<Vec<f64>>> = vec![Vec::new(); nl];
+    let mut kv_v: Vec<Vec<Vec<f64>>> = vec![Vec::new(); nl];
+    let ones_v = |len: usize| vec![1.0f64; len];
+
+    for il in 0..nl {
+        let lc = &cfg.layers[il];
+        let hd = lc.head_dim;
+        let q_dim = lc.n_heads * hd;
+        let kv_dim = lc.n_kv_heads * hd;
+        let attn_norm: Vec<f64> = gguf.dequantize_tensor(&format!("blk.{il}.attn_norm.weight")).unwrap().into_iter().map(|v| v as f64).collect();
+        let wq = gguf.dequantize_tensor(&format!("blk.{il}.attn_q.weight")).unwrap();
+        let q_norm: Vec<f64> = gguf.dequantize_tensor(&format!("blk.{il}.attn_q_norm.weight")).unwrap().into_iter().map(|v| v as f64).collect();
+        let wo = gguf.dequantize_tensor(&format!("blk.{il}.attn_output.weight")).unwrap();
+        let pan: Vec<f64> = gguf.dequantize_tensor(&format!("blk.{il}.post_attention_norm.weight")).unwrap().into_iter().map(|v| v as f64).collect();
+        let fnrm: Vec<f64> = gguf.dequantize_tensor(&format!("blk.{il}.ffn_norm.weight")).unwrap().into_iter().map(|v| v as f64).collect();
+        let wfg = gguf.dequantize_tensor(&format!("blk.{il}.ffn_gate.weight")).unwrap();
+        let wfu = gguf.dequantize_tensor(&format!("blk.{il}.ffn_up.weight")).unwrap();
+        let wfd = gguf.dequantize_tensor(&format!("blk.{il}.ffn_down.weight")).unwrap();
+        let pfn: Vec<f64> = gguf.dequantize_tensor(&format!("blk.{il}.post_ffw_norm.weight")).unwrap().into_iter().map(|v| v as f64).collect();
+        let los = gguf.dequantize_tensor(&format!("blk.{il}.layer_output_scale.weight")).unwrap()[0] as f64;
+        let wig = gguf.dequantize_tensor(&format!("blk.{il}.inp_gate.weight")).unwrap();
+        let wpr = gguf.dequantize_tensor(&format!("blk.{il}.proj.weight")).unwrap();
+        let ppn: Vec<f64> = gguf.dequantize_tensor(&format!("blk.{il}.post_norm.weight")).unwrap().into_iter().map(|v| v as f64).collect();
+
+        let rope_neox = |v: &mut [f64], pos: usize| {
+            let half = hd / 2;
+            let theta = lc.rope_theta as f64;
+            for i in 0..(lc.rope_dim / 2) {
+                let freq = 1.0 / theta.powf((2 * i) as f64 / lc.rope_dim as f64);
+                let ang = (pos as f64) * freq;
+                let (s, c) = ang.sin_cos();
+                let x0 = v[i];
+                let x1 = v[i + half];
+                v[i] = x0 * c - x1 * s;
+                v[i + half] = x0 * s + x1 * c;
+            }
+        };
+
+        let src_l = lc.kv_source_layer.unwrap_or(il);
+        let wk_opt = (lc.kv_source_layer.is_none()).then(|| gguf.dequantize_tensor(&format!("blk.{il}.attn_k.weight")).unwrap());
+        let kn_opt = (lc.kv_source_layer.is_none()).then(|| gguf.dequantize_tensor(&format!("blk.{il}.attn_k_norm.weight")).unwrap().into_iter().map(|v| v as f64).collect::<Vec<_>>());
+        let wv_opt = (lc.kv_source_layer.is_none() && !lc.k_eq_v).then(|| gguf.dequantize_tensor(&format!("blk.{il}.attn_v.weight")).unwrap());
+        let v_ones = ones_v(hd);
+
+        let mut next_h = Vec::with_capacity(t_len);
+        for t in 0..t_len {
+            let xn = cpu_rms_norm(&h[t], &attn_norm, eps);
+            let mut q = cpu_matvec(&wq, &xn, q_dim, d);
+            for head in 0..lc.n_heads {
+                let sl = &mut q[head * hd..(head + 1) * hd];
+                let normed = cpu_rms_norm(sl, &q_norm, eps);
+                sl.copy_from_slice(&normed);
+                rope_neox(sl, t);
+            }
+            if let (Some(wk), Some(kn)) = (&wk_opt, &kn_opt) {
+                let k_raw = cpu_matvec(wk, &xn, kv_dim, d);
+                let v_raw = wv_opt.as_ref().map(|wv| cpu_matvec(wv, &xn, kv_dim, d)).unwrap_or_else(|| k_raw.clone());
+                let mut k_cur = k_raw;
+                let mut v_cur = v_raw;
+                for kh in 0..lc.n_kv_heads {
+                    let ks = &mut k_cur[kh * hd..(kh + 1) * hd];
+                    let knorm = cpu_rms_norm(ks, kn, eps);
+                    ks.copy_from_slice(&knorm);
+                    rope_neox(ks, t);
+                    let vs = &mut v_cur[kh * hd..(kh + 1) * hd];
+                    let vnorm = cpu_rms_norm(vs, &v_ones, eps);
+                    vs.copy_from_slice(&vnorm);
+                }
+                kv_k[il].push(k_cur);
+                kv_v[il].push(v_cur);
+            }
+            let ratio = lc.n_heads / lc.n_kv_heads;
+            let mut attn_res = vec![0.0f64; q_dim];
+            let k_start = lc.sliding_window.map(|w| (t + 1).saturating_sub(w)).unwrap_or(0);
+            for head in 0..lc.n_heads {
+                let kh = head / ratio;
+                let qh = &q[head * hd..(head + 1) * hd];
+                let mut scores = Vec::with_capacity(t + 1 - k_start);
+                for kt in k_start..=t {
+                    let kvec = &kv_k[src_l][kt][kh * hd..(kh + 1) * hd];
+                    scores.push(qh.iter().zip(kvec).map(|(a, b)| a * b).sum::<f64>());
+                }
+                let mx = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let exps: Vec<f64> = scores.iter().map(|s| (s - mx).exp()).collect();
+                let z: f64 = exps.iter().sum();
+                for (j, (k_tok, v_tok)) in kv_k[src_l][k_start..=t]
+                    .iter()
+                    .zip(&kv_v[src_l][k_start..=t])
+                    .enumerate()
+                {
+                    let prob = exps[j] / z;
+                    let vvec = &v_tok[kh * hd..(kh + 1) * hd];
+                    let _ = k_tok;
+                    for c in 0..hd {
+                        attn_res[head * hd + c] += prob * vvec[c];
+                    }
+                }
+            }
+            let o = cpu_matvec(&wo, &attn_res, d, q_dim);
+            let on = cpu_rms_norm(&o, &pan, eps);
+            let attn_out: Vec<f64> = h[t].iter().zip(&on).map(|(a, b)| a + b).collect();
+
+            let fn_in = cpu_rms_norm(&attn_out, &fnrm, eps);
+            let fg = cpu_matvec(&wfg, &fn_in, ff, d);
+            let fu = cpu_matvec(&wfu, &fn_in, ff, d);
+            let inter: Vec<f64> = fg.iter().zip(&fu).map(|(&g, &u)| cpu_gelu_tanh(g) * u).collect();
+            let fd = cpu_matvec(&wfd, &inter, d, ff);
+            let fdn = cpu_rms_norm(&fd, &pfn, eps);
+            let pe_in: Vec<f64> = attn_out.iter().zip(&fdn).map(|(a, b)| a + b).collect();
+
+            let gate_raw = cpu_matvec(&wig, &pe_in, p, d);
+            let gated: Vec<f64> = gate_raw.iter().zip(&ple[t][il]).map(|(&g, &pv)| cpu_gelu_tanh(g) * pv).collect();
+            let ple_out = cpu_matvec(&wpr, &gated, d, p);
+            let ple_n = cpu_rms_norm(&ple_out, &ppn, eps);
+            let final_t: Vec<f64> = pe_in.iter().zip(&ple_n).map(|(a, b)| (a + b) * los).collect();
+            next_h.push(final_t);
+        }
+        h = next_h;
+    }
+
+    let final_h = cpu_rms_norm(h.last().unwrap(), &out_norm, eps);
+    let raw_logits = cpu_matvec(&tok_embd, &final_h, cfg.vocab_size, d);
+    raw_logits.into_iter().map(|v| (30.0 * (v / 30.0).tanh()) as f32).collect()
+}
+
+#[test]
+fn test_gemma4_edge_ple_parity_batch_and_validation() {
+    let dev = MetalDevice::system_default().expect("Metal device required");
+
+    // 1. Validation rejects missing/mismatched PLE weights and MoE+PLE hybrid.
+    for (label, ple_dim, faults, expected) in [
+        ("omit_ple_tok", 64, PleFixtureFaults { omit_ple_tok: true, ..Default::default() }, &["per_layer_token_embd.weight"][..]),
+        ("bad_model_proj_shape", 64, PleFixtureFaults { bad_model_proj_shape: true, ..Default::default() }, &["per_layer_model_proj.weight"][..]),
+        ("bad_proj_norm_len", 64, PleFixtureFaults { bad_proj_norm_len: true, ..Default::default() }, &["per_layer_proj_norm.weight"][..]),
+        ("bad_inp_gate_shape", 64, PleFixtureFaults { bad_inp_gate_shape: true, ..Default::default() }, &["blk.0.inp_gate.weight"][..]),
+        ("omit_post_norm_l1", 64, PleFixtureFaults { omit_post_norm_l1: true, ..Default::default() }, &["blk.1.post_norm.weight"][..]),
+        ("unsupported_q5k_ple_embd", 256, PleFixtureFaults { ple_tok_type_override: Some(GgmlType::Q5_K), ..Default::default() }, &["per_layer_token_embd.weight", "Q5K"][..]),
+        ("unsupported_iq4nl_inp_gate", 64, PleFixtureFaults { inp_gate_type_override: Some(GgmlType::IQ4_NL), ..Default::default() }, &["blk.0.inp_gate.weight", "IQ4NL"][..]),
+        ("misaligned_bf16_proj", 65, PleFixtureFaults { ple_proj_type_override: Some(GgmlType::BF16), ..Default::default() }, &["blk.0.proj.weight", "BF16", "65"][..]),
+    ] {
+        let gguf = Arc::new(GgufFile::from_bytes(build_mini_gemma4_edge_ple_gguf(false, ple_dim, faults)).unwrap());
+        let err = ModelWeights::from_gguf(dev.clone(), gguf)
+            .err()
+            .unwrap_or_else(|| panic!("expected ModelWeights error for {label}"))
+            .to_string();
+        for needle in expected {
+            assert!(err.contains(needle), "{label}: expected error containing {needle:?}, got: {err}");
+        }
+    }
+    let moe_gguf = Arc::new(GgufFile::from_bytes(build_mini_gemma4_edge_ple_gguf(false, 64, PleFixtureFaults { with_moe: true, ..Default::default() })).unwrap());
+    let moe_w = ModelWeights::from_gguf(dev.clone(), moe_gguf).unwrap();
+    assert!(Gemma4Engine::from_weights(moe_w, EngineConfig { precompile_shaders: false, ..Default::default() }).is_err());
+
+    // 2. Exact F32 parity against f64 CPU reference across n_tok = 1, 4, and 12 in both
+    //    split-chunk (8) and single-chunk (16, exercising LastLayerRows::Last) prefills,
+    //    plus prefix-cached suffix > 8 tokens.
+    let f32_gguf = Arc::new(GgufFile::from_bytes(build_mini_gemma4_edge_ple_gguf(false, 64, PleFixtureFaults::default())).unwrap());
+    let f32_w = ModelWeights::from_gguf(dev.clone(), f32_gguf.clone()).unwrap();
+    let mut f32_eng = Gemma4Engine::from_weights(f32_w, EngineConfig { precompile_shaders: false, ..Default::default() }).unwrap();
+    for (prompt, chunk_size) in [
+        (vec![5u32], 8usize),
+        (vec![5u32, 11, 23, 47], 8),
+        (vec![3u32, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43], 8),
+        (vec![3u32, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43], 16),
+    ] {
+        f32_eng.reset();
+        let out = f32_eng.prefill(&prompt, chunk_size, SamplingMode::Logits).unwrap();
+        let got = out.logits.unwrap();
+        let exp = cpu_gemma4_edge_ple_last_logits(&f32_gguf, &prompt);
+        let diff = max_abs_diff(&got, &exp);
+        eprintln!("F32 PLE n_tok={} chunk={chunk_size} max_abs_diff={diff:.6}", prompt.len());
+        let tol = if chunk_size > 8 && prompt.len() > 8 { 0.02 } else { 0.005 };
+        assert!(diff < tol, "F32 PLE n_tok={} chunk={chunk_size} max_abs_diff={diff}", prompt.len());
+        assert_eq!(greedy_argmax(&got), greedy_argmax(&exp), "F32 PLE argmax mismatch at n_tok={} chunk={chunk_size}", prompt.len());
+    }
+    let cache_base = vec![3u32, 7, 11];
+    let cache_full = vec![3u32, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43];
+    let exp_full = cpu_gemma4_edge_ple_last_logits(&f32_gguf, &cache_full);
+    f32_eng.reset();
+    let _ = f32_eng.prefill_with_prefix_cache(&cache_base, 16, SamplingMode::Logits).unwrap();
+    let (cached_out, reused) = f32_eng.prefill_with_prefix_cache(&cache_full, 16, SamplingMode::Logits).unwrap();
+    assert_eq!(reused, cache_base.len());
+    let cached_diff = max_abs_diff(cached_out.logits.as_ref().unwrap(), &exp_full);
+    assert!(cached_diff < 0.02, "F32 PLE cached suffix > 8 max_abs_diff={cached_diff}");
+
+    // Non-shared-KV fixture exercises forward_chain_greedy (indirect_pos = true).
+    let ns_gguf = Arc::new(GgufFile::from_bytes(build_mini_gemma4_edge_ple_gguf(false, 64, PleFixtureFaults { shared_kv_override: Some(0), ..Default::default() })).unwrap());
+    let ns_w = ModelWeights::from_gguf(dev.clone(), ns_gguf).unwrap();
+    let mut ns_eng = Gemma4Engine::from_weights(ns_w, EngineConfig { precompile_shaders: false, ..Default::default() }).unwrap();
+    assert!(ns_eng.supports_indirect_decode());
+    let ns_prompt = [5u32, 11, 23];
+    let pf_ns = ns_eng.prefill(&ns_prompt, 16, SamplingMode::Greedy).unwrap();
+    assert!(ns_eng.forward_chain_greedy(9999, ns_prompt.len(), 2).is_err());
+    let chain = ns_eng.forward_chain_greedy(pf_ns.next_token_id, ns_prompt.len(), 4).unwrap();
+    ns_eng.reset();
+    let pf_ref = ns_eng.prefill(&ns_prompt, 16, SamplingMode::Greedy).unwrap();
+    let mut cur = pf_ref.next_token_id;
+    let mut step_toks = Vec::new();
+    for step in 0..4 {
+        let out = ns_eng.forward_window(&[cur], ns_prompt.len() + step, SamplingMode::Greedy).unwrap();
+        cur = out.token_ids[0];
+        step_toks.push(cur);
+    }
+    assert_eq!(chain.token_ids, step_toks, "PLE indirect decode chain must match step-by-step forward_window");
+
+    // 3. Quantized Q6_K/BF16/Q4_K model (ple_dim=256 matches E4B dtypes): prefill (n=12), indirect decode, and BatchGemma4Engine parity.
+    let q_bytes = build_mini_gemma4_edge_ple_gguf(true, 256, PleFixtureFaults::default());
+    let q_gguf = Arc::new(GgufFile::from_bytes(q_bytes).unwrap());
+    let q_w = ModelWeights::from_gguf(dev.clone(), q_gguf.clone()).unwrap();
+    let mut q_eng = Gemma4Engine::from_weights(q_w, EngineConfig { precompile_shaders: false, ..Default::default() }).unwrap();
+    let p1 = [5u32, 11, 23, 47, 53, 59, 61, 67, 71, 73, 79, 83];
+    let p2 = [9u32, 14, 21, 35, 42];
+    let gen1 = generate_with_callback(
+        &mut q_eng,
+        None,
+        &p1,
+        GenerateConfig { max_tokens: 6, spec_mode: SpecMode::Off, ..Default::default() },
+        |_| {},
+    )
+    .unwrap();
+    let gen2 = generate_with_callback(
+        &mut q_eng,
+        None,
+        &p2,
+        GenerateConfig { max_tokens: 6, spec_mode: SpecMode::Off, ..Default::default() },
+        |_| {},
+    )
+    .unwrap();
+    // Verify step-by-step forward_window matches prefill on p1.
+    q_eng.reset();
+    let pf_l = q_eng.prefill(&p1, 8, SamplingMode::Logits).unwrap().logits.unwrap();
+    q_eng.reset();
+    let mut step_l = Vec::new();
+    for (i, &tok) in p1.iter().enumerate() {
+        step_l = q_eng.forward_window(&[tok], i, SamplingMode::Logits).unwrap().logits.unwrap();
+    }
+    assert!(max_abs_diff(&pf_l, &step_l) < 0.05, "quantized PLE prefill vs step diff={}", max_abs_diff(&pf_l, &step_l));
+
+    let qb_w = ModelWeights::from_gguf(dev.clone(), q_gguf).unwrap();
+    let mut batch = BatchGemma4Engine::from_weights(
+        qb_w,
+        BatchEngineConfig { max_batch: 2, initial_full_kv_capacity: 128, precompile_shaders: false, ..Default::default() },
+    )
+    .unwrap();
+    let bres = batch.generate_batch_greedy(&[&p1, &p2], 6, None, &[], 8).unwrap();
+    assert_eq!(bres.streams[0].generated, gen1.token_ids);
+    assert_eq!(bres.streams[1].generated, gen2.token_ids);
+
+    // 4. Metal kernel validation rejects unaligned/short/OOB views and invalid dimensions.
+    let cache = loopy_metal::PipelineCache::new(dev.clone());
+    let k = loopy_metal::LoopyKernels::new(Arc::new(cache), false);
+    let buf16 = dev.alloc_shared_zeroed(16, Some("ple_val_16")).unwrap();
+    let forged = loopy_metal::BufferView { buffer: buf16.clone(), offset: 4, len: 16 };
+    let unaligned = loopy_metal::BufferView { buffer: buf16.clone(), offset: 2, len: 8 };
+    let ok_view = buf16.view(0, 16);
+    let cmd = loopy_metal::CommandBatch::begin_concurrent(&dev, None, Some("ple_val")).unwrap();
+    assert!(k.ple_norm_add(&cmd, &forged, &ok_view, &ok_view, 4, 1, 1, 1e-3, 0.7).is_err());
+    assert!(k.ple_norm_add(&cmd, &unaligned, &ok_view, &ok_view, 2, 1, 1, 1e-3, 0.7).is_err());
+    assert!(k.ple_norm_add(&cmd, &ok_view, &ok_view, &ok_view, 4, 1, 1, f32::NAN, 0.7).is_err());
+    assert!(k.ple_gelu_mul(&cmd, &forged, &ok_view, 1, 0, 4, 1).is_err());
+    assert!(k.ple_gelu_mul(&cmd, &ok_view, &ok_view, 1, 1, 4, 1).is_err());
+}

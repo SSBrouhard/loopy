@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use loopy_core::{GemmaConfig, GemmaVariant};
+use loopy_core::GemmaConfig;
 use loopy_metal::{
     AttnParams, BatchedAttnParams, BatchedQkNormRopeParams, BufferView, CommandBatch,
     LoopyKernels, MetalBuffer, MetalDevice, MoePlan, MoePrefillPlan, MoeRoute, PipelineCache,
@@ -200,6 +200,7 @@ pub(crate) struct ScratchBuffers {
     pub(crate) moe_partial: Option<Arc<MetalBuffer>>,
     pub(crate) ink2_pf: Option<Ink2PrefillScratch>,
     pub(crate) xmoe: Option<XmoeScratch>,
+    pub(crate) ple: Option<PleScratch>,
     pub(crate) partial_o: Arc<MetalBuffer>,
     pub(crate) partial_ml: Arc<MetalBuffer>,
     pub(crate) h_final: Arc<MetalBuffer>,
@@ -233,6 +234,14 @@ pub(crate) struct XmoeScratch {
     plan: Arc<MetalBuffer>,
     xg: Arc<MetalBuffer>,
     ih: Arc<MetalBuffer>,
+}
+
+/// Scratch buffers for Gemma 4 Edge per-layer embeddings (`tok` holds looked-up token PLEs and
+/// receives the normalized model projection in place).
+pub(crate) struct PleScratch {
+    pub(crate) tok: Arc<MetalBuffer>,
+    pub(crate) proj: Arc<MetalBuffer>,
+    pub(crate) gate: Arc<MetalBuffer>,
 }
 
 impl ScratchBuffers {
@@ -313,6 +322,29 @@ impl ScratchBuffers {
             None
         };
 
+        let ple = if config.has_ple() {
+            let ple_dim = config.embedding_length_per_layer_input;
+            let total_ple = config
+                .n_layers
+                .checked_mul(ple_dim)
+                .ok_or_else(|| EngineError::InvalidConfig("n_layers * ple_dim overflow".into()))?;
+            let ple_bytes = max_batch
+                .checked_mul(total_ple)
+                .and_then(|v| v.checked_mul(4))
+                .ok_or_else(|| EngineError::InvalidConfig("PLE scratch size overflow".into()))?;
+            let gate_bytes = max_batch
+                .checked_mul(ple_dim)
+                .and_then(|v| v.checked_mul(4))
+                .ok_or_else(|| EngineError::InvalidConfig("PLE gate scratch size overflow".into()))?;
+            Some(PleScratch {
+                tok: device.alloc_shared_zeroed(ple_bytes, Some("sc_ple_tok"))?,
+                proj: device.alloc_shared_zeroed(ple_bytes, Some("sc_ple_proj"))?,
+                gate: device.alloc_shared_zeroed(gate_bytes, Some("sc_ple_gate"))?,
+            })
+        } else {
+            None
+        };
+
         let partial_o = device.alloc_shared_zeroed(
             max_verify * n_heads * MAX_ATTN_SPLITS * max_hd * 4,
             Some("sc_part_o"),
@@ -377,6 +409,9 @@ impl ScratchBuffers {
         if let Some(pf) = &ink2_pf {
             residency.add_buffers([&*pf.plan, &*pf.pair_tok, &*pf.pair_kslot, &*pf.mm_tiles, &*pf.out]);
         }
+        if let Some(ps) = &ple {
+            residency.add_buffers([&*ps.tok, &*ps.proj, &*ps.gate]);
+        }
         residency.commit_and_pin();
         device.attach_residency_set(&residency);
 
@@ -404,6 +439,7 @@ impl ScratchBuffers {
             moe_partial,
             ink2_pf,
             xmoe: None,
+            ple,
             partial_o,
             partial_ml,
             h_final,
@@ -428,7 +464,10 @@ impl ScratchBuffers {
         let (d, ff, vocab) = (gcfg.hidden_size, gcfg.feed_forward_length, gcfg.vocab_size);
         // The widest linear input: the MLP down projection, the residual stream, or the
         // attention output that feeds the o projection.
-        let max_cols = ff.max(d).max(gcfg.n_heads * gcfg.head_dim_swa.max(gcfg.head_dim_full));
+        let max_cols = ff
+            .max(d)
+            .max(gcfg.n_heads * gcfg.head_dim_swa.max(gcfg.head_dim_full))
+            .max(gcfg.embedding_length_per_layer_input);
         // Logits of one verify window, for the LM head on the q4q kernels. Sized here and not by
         // ensure_logits, which rounds up to max_decode_batch tokens (1 MiB per token at 262144).
         let lm_bytes = MOE_MAX_VERIFY_TOKENS * vocab * 4;
@@ -512,11 +551,17 @@ impl Drop for Gemma4Engine {
 impl Gemma4Engine {
     pub fn from_weights(weights: ModelWeights, config: EngineConfig) -> Result<Self> {
         let gcfg = weights.config();
-        if gcfg.variant == GemmaVariant::Gemma4EdgePle && weights.ple_global.is_some() {
-            return Err(EngineError::Unsupported(
-                "Gemma4EdgePle per-layer embedding execution is not yet implemented in Gemma4Engine"
-                    .into(),
-            ));
+        if gcfg.has_ple() {
+            if gcfg.is_moe() {
+                return Err(EngineError::Unsupported(
+                    "Gemma4EdgePle with MoE layers is not yet supported in Gemma4Engine".into(),
+                ));
+            }
+            if weights.ple_global.is_none() || weights.layers.iter().any(|l| l.ple.is_none()) {
+                return Err(EngineError::InvalidConfig(
+                    "Gemma4EdgePle model is missing required PLE weights".into(),
+                ));
+            }
         }
         // The MoE shaders index fixed arrays by expert id and by top-k slot.
         gcfg.check_moe_limits("Metal", MOE_MAX_EXPERTS, MOE_MAX_TOP_K)?;
@@ -721,6 +766,12 @@ impl Gemma4Engine {
                 "forward_chain_greedy requires non-shared-KV layers and disabled per-stage profiling"
                     .to_string(),
             ));
+        }
+        if first_tok as usize >= self.weights.config().vocab_size {
+            return Err(EngineError::InvalidArgument(format!(
+                "forward_chain_greedy token {first_tok} out of range for vocab_size {}",
+                self.weights.config().vocab_size
+            )));
         }
 
         self.kv.ensure_capacity(start_pos + n_steps)?;
@@ -1528,15 +1579,93 @@ pub(crate) fn encode_embed_and_layers(
             embed_scale,
         )?;
     }
+    let ple_ctx = if gcfg.has_ple() {
+        let ple_g = weights
+            .ple_global
+            .as_ref()
+            .ok_or_else(|| EngineError::InvalidConfig("missing global PLE weights".into()))?;
+        let ple_sc = scratch
+            .ple
+            .as_ref()
+            .ok_or_else(|| EngineError::InvalidConfig("missing PLE scratch buffers".into()))?;
+        let ple_dim = gcfg.embedding_length_per_layer_input;
+        let total_ple = gcfg
+            .n_layers
+            .checked_mul(ple_dim)
+            .ok_or_else(|| EngineError::InvalidConfig("n_layers * ple_dim overflow".into()))?;
+        let ple_bytes = n_tok
+            .checked_mul(total_ple)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| EngineError::InvalidConfig("PLE buffer size overflow".into()))?;
+        let tok_view = ple_sc.tok.view(0, ple_bytes);
+        let proj_view = ple_sc.proj.view(0, ple_bytes);
+        let ple_dim_u32 = u32::try_from(ple_dim)
+            .map_err(|_| EngineError::InvalidConfig("ple_dim exceeds u32".into()))?;
+        let total_ple_u32 = u32::try_from(total_ple)
+            .map_err(|_| EngineError::InvalidConfig("n_layers * ple_dim exceeds u32".into()))?;
+        let n_layers_u32 = u32::try_from(gcfg.n_layers)
+            .map_err(|_| EngineError::InvalidConfig("n_layers exceeds u32".into()))?;
+        let ple_tok_scale = (ple_dim as f32).sqrt() * std::f32::consts::FRAC_1_SQRT_2;
+        if indirect_pos {
+            kernels.embed_lookup_indirect(
+                cmd,
+                ple_g.per_layer_token_embd.qtype,
+                &ple_g.per_layer_token_embd.view,
+                &scratch.next_tok_buf,
+                &scratch.step_pos_buf,
+                &tok_view,
+                total_ple_u32,
+                0,
+                false,
+                ple_tok_scale,
+            )?;
+        } else {
+            kernels.embed_lookup_scale(
+                cmd,
+                ple_g.per_layer_token_embd.qtype,
+                &ple_g.per_layer_token_embd.view,
+                &scratch.token_ids,
+                &tok_view,
+                total_ple_u32,
+                n_tok_u32,
+                ple_tok_scale,
+            )?;
+        }
+        Some((ple_g, ple_sc, ple_dim, ple_dim_u32, total_ple, total_ple_u32, n_layers_u32, tok_view, proj_view))
+    } else {
+        None
+    };
     cmd.memory_barrier_buffers();
-    let emb_row_bytes = weights.token_embd.qtype.row_bytes(d) as u64;
-    add_stage_bytes(
-        stage_bytes,
-        total_bytes,
-        "Embed",
-        (n_tok as u64) * (emb_row_bytes + (d as u64) * 4),
-        profiling,
-    );
+    let mut emb_stage_bytes = (n_tok as u64) * (weights.token_embd.qtype.row_bytes(d) as u64 + (d as u64) * 4);
+    if let Some((ple_g, _, _, ple_dim_u32, total_ple, total_ple_u32, n_layers_u32, ref tok_view, ref proj_view)) = ple_ctx {
+        encode_linear(
+            kernels,
+            cmd,
+            &ple_g.per_layer_model_proj,
+            &inp_view,
+            proj_view,
+            total_ple_u32,
+            d_u32,
+            n_tok_u32,
+            xh,
+        )?;
+        cmd.memory_barrier_buffers();
+        kernels.ple_norm_add(
+            cmd,
+            tok_view,
+            proj_view,
+            &ple_g.per_layer_proj_norm,
+            ple_dim_u32,
+            n_layers_u32,
+            n_tok_u32,
+            eps * (d as f32),
+            std::f32::consts::FRAC_1_SQRT_2,
+        )?;
+        cmd.memory_barrier_buffers();
+        let ple_row_bytes = ple_g.per_layer_token_embd.qtype.row_bytes(total_ple) as u64;
+        emb_stage_bytes += (n_tok as u64) * ple_row_bytes + ple_g.per_layer_model_proj.byte_size as u64;
+    }
+    add_stage_bytes(stage_bytes, total_bytes, "Embed", emb_stage_bytes, profiling);
     if profiling {
         cmd.end_stage("Embed")?;
     }
@@ -2975,20 +3104,95 @@ pub(crate) fn encode_embed_and_layers(
                 xh,
             )?;
             cmd.memory_barrier_buffers();
-            kernels.rmsnorm_add_res_scale(
-                cmd,
-                &tmp_mlp_view,
-                &lw.post_ffw_norm,
-                &attn_out_view,
-                &inp_view,
-                d_u32,
-                n_tok_u32,
-                eps,
-                lw.layer_output_scale,
-            )?;
-            cmd.memory_barrier_buffers();
-            if profiling {
-                cmd.end_stage("Shared MLP")?;
+            if let (Some(ple_lw), Some((_, ple_sc, ple_dim, ple_dim_u32, total_ple, _, n_layers_u32, _, _))) =
+                (&lw.ple, &ple_ctx)
+            {
+                // Slice tok by row0 so LastLayerRows::Last reads the final token's PLE.
+                let ple_tok_layer_view = ple_sc.tok.view(row0 * total_ple * 4, n_tok * total_ple * 4);
+                let ple_gate_layer_view = ple_sc.gate.view(0, n_tok * *ple_dim * 4);
+                // In Gemma 4 Edge PLE, layer_output_scale is applied after the PLE residual add.
+                kernels.rmsnorm_add_res_scale(
+                    cmd,
+                    &tmp_mlp_view,
+                    &lw.post_ffw_norm,
+                    &attn_out_view,
+                    &inp_view,
+                    d_u32,
+                    n_tok_u32,
+                    eps,
+                    1.0,
+                )?;
+                cmd.memory_barrier_buffers();
+                if profiling {
+                    cmd.end_stage("Shared MLP")?;
+                }
+                encode_linear(
+                    kernels,
+                    cmd,
+                    &ple_lw.inp_gate,
+                    &inp_view,
+                    &ple_gate_layer_view,
+                    *ple_dim_u32,
+                    d_u32,
+                    n_tok_u32,
+                    xh,
+                )?;
+                cmd.memory_barrier_buffers();
+                kernels.ple_gelu_mul(
+                    cmd,
+                    &ple_gate_layer_view,
+                    &ple_tok_layer_view,
+                    *n_layers_u32,
+                    layer_idx as u32,
+                    *ple_dim_u32,
+                    n_tok_u32,
+                )?;
+                cmd.memory_barrier_buffers();
+                encode_linear(
+                    kernels,
+                    cmd,
+                    &ple_lw.proj,
+                    &ple_gate_layer_view,
+                    &tmp_mlp_view,
+                    d_u32,
+                    *ple_dim_u32,
+                    n_tok_u32,
+                    xh,
+                )?;
+                cmd.memory_barrier_buffers();
+                kernels.rmsnorm_add_res_scale(
+                    cmd,
+                    &tmp_mlp_view,
+                    &ple_lw.post_norm,
+                    &inp_view,
+                    &inp_view,
+                    d_u32,
+                    n_tok_u32,
+                    eps,
+                    lw.layer_output_scale,
+                )?;
+                cmd.memory_barrier_buffers();
+                let ple_bytes = (ple_lw.inp_gate.byte_size + ple_lw.proj.byte_size) as u64;
+                add_stage_bytes(stage_bytes, total_bytes, "PLE", ple_bytes, profiling);
+                if profiling {
+                    cmd.end_stage("PLE")?;
+                }
+            } else {
+                kernels.rmsnorm_add_res_scale(
+                    cmd,
+                    &tmp_mlp_view,
+                    &lw.post_ffw_norm,
+                    &attn_out_view,
+                    &inp_view,
+                    d_u32,
+                    n_tok_u32,
+                    eps,
+                    lw.layer_output_scale,
+                )?;
+                cmd.memory_barrier_buffers();
+                if profiling {
+                    cmd.end_stage("Shared MLP")?;
+                }
             }
         }
     }
@@ -3542,6 +3746,11 @@ pub(crate) fn estimate_model_step_bytes(
     let d = gcfg.hidden_size;
     let emb_rb = weights.token_embd.qtype.row_bytes(d) as u64;
     let mut total = (n_tok as u64) * emb_rb;
+    if let Some(ple_g) = &weights.ple_global {
+        let total_ple = gcfg.n_layers * gcfg.embedding_length_per_layer_input;
+        total += (n_tok as u64) * (ple_g.per_layer_token_embd.qtype.row_bytes(total_ple) as u64);
+        total += ple_g.per_layer_model_proj.byte_size as u64;
+    }
     let max_k_pos = start_pos + n_tok.saturating_sub(1);
 
     for (i, lw) in weights.layers.iter().enumerate() {
@@ -3571,6 +3780,9 @@ pub(crate) fn estimate_model_step_bytes(
             };
             total += (gu_bytes / n_exp * est_active) as u64;
             total += (moe.down_exps.byte_size / n_exp * est_active) as u64;
+        }
+        if let Some(ple_lw) = &lw.ple {
+            total += (ple_lw.inp_gate.byte_size + ple_lw.proj.byte_size) as u64;
         }
     }
     if include_lm_head {

@@ -550,32 +550,62 @@ impl ModelWeights {
         let max_hd = config.head_dim_swa.max(config.head_dim_full);
         let mut ones_head_view: Option<BufferView> = None;
 
-        let ple_global = if config.has_ple()
-            && gguf.tensor("per_layer_token_embd.weight").is_some()
-            && gguf.tensor("per_layer_model_proj.weight").is_some()
-            && gguf.tensor("per_layer_proj_norm.weight").is_some()
-        {
+        let ple_global = if config.has_ple() {
+            let ple_dim = config.embedding_length_per_layer_input;
+            let total_ple = config
+                .n_layers
+                .checked_mul(ple_dim)
+                .ok_or_else(|| EngineError::InvalidConfig("n_layers * ple_dim overflow".into()))?;
+            let per_layer_token_embd = load_quant_weight(
+                &mut backing,
+                &gguf,
+                data_offset,
+                "per_layer_token_embd.weight",
+            )?;
+            check_ple_embed(
+                &gguf,
+                "per_layer_token_embd.weight",
+                &per_layer_token_embd,
+                total_ple,
+                config.vocab_size,
+            )?;
+            let per_layer_model_proj = load_quant_weight(
+                &mut backing,
+                &gguf,
+                data_offset,
+                "per_layer_model_proj.weight",
+            )?;
+            check_ple_linear(
+                &gguf,
+                "per_layer_model_proj.weight",
+                &per_layer_model_proj,
+                config.hidden_size,
+                total_ple,
+            )?;
+            let per_layer_proj_norm = load_f32_tensor(
+                &mut backing,
+                &gguf,
+                &device,
+                &mut extra_f32_bufs,
+                data_offset,
+                "per_layer_proj_norm.weight",
+            )?;
+            let expected_pnorm_bytes = ple_dim
+                .checked_mul(4)
+                .ok_or_else(|| EngineError::InvalidConfig("ple_dim * 4 overflow".into()))?;
+            if per_layer_proj_norm.len != expected_pnorm_bytes {
+                return Err(EngineError::TensorError {
+                    name: "per_layer_proj_norm.weight".into(),
+                    reason: format!(
+                        "expected {expected_pnorm_bytes} bytes, got {}",
+                        per_layer_proj_norm.len
+                    ),
+                });
+            }
             Some(PleGlobalWeights {
-                per_layer_token_embd: load_quant_weight(
-                    &mut backing,
-                    &gguf,
-                    data_offset,
-                    "per_layer_token_embd.weight",
-                )?,
-                per_layer_model_proj: load_quant_weight(
-                    &mut backing,
-                    &gguf,
-                    data_offset,
-                    "per_layer_model_proj.weight",
-                )?,
-                per_layer_proj_norm: load_f32_tensor(
-                    &mut backing,
-                    &gguf,
-                    &device,
-                    &mut extra_f32_bufs,
-                    data_offset,
-                    "per_layer_proj_norm.weight",
-                )?,
+                per_layer_token_embd,
+                per_layer_model_proj,
+                per_layer_proj_norm,
             })
         } else {
             None
@@ -821,32 +851,40 @@ impl ModelWeights {
                 1.0
             };
 
-            let ple = if config.has_ple()
-                && gguf.tensor(&format!("blk.{i}.inp_gate.weight")).is_some()
-                && gguf.tensor(&format!("blk.{i}.proj.weight")).is_some()
-                && gguf.tensor(&format!("blk.{i}.post_norm.weight")).is_some()
-            {
+            let ple = if config.has_ple() {
+                let ple_dim = config.embedding_length_per_layer_input;
+                let ig_name = format!("blk.{i}.inp_gate.weight");
+                let inp_gate = load_quant_weight(&mut backing, &gguf, data_offset, &ig_name)?;
+                check_ple_linear(&gguf, &ig_name, &inp_gate, config.hidden_size, ple_dim)?;
+                let pr_name = format!("blk.{i}.proj.weight");
+                let proj = load_quant_weight(&mut backing, &gguf, data_offset, &pr_name)?;
+                check_ple_linear(&gguf, &pr_name, &proj, ple_dim, config.hidden_size)?;
+                let pn_name = format!("blk.{i}.post_norm.weight");
+                let post_norm = load_f32_tensor(
+                    &mut backing,
+                    &gguf,
+                    &device,
+                    &mut extra_f32_bufs,
+                    data_offset,
+                    &pn_name,
+                )?;
+                let expected_pn_bytes = config
+                    .hidden_size
+                    .checked_mul(4)
+                    .ok_or_else(|| EngineError::InvalidConfig("hidden_size * 4 overflow".into()))?;
+                if post_norm.len != expected_pn_bytes {
+                    return Err(EngineError::TensorError {
+                        name: pn_name,
+                        reason: format!(
+                            "expected {expected_pn_bytes} bytes, got {}",
+                            post_norm.len
+                        ),
+                    });
+                }
                 Some(PleLayerWeights {
-                    inp_gate: load_quant_weight(
-                        &mut backing,
-                        &gguf,
-                        data_offset,
-                        &format!("blk.{i}.inp_gate.weight"),
-                    )?,
-                    proj: load_quant_weight(
-                        &mut backing,
-                        &gguf,
-                        data_offset,
-                        &format!("blk.{i}.proj.weight"),
-                    )?,
-                    post_norm: load_f32_tensor(
-                        &mut backing,
-                        &gguf,
-                        &device,
-                        &mut extra_f32_bufs,
-                        data_offset,
-                        &format!("blk.{i}.post_norm.weight"),
-                    )?,
+                    inp_gate,
+                    proj,
+                    post_norm,
                 })
             } else {
                 None
@@ -1380,13 +1418,23 @@ impl ModelWeights {
 
     /// True when a layer matrix runs on the Qwen4 quant kernels.
     pub fn uses_q4q(&self) -> bool {
-        self.layers.iter().any(|l| {
-            [Some(&l.attn_q), l.attn_k.as_ref(), l.attn_v.as_ref(), Some(&l.attn_output)]
+        self.ple_global
+            .as_ref()
+            .is_some_and(|p| p.per_layer_model_proj.q4q != Q4qRoute::Never)
+            || self.layers.iter().any(|l| {
+                [
+                    Some(&l.attn_q),
+                    l.attn_k.as_ref(),
+                    l.attn_v.as_ref(),
+                    Some(&l.attn_output),
+                    l.ple.as_ref().map(|p| &p.inp_gate),
+                    l.ple.as_ref().map(|p| &p.proj),
+                ]
                 .into_iter()
                 .flatten()
                 .chain([&l.ffn_gate, &l.ffn_up, &l.ffn_down])
                 .any(|w| w.q4q != Q4qRoute::Never)
-        })
+            })
     }
 
     /// True when a dense layer matrix has a type only the Qwen4 quant kernels decode.
@@ -2313,6 +2361,87 @@ fn check_2d(name: &str, w: &QuantWeight, ne0: usize, ne1: usize) -> Result<()> {
             name: name.to_string(),
             reason: format!("expected [{ne0}, {ne1}], got [{}, {}]", w.ne0, w.ne1),
         });
+    }
+    Ok(())
+}
+
+fn check_strict_2d(gguf: &GgufFile, name: &str, w: &QuantWeight, ne0: usize, ne1: usize) -> Result<()> {
+    let info = gguf.require_tensor(name)?;
+    if info.ndims != 2 {
+        return Err(EngineError::TensorError {
+            name: name.to_string(),
+            reason: format!("expected 2D tensor, got {}D", info.ndims),
+        });
+    }
+    check_2d(name, w, ne0, ne1)
+}
+
+fn check_ple_embed(
+    gguf: &GgufFile,
+    name: &str,
+    w: &QuantWeight,
+    ne0: usize,
+    ne1: usize,
+) -> Result<()> {
+    check_strict_2d(gguf, name, w, ne0, ne1)?;
+    // Matches the explicit branches of dequant_row_thread in quant.metal.
+    let ok = matches!(
+        w.qtype,
+        QuantType::F32
+            | QuantType::F16
+            | QuantType::BF16
+            | QuantType::Q4_0
+            | QuantType::Q8_0
+            | QuantType::Q2K
+            | QuantType::Q3K
+            | QuantType::Q4K
+            | QuantType::Q6K
+    );
+    if !ok {
+        return Err(EngineError::Unsupported(format!(
+            "{name}: unsupported PLE embedding quant type {:?}",
+            w.qtype
+        )));
+    }
+    Ok(())
+}
+
+fn check_ple_linear(
+    gguf: &GgufFile,
+    name: &str,
+    w: &QuantWeight,
+    ne0: usize,
+    ne1: usize,
+) -> Result<()> {
+    check_strict_2d(gguf, name, w, ne0, ne1)?;
+    let ok = if w.q4q != Q4qRoute::Never {
+        loopy_metal::qwen4_quant::Qwen4QuantKernels::supports(w.qtype)
+    } else {
+        matches!(
+            w.qtype,
+            QuantType::F32
+                | QuantType::F16
+                | QuantType::BF16
+                | QuantType::Q4_0
+                | QuantType::Q8_0
+                | QuantType::Q2K
+                | QuantType::Q3K
+                | QuantType::Q4K
+                | QuantType::Q6K
+        )
+    };
+    if !ok {
+        return Err(EngineError::Unsupported(format!(
+            "{name}: unsupported PLE linear quant type {:?}",
+            w.qtype
+        )));
+    }
+    // Vectorized float/half/bf16 loads in quant.metal require 4-element-aligned row strides.
+    if matches!(w.qtype, QuantType::F32 | QuantType::F16 | QuantType::BF16) && !ne0.is_multiple_of(4) {
+        return Err(EngineError::Unsupported(format!(
+            "{name}: {:?} PLE linear requires column count divisible by 4, got {ne0}",
+            w.qtype
+        )));
     }
     Ok(())
 }

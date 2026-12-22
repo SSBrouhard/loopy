@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use loopy_core::GemmaVariant;
 use loopy_metal::{
     CommandBatch, LoopyKernels, MetalBuffer, MetalDevice, PipelineCache, ResidencySet,
     MOE_MAX_EXPERTS, MOE_MAX_TOP_K, MOE_MAX_VERIFY_TOKENS, MOE_PREFILL_MAX_PAIRS,
@@ -105,11 +104,17 @@ impl Drop for BatchGemma4Engine {
 impl BatchGemma4Engine {
     pub fn from_weights(weights: ModelWeights, config: BatchEngineConfig) -> Result<Self> {
         let gcfg = weights.config();
-        if gcfg.variant == GemmaVariant::Gemma4EdgePle && weights.ple_global.is_some() {
-            return Err(EngineError::Unsupported(
-                "Gemma4EdgePle per-layer embedding execution is not yet implemented in BatchGemma4Engine"
-                    .into(),
-            ));
+        if gcfg.has_ple() {
+            if gcfg.is_moe() {
+                return Err(EngineError::Unsupported(
+                    "Gemma4EdgePle with MoE layers is not yet supported in BatchGemma4Engine".into(),
+                ));
+            }
+            if weights.ple_global.is_none() || weights.layers.iter().any(|l| l.ple.is_none()) {
+                return Err(EngineError::InvalidConfig(
+                    "Gemma4EdgePle model is missing required PLE weights".into(),
+                ));
+            }
         }
         // The MoE shaders index fixed arrays by expert id and by top-k slot.
         gcfg.check_moe_limits("Metal", MOE_MAX_EXPERTS, MOE_MAX_TOP_K)?;

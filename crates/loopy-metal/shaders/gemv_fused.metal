@@ -26,7 +26,7 @@ inline void embed_lookup_row(
     uint row_stride = quant_row_bytes(FC_QUANT_TYPE, hidden_size);
     dequant_row_thread(
         FC_QUANT_TYPE,
-        token_embd + tok * row_stride,
+        token_embd + (size_t)tok * (size_t)row_stride,
         out,
         hidden_size,
         scale,

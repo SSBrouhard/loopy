@@ -4385,4 +4385,159 @@ impl LoopyKernels {
             advance_pos,
         )
     }
+
+    /// Fuses RMSNorm (with `eps * hidden_size`), `proj_norm * (1 / sqrt(2))`, and residual add
+    /// into `ple` in place (`[n_tok, n_layers, ple_dim]`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_norm_add(
+        &self,
+        cmd: &CommandBatch<'_>,
+        ple: &BufferView,
+        proj: &BufferView,
+        proj_norm: &BufferView,
+        ple_dim: u32,
+        n_layers: u32,
+        n_tok: u32,
+        eps_scaled: f32,
+        inv_sqrt2: f32,
+    ) -> Result<(), MetalError> {
+        if n_tok == 0 || n_layers == 0 || ple_dim == 0 {
+            return Ok(());
+        }
+        if !eps_scaled.is_finite() || eps_scaled < 0.0 || !inv_sqrt2.is_finite() {
+            return Err(MetalError::InvalidParams(format!(
+                "ple_norm_add: invalid eps_scaled={eps_scaled} inv_sqrt2={inv_sqrt2}"
+            )));
+        }
+        let n_rows = n_tok
+            .checked_mul(n_layers)
+            .ok_or_else(|| MetalError::InvalidParams("ple_norm_add: n_tok * n_layers overflow".into()))?;
+        let ple_bytes = (n_rows as usize)
+            .checked_mul(ple_dim as usize)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| MetalError::InvalidParams("ple_norm_add: buffer size overflow".into()))?;
+        let norm_bytes = (ple_dim as usize)
+            .checked_mul(4)
+            .ok_or_else(|| MetalError::InvalidParams("ple_norm_add: norm size overflow".into()))?;
+        check_f32_view("ple_norm_add", "ple", ple, ple_bytes)?;
+        check_f32_view("ple_norm_add", "proj", proj, ple_bytes)?;
+        check_f32_view("ple_norm_add", "proj_norm", proj_norm, norm_bytes)?;
+        let pso = self.cache.get_pipeline(PipelineKey::simple(ShaderSuite::Ple, "ple_norm_add"))?;
+        let params = PleNormAddParams {
+            ple_dim,
+            n_layers,
+            n_tok,
+            eps_scaled,
+            inv_sqrt2,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        cmd.set_pipeline(&pso);
+        cmd.set_view(0, ple);
+        cmd.set_view(1, proj);
+        cmd.set_view(2, proj_norm);
+        cmd.set_bytes(3, &params);
+        cmd.dispatch_threadgroups([n_rows, 1, 1], [256, 1, 1]);
+        Ok(())
+    }
+
+    /// Computes `gate[t, c] = gelu_tanh(gate[t, c]) * ple[t, layer_idx, c]` in place on `gate`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_gelu_mul(
+        &self,
+        cmd: &CommandBatch<'_>,
+        gate: &BufferView,
+        ple: &BufferView,
+        n_layers: u32,
+        layer_idx: u32,
+        ple_dim: u32,
+        n_tok: u32,
+    ) -> Result<(), MetalError> {
+        if n_tok == 0 || ple_dim == 0 {
+            return Ok(());
+        }
+        if n_layers == 0 || layer_idx >= n_layers {
+            return Err(MetalError::InvalidParams(format!(
+                "ple_gelu_mul: layer_idx={layer_idx} out of range for n_layers={n_layers}"
+            )));
+        }
+        let total = (n_tok as usize)
+            .checked_mul(ple_dim as usize)
+            .ok_or_else(|| MetalError::InvalidParams("ple_gelu_mul: n_tok * ple_dim overflow".into()))?;
+        let gate_bytes = total
+            .checked_mul(4)
+            .ok_or_else(|| MetalError::InvalidParams("ple_gelu_mul: gate size overflow".into()))?;
+        let ple_bytes = total
+            .checked_mul(n_layers as usize)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| MetalError::InvalidParams("ple_gelu_mul: ple size overflow".into()))?;
+        check_f32_view("ple_gelu_mul", "gate", gate, gate_bytes)?;
+        check_f32_view("ple_gelu_mul", "ple", ple, ple_bytes)?;
+        let n_tg = u32::try_from(total.div_ceil(256))
+            .map_err(|_| MetalError::InvalidParams("ple_gelu_mul: grid size overflow".into()))?;
+        let pso = self.cache.get_pipeline(PipelineKey::simple(ShaderSuite::Ple, "ple_gelu_mul"))?;
+        let params = PleGeluMulParams {
+            n_tok,
+            n_layers,
+            layer_idx,
+            ple_dim,
+        };
+        cmd.set_pipeline(&pso);
+        cmd.set_view(0, gate);
+        cmd.set_view(1, ple);
+        cmd.set_bytes(2, &params);
+        cmd.dispatch_threadgroups([n_tg, 1, 1], [256, 1, 1]);
+        Ok(())
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct PleNormAddParams {
+    pub ple_dim: u32,
+    pub n_layers: u32,
+    pub n_tok: u32,
+    pub eps_scaled: f32,
+    pub inv_sqrt2: f32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+    pub _pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct PleGeluMulParams {
+    pub n_tok: u32,
+    pub n_layers: u32,
+    pub layer_idx: u32,
+    pub ple_dim: u32,
+}
+
+fn check_f32_view(op: &str, what: &str, view: &BufferView, need_bytes: usize) -> Result<(), MetalError> {
+    if !view.offset.is_multiple_of(4) {
+        return Err(MetalError::InvalidParams(format!(
+            "{op}: {what} offset {} is not 4-byte aligned",
+            view.offset
+        )));
+    }
+    let end = view
+        .offset
+        .checked_add(view.len)
+        .ok_or_else(|| MetalError::InvalidParams(format!("{op}: {what} offset+len overflow")))?;
+    if end > view.buffer.len() {
+        return Err(MetalError::InvalidParams(format!(
+            "{op}: {what} view [{}, {}) exceeds buffer len {}",
+            view.offset,
+            end,
+            view.buffer.len()
+        )));
+    }
+    if view.len < need_bytes {
+        return Err(MetalError::InvalidParams(format!(
+            "{op}: {what} view len {} < required {need_bytes}",
+            view.len
+        )));
+    }
+    Ok(())
 }
